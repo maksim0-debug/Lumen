@@ -4,10 +4,10 @@ import '../../../models/address_models.dart';
 import '../../../services/schedule_clock.dart';
 import '../../../utils/app_formatters.dart';
 
-/// Compact, clutter-free house status block shown above the schedule grid.
+/// Compact, centered house status block shown above the schedule grid.
 ///
 /// Displays:
-/// - A slim single-row prompt to configure an address when none is selected.
+/// - A slim prompt to configure an address when none is selected.
 /// - Live DTEK status for the selected house (power on / emergency repair /
 ///   unscheduled emergency / planned repair / stabilization), estimated
 ///   restoration time, queue badge(s), and smart contrast against regional
@@ -24,6 +24,8 @@ class HouseStatusCard extends StatelessWidget {
   final VoidCallback onManageAddresses;
   final VoidCallback? onRefresh;
   final ValueChanged<String>? onSelectGroup;
+
+  static const double _maxCardWidth = 460;
 
   const HouseStatusCard({
     super.key,
@@ -56,58 +58,68 @@ class HouseStatusCard extends StatelessWidget {
     final accent = isDark ? Colors.orange : Colors.deepPurple;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-      child: Material(
-        color: colors.onSurface.withValues(alpha: isDark ? 0.04 : 0.03),
-        borderRadius: BorderRadius.circular(12),
-        child: InkWell(
-          key: const ValueKey('house_status_add_address_prompt'),
-          borderRadius: BorderRadius.circular(12),
-          onTap: onManageAddresses,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
+      padding: const EdgeInsets.fromLTRB(26, 4, 26, 4),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _maxCardWidth),
+          child: Material(
+            color: colors.onSurface.withValues(alpha: isDark ? 0.04 : 0.03),
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              key: const ValueKey('house_status_add_address_prompt'),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: colors.outlineVariant.withValues(alpha: 0.45),
-              ),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.location_on_outlined, color: accent, size: 20),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        'Додати свою адресу',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: colors.onSurface,
-                        ),
-                      ),
-                      Text(
-                        'Аварійні відключення та черга саме для вашого будинку',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
+              onTap: onManageAddresses,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: colors.outlineVariant.withValues(alpha: 0.45),
                   ),
                 ),
-                const SizedBox(width: 6),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 18,
-                  color: colors.onSurfaceVariant,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.location_on_outlined, color: accent, size: 19),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Додати свою адресу',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: colors.onSurface,
+                            ),
+                          ),
+                          Text(
+                            'Аварійні відключення та черга вашого будинку',
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -123,163 +135,218 @@ class HouseStatusCard extends StatelessWidget {
     final kind = status?.kind ?? HouseOutageKind.unknown;
     final visual = _visualFor(kind, isDark);
 
-    final restorationShort =
-        status != null && kind.isOutageActive ? status!.formatRestorationShort(now) : null;
-    final remaining =
-        status != null && kind.isOutageActive ? status!.formatRemainingUntilRestoration(now) : null;
+    final restorationShort = status != null && kind.isOutageActive
+        ? status!.formatRestorationShort(now)
+        : null;
+    final remaining = status != null && kind.isOutageActive
+        ? status!.formatRemainingUntilRestoration(now)
+        : null;
 
     final contrastNote = _buildContrastNote(kind);
     final updateTimeShort = _extractShortTime(status?.updateTimestamp);
     final groupBadge = AppFormatters.formatGroupName(currentGroup);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-      child: Material(
-        color: visual.surfaceTint,
-        borderRadius: BorderRadius.circular(14),
-        child: InkWell(
-          key: const ValueKey('house_status_active_card'),
-          borderRadius: BorderRadius.circular(14),
-          onTap: onTapDetails,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: visual.borderColor,
-                width: kind.isAlertWorthy ? 1.4 : 1.0,
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Icon(visual.icon, color: visual.accent, size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _headlineFor(kind, status, isLoading, errorMessage),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          height: 1.25,
-                          color: colors.onSurface,
-                        ),
-                      ),
-                    ),
-                    if (isLoading) ...[
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: visual.accent,
-                        ),
-                      ),
-                    ] else if (restorationShort != null) ...[
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: visual.accent.withValues(alpha: 0.16),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          remaining != null
-                              ? '$restorationShort · $remaining'
-                              : restorationShort,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: visual.accent,
-                          ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 4),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 18,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        [
-                          activeAddress.shortAddress,
-                          groupBadge,
-                          if (updateTimeShort != null) 'ДТЕК $updateTimeShort',
-                        ].join(' · '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    if (errorMessage != null && onRefresh != null && !isLoading)
-                      InkWell(
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: onRefresh,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 4, vertical: 2),
-                          child: Icon(
-                            Icons.refresh_rounded,
-                            size: 15,
-                            color: colors.primary,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-                if (contrastNote != null) ...[
-                  const SizedBox(height: 6),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(
-                        contrastNote.icon,
-                        size: 14,
-                        color: contrastNote.color(isDark),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          contrastNote.text,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w500,
-                            height: 1.25,
-                            color: contrastNote.color(isDark),
-                          ),
-                        ),
-                      ),
-                    ],
+      padding: const EdgeInsets.fromLTRB(26, 4, 26, 4),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _maxCardWidth),
+          child: Material(
+            color: visual.surfaceTint,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              key: const ValueKey('house_status_active_card'),
+              borderRadius: BorderRadius.circular(12),
+              onTap: onTapDetails,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: visual.borderColor,
+                    width: kind.isAlertWorthy ? 1.4 : 1.0,
                   ),
-                ],
-                if (activeAddress.isMultiGroup) ...[
-                  const SizedBox(height: 8),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: activeAddress.groups.map((group) {
-                        final selected = group == currentGroup;
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LayoutBuilder(
+                      builder: (context, constraints) => Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                                maxWidth: constraints.maxWidth),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Icon(visual.icon,
+                                    color: visual.accent, size: 18),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    _headlineFor(
+                                        kind, status, isLoading, errorMessage),
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      height: 1.25,
+                                      color: colors.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                if (!isLoading && restorationShort == null) ...[
+                                  const SizedBox(width: 4),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 17,
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          if (isLoading)
+                            SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: visual.accent,
+                              ),
+                            )
+                          else if (restorationShort != null)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                  maxWidth: constraints.maxWidth),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: visual.accent
+                                            .withValues(alpha: 0.16),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                      ),
+                                      child: Text(
+                                        remaining != null
+                                            ? '$restorationShort · $remaining'
+                                            : restorationShort,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: visual.accent,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 17,
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            [
+                              activeAddress.shortAddress,
+                              groupBadge,
+                              if (updateTimeShort != null)
+                                'ДТЕК $updateTimeShort',
+                            ].join(' · '),
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        if (errorMessage != null &&
+                            onRefresh != null &&
+                            !isLoading) ...[
+                          const SizedBox(width: 4),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: onRefresh,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 4, vertical: 2),
+                              child: Icon(
+                                Icons.refresh_rounded,
+                                size: 14,
+                                color: colors.primary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (contrastNote != null) ...[
+                      const SizedBox(height: 5),
+                      Text.rich(
+                        TextSpan(
+                          children: [
+                            WidgetSpan(
+                              alignment: PlaceholderAlignment.middle,
+                              child: Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: Icon(
+                                  contrastNote.icon,
+                                  size: 13,
+                                  color: contrastNote.color(isDark),
+                                ),
+                              ),
+                            ),
+                            TextSpan(text: contrastNote.text),
+                          ],
+                        ),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          height: 1.25,
+                          color: contrastNote.color(isDark),
+                        ),
+                      ),
+                    ],
+                    if (activeAddress.isMultiGroup) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: activeAddress.groups.map((group) {
+                          final selected = group == currentGroup;
+                          return ChoiceChip(
                             visualDensity: VisualDensity.compact,
                             materialTapTargetSize:
                                 MaterialTapTargetSize.shrinkWrap,
@@ -291,13 +358,13 @@ class HouseStatusCard extends StatelessWidget {
                             ),
                             selected: selected,
                             onSelected: (_) => onSelectGroup?.call(group),
-                          ),
-                        );
-                      }).toList(),
-                    ),
-                  ),
-                ],
-              ],
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),
