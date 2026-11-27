@@ -75,9 +75,16 @@ class HouseNoticeDialog extends StatelessWidget {
         ? const Color(0xFFE4B84C).withValues(alpha: 0.4)
         : const Color(0xFFD9C362);
 
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final isCompactScreen = screenWidth < 520;
+
     return AlertDialog(
+      insetPadding: isCompactScreen
+          ? const EdgeInsets.symmetric(horizontal: 18, vertical: 20)
+          : const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
       titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
       contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+      actionsPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
       title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -231,10 +238,15 @@ class HouseNoticeDialog extends StatelessWidget {
         ),
       ),
       actions: [
-        if (currentStatus != null && currentStatus.fullDtekMessage.isNotEmpty)
-          TextButton.icon(
-            onPressed: () async {
-              final text = '${address.fullAddress}\n\n${currentStatus.fullDtekMessage}';
+        Builder(
+          builder: (context) {
+            final hasCopy =
+                currentStatus != null && currentStatus.fullDtekMessage.isNotEmpty;
+
+            Future<void> copyMessage() async {
+              if (currentStatus == null) return;
+              final text =
+                  '${address.fullAddress}\n\n${currentStatus.fullDtekMessage}';
               await Clipboard.setData(ClipboardData(text: text));
               if (context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -245,30 +257,128 @@ class HouseNoticeDialog extends StatelessWidget {
                   ),
                 );
               }
-            },
-            icon: const Icon(Icons.copy_rounded, size: 16),
-            label: const Text('Копіювати'),
-          ),
-        if (onRefresh != null)
-          TextButton.icon(
-            onPressed: () {
-              Navigator.of(context).pop();
-              onRefresh!();
-            },
-            icon: const Icon(Icons.refresh_rounded, size: 16),
-            label: const Text('Оновити'),
-          ),
-        if (onManageAddresses != null)
-          TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              onManageAddresses!();
-            },
-            child: const Text('Адреси'),
-          ),
-        FilledButton.tonal(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Закрити'),
+            }
+
+            if (isCompactScreen) {
+              final largeText =
+                  MediaQuery.textScalerOf(context).scale(14) > 20;
+              final leftButtons = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (hasCopy)
+                    IconButton(
+                      onPressed: copyMessage,
+                      icon: const Icon(Icons.copy_rounded, size: 19),
+                      tooltip: 'Копіювати',
+                      style: IconButton.styleFrom(
+                        padding: const EdgeInsets.all(6),
+                        minimumSize: const Size(36, 36),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  if (onRefresh != null)
+                    IconButton(
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        onRefresh!();
+                      },
+                      icon: const Icon(Icons.refresh_rounded, size: 19),
+                      tooltip: 'Оновити',
+                      style: IconButton.styleFrom(
+                        padding: const EdgeInsets.all(6),
+                        minimumSize: const Size(36, 36),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                ],
+              );
+              final rightButtons = Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (onManageAddresses != null)
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        onManageAddresses!();
+                      },
+                      child: const Text('Адреси',
+                          style: TextStyle(fontSize: 13)),
+                    ),
+                  const SizedBox(width: 4),
+                  FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 7),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => Navigator.of(context).pop(),
+                    child:
+                        const Text('Закрити', style: TextStyle(fontSize: 13)),
+                  ),
+                ],
+              );
+
+              if (largeText) {
+                return SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [leftButtons, rightButtons],
+                  ),
+                );
+              }
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [leftButtons, rightButtons],
+              );
+            }
+
+            return Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
+              runSpacing: 4,
+              children: [
+                if (hasCopy)
+                  TextButton.icon(
+                    onPressed: copyMessage,
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Копіювати'),
+                  ),
+                if (onRefresh != null)
+                  TextButton.icon(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      onRefresh!();
+                    },
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('Оновити'),
+                  ),
+                if (onManageAddresses != null)
+                  TextButton(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      onManageAddresses!();
+                    },
+                    child: const Text('Адреси'),
+                  ),
+                FilledButton.tonal(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Закрити'),
+                ),
+              ],
+            );
+          },
         ),
       ],
     );

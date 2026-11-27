@@ -46,6 +46,7 @@ class HomeState {
   final Map<String, HouseOutageStatus> addressStatuses;
   final bool isHouseStatusLoading;
   final String? houseStatusError;
+  final bool hideHouseStatusCard;
 
   const HomeState({
     this.allSchedules = const {},
@@ -82,6 +83,7 @@ class HomeState {
     this.addressStatuses = const {},
     this.isHouseStatusLoading = false,
     this.houseStatusError,
+    this.hideHouseStatusCard = false,
   });
 
   HouseOutageStatus? get activeHouseStatus =>
@@ -193,6 +195,7 @@ class HomeState {
     bool? isHouseStatusLoading,
     String? houseStatusError,
     bool clearHouseStatusError = false,
+    bool? hideHouseStatusCard,
   }) {
     return HomeState(
       allSchedules: allSchedules ?? this.allSchedules,
@@ -242,6 +245,7 @@ class HomeState {
       houseStatusError: clearHouseStatusError
           ? null
           : (houseStatusError ?? this.houseStatusError),
+      hideHouseStatusCard: hideHouseStatusCard ?? this.hideHouseStatusCard,
     );
   }
 }

@@ -608,6 +608,44 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
+  void _confirmHideHouseCard(HomeNotifier notifier) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Приховати картку будинку?'),
+        content: const Text(
+          'Статус будинку буде приховано з головного екрана. Ви завжди зможете повернути його в Налаштуваннях → Оформлення та інтерфейс.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Скасувати'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              Navigator.of(dialogContext).pop();
+              await notifier.setHideHouseStatusCard(true);
+              if (mounted) {
+                ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: const Text('Картку будинку приховано'),
+                    behavior: SnackBarBehavior.floating,
+                    action: SnackBarAction(
+                      label: 'Повернути',
+                      onPressed: () => notifier.setHideHouseStatusCard(false),
+                    ),
+                  ),
+                );
+              }
+            },
+            child: const Text('Приховати'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(homeNotifierProvider);
@@ -1119,7 +1157,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                           : ListView(
                               physics: const AlwaysScrollableScrollPhysics(),
                               children: [
-                                if (!state.isHistoryMode)
+                                if (!state.isHistoryMode &&
+                                    !state.hideHouseStatusCard)
                                   HouseStatusCard(
                                     address: state.activeAddress,
                                     status: state.activeHouseStatus,
@@ -1137,6 +1176,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                                     onRefresh: () =>
                                         notifier.refreshActiveHouseStatus(
                                             forceRefresh: true),
+                                    onLongPress: () =>
+                                        _confirmHideHouseCard(notifier),
                                     onSelectGroup: notifier.selectAddressGroup,
                                   ),
                                 Padding(

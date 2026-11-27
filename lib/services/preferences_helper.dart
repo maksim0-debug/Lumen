@@ -7,6 +7,7 @@ import 'app_logger.dart';
 class PreferencesHelper {
   static const hideUnchangedScheduleVersionsKey =
       'hide_unchanged_schedule_versions';
+  static const hideHouseStatusCardKey = 'hide_house_status_card';
 
   static Future<bool> readHideUnchangedScheduleVersions() async {
     final prefs = await getSafeInstance();

@@ -150,9 +150,81 @@ void main() {
       await tester.tap(find.text('Група 4.2'));
       expect(pickedGroup, 'GPV4.2');
     });
+
+    testWidgets('invokes onLongPress on active card', (tester) async {
+      var longPressed = false;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: HouseStatusCard(
+            address: sampleAddress,
+            status: const HouseOutageStatus(
+              city: 'м. Київ',
+              street: 'вул. Хрещатик',
+              house: '10А',
+              kind: HouseOutageKind.powerOn,
+              groups: ['GPV2.1'],
+            ),
+            currentGroup: 'GPV2.1',
+            onTapDetails: () {},
+            onManageAddresses: () {},
+            onLongPress: () => longPressed = true,
+          ),
+        ),
+      ));
+
+      await tester.longPress(find.byKey(const ValueKey('house_status_active_card')));
+      expect(longPressed, isTrue);
+    });
   });
 
   group('HouseNoticeDialog Widget Tests', () {
+    testWidgets('keeps action buttons on a single compact row on narrow phone screens', (tester) async {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const status = HouseOutageStatus(
+        city: 'м. Київ',
+        street: 'вул. Хрещатик',
+        house: '10А',
+        kind: HouseOutageKind.powerOn,
+        groups: ['GPV2.1'],
+        updateTimestamp: '00:47 28.11.2026',
+        fullDtekMessage: 'Якщо в даний момент у вас відсутнє світло...',
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => HouseNoticeDialog.show(
+                context,
+                address: sampleAddress,
+                status: status,
+                onRefresh: () {},
+                onManageAddresses: () {},
+              ),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      final copyPos = tester.getCenter(find.byTooltip('Копіювати'));
+      final refreshPos = tester.getCenter(find.byTooltip('Оновити'));
+      final addressesPos = tester.getCenter(find.text('Адреси'));
+      final closePos = tester.getCenter(find.text('Закрити'));
+
+      expect((copyPos.dy - refreshPos.dy).abs(), lessThan(4));
+      expect((copyPos.dy - addressesPos.dy).abs(), lessThan(4));
+      expect((copyPos.dy - closePos.dy).abs(), lessThan(4));
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('displays verbatim DTEK house notice and regional notice together', (tester) async {
       const status = HouseOutageStatus(
         city: 'м. Київ',

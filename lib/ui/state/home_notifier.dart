@@ -848,6 +848,17 @@ class HomeNotifier extends Notifier<HomeState> {
     await _addressStorage.updateLabel(id, label);
   }
 
+  Future<void> setHideHouseStatusCard(bool hide) async {
+    state = state.copyWith(hideHouseStatusCard: hide);
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setBool(PreferencesHelper.hideHouseStatusCardKey, hide);
+    } catch (e) {
+      AppLogger.e('Error saving hideHouseStatusCard preference',
+          tag: 'Main', error: e);
+    }
+  }
+
   Future<void> refreshActiveHouseStatus({bool forceRefresh = false}) async {
     final active = state.activeAddress;
     if (active == null) return;
@@ -952,11 +963,14 @@ class HomeNotifier extends Notifier<HomeState> {
       final savedGroup = activeGroup ?? prefs.getString('selected_group') ?? "GPV2.1";
       final savedNotifGroups =
           PreferencesHelper.getActiveNotificationGroups(prefs);
+      final hideHouseCard =
+          prefs.getBool(PreferencesHelper.hideHouseStatusCardKey) ?? false;
       groupChanged = savedGroup != previousGroup;
 
       state = state.copyWith(
         currentGroup: savedGroup,
         notificationGroups: savedNotifGroups,
+        hideHouseStatusCard: hideHouseCard,
       );
     }
 

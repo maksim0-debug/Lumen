@@ -57,6 +57,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _notifyHouseOutages = true;
   bool _isDarkMode = true;
   bool _animationsEnabled = true;
+  bool _hideHouseStatusCard = false;
   bool _isLoading = true;
   bool _enableLogging = true;
   bool _verboseAndroidDiagnostics = false;
@@ -124,6 +125,8 @@ class _SettingsPageState extends State<SettingsPage> {
               true;
           _isDarkMode = prefs.getBool('is_dark_mode') ?? true;
           _animationsEnabled = DarknessThemeService().areAnimationsEnabled;
+          _hideHouseStatusCard =
+              prefs.getBool(PreferencesHelper.hideHouseStatusCardKey) ?? false;
           _enableLogging = prefs.getBool('enable_logging') ?? true;
           _verboseAndroidDiagnostics = AndroidDiagnosticSettings.resolve(
                   loggingEnabled: _enableLogging,
@@ -374,6 +377,15 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         _buildScaleSelector(),
         const ScheduleVersionFilterTile(),
+        _buildSwitchTile(
+          "Приховати картку будинку",
+          "Не показувати блок статусу обраної адреси над графіком",
+          _hideHouseStatusCard,
+          (val) async {
+            setState(() => _hideHouseStatusCard = val);
+            await _saveSetting(PreferencesHelper.hideHouseStatusCardKey, val);
+          },
+        ),
       ],
     );
   }

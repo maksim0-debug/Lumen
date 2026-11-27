@@ -23,6 +23,7 @@ class HouseStatusCard extends StatelessWidget {
   final VoidCallback onTapDetails;
   final VoidCallback onManageAddresses;
   final VoidCallback? onRefresh;
+  final VoidCallback? onLongPress;
   final ValueChanged<String>? onSelectGroup;
 
   static const double _maxCardWidth = 460;
@@ -39,6 +40,7 @@ class HouseStatusCard extends StatelessWidget {
     required this.onTapDetails,
     required this.onManageAddresses,
     this.onRefresh,
+    this.onLongPress,
     this.onSelectGroup,
   });
 
@@ -69,6 +71,7 @@ class HouseStatusCard extends StatelessWidget {
               key: const ValueKey('house_status_add_address_prompt'),
               borderRadius: BorderRadius.circular(12),
               onTap: onManageAddresses,
+              onLongPress: onLongPress,
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
@@ -158,6 +161,7 @@ class HouseStatusCard extends StatelessWidget {
               key: const ValueKey('house_status_active_card'),
               borderRadius: BorderRadius.circular(12),
               onTap: onTapDetails,
+              onLongPress: onLongPress,
               child: Container(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
