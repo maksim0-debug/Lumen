@@ -22,7 +22,9 @@ import '../services/schedule_calculation_service.dart';
 import '../utils/app_formatters.dart';
 import 'achievements_screen.dart';
 import 'analytics_screen.dart';
+import 'dialogs/address_manager_sheet.dart';
 import 'dialogs/app_update_dialog.dart';
+import 'dialogs/house_notice_dialog.dart';
 import 'dialogs/hour_detail_dialog.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'dialogs/version_picker_sheet.dart';
@@ -42,6 +44,7 @@ import 'widgets/home/data_source_toggle.dart';
 import 'widgets/home/displayed_schedule_acknowledgment.dart';
 import 'widgets/home/displayed_emergency_acknowledgment.dart';
 import 'widgets/home/emergency_alert_banner.dart';
+import 'widgets/home/house_status_card.dart';
 import 'widgets/home/predicted_mode_grid_cell.dart';
 import 'widgets/home/real_mode_grid_cell.dart';
 import 'widgets/home/schedule_intervals_list.dart';
@@ -482,6 +485,129 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     });
   }
 
+  Widget _buildAppBarTitle(
+      BuildContext context, HomeState state, HomeNotifier notifier, bool isDark) {
+    final activeAddress = state.activeAddress;
+    if (activeAddress == null) {
+      return ConstrainedBox(
+        constraints: BoxConstraints(
+            maxWidth: MediaQuery.textScalerOf(context).scale(200)),
+        child: DropdownButton<String>(
+          isExpanded: true,
+          alignment: Alignment.center,
+          value: state.currentGroup,
+          dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
+          icon: const SizedBox.shrink(),
+          // Keep the arrow beside the label while retaining the bounded
+          // dropdown width for narrow toolbars and larger text scales.
+          selectedItemBuilder: (context) => ParserService.allGroups
+              .map((value) => Align(
+                    alignment: Alignment.center,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            AppFormatters.formatGroupName(value),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(Icons.arrow_drop_down,
+                            size: 24,
+                            color: isDark ? Colors.orange : Colors.deepPurple),
+                      ],
+                    ),
+                  ))
+              .toList(),
+          underline: Container(),
+          style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.white : Colors.black87),
+          onChanged: (newGroup) async {
+            await notifier.changeGroup(newGroup);
+          },
+          items: ParserService.allGroups.map((String value) {
+            return DropdownMenuItem(
+                value: value,
+                alignment: Alignment.center,
+                child: Text(AppFormatters.formatGroupName(value),
+                    maxLines: 1, overflow: TextOverflow.ellipsis));
+          }).toList(),
+        ),
+      );
+    }
+
+    final accent = isDark ? Colors.orange : Colors.deepPurple;
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+          maxWidth: MediaQuery.textScalerOf(context).scale(220)),
+      child: InkWell(
+        key: const ValueKey('home_active_address_selector'),
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => AddressManagerSheet.show(context),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.location_on_rounded, size: 17, color: accent),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      activeAddress.displayTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                        color: isDark ? Colors.white : Colors.black87,
+                      ),
+                    ),
+                  ),
+                  Icon(Icons.arrow_drop_down, size: 22, color: accent),
+                ],
+              ),
+              Text(
+                AppFormatters.formatGroupName(state.currentGroup),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openHouseNoticeDialog(HomeState state, HomeNotifier notifier) {
+    final activeAddress = state.activeAddress;
+    if (activeAddress == null) {
+      AddressManagerSheet.show(context);
+      return;
+    }
+    HouseNoticeDialog.show(
+      context,
+      address: activeAddress,
+      status: state.activeHouseStatus,
+      isRegionalEmergencyActive: state.isEmergencyActive,
+      isRegionalEmergencyPossible: state.isEmergencyPossible,
+      regionalEmergencyNoticeText: state.emergencyNoticeText,
+      onRefresh: () => notifier.refreshActiveHouseStatus(forceRefresh: true),
+      onManageAddresses: () => AddressManagerSheet.show(context),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(homeNotifierProvider);
@@ -765,57 +891,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         onSwipeRight: () => notifier.navigateDate(-1),
         child: Scaffold(
           appBar: AppBar(
-            title: ConstrainedBox(
-              constraints: BoxConstraints(
-                  maxWidth: MediaQuery.textScalerOf(context).scale(200)),
-              child: DropdownButton<String>(
-                isExpanded: true,
-                alignment: Alignment.center,
-                value: state.currentGroup,
-                dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
-                icon: const SizedBox.shrink(),
-                // Keep the arrow beside the label while retaining the bounded
-                // dropdown width for narrow toolbars and larger text scales.
-                selectedItemBuilder: (context) => ParserService.allGroups
-                    .map((value) => Align(
-                          alignment: Alignment.center,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  AppFormatters.formatGroupName(value),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Icon(Icons.arrow_drop_down,
-                                  size: 24,
-                                  color: isDark
-                                      ? Colors.orange
-                                      : Colors.deepPurple),
-                            ],
-                          ),
-                        ))
-                    .toList(),
-                underline: Container(),
-                style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black87),
-                onChanged: (newGroup) async {
-                  await notifier.changeGroup(newGroup);
-                },
-                items: ParserService.allGroups.map((String value) {
-                  return DropdownMenuItem(
-                      value: value,
-                      alignment: Alignment.center,
-                      child: Text(AppFormatters.formatGroupName(value),
-                          maxLines: 1, overflow: TextOverflow.ellipsis));
-                }).toList(),
-              ),
-            ),
+            title: _buildAppBarTitle(context, state, notifier, isDark),
             centerTitle: true,
             actions: [
               IconButton(
@@ -1043,6 +1119,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                           : ListView(
                               physics: const AlwaysScrollableScrollPhysics(),
                               children: [
+                                if (!state.isHistoryMode)
+                                  HouseStatusCard(
+                                    address: state.activeAddress,
+                                    status: state.activeHouseStatus,
+                                    currentGroup: state.currentGroup,
+                                    isLoading: state.isHouseStatusLoading,
+                                    errorMessage: state.houseStatusError,
+                                    isRegionalEmergencyActive:
+                                        state.isEmergencyActive,
+                                    isRegionalEmergencyPossible:
+                                        state.isEmergencyPossible,
+                                    onTapDetails: () =>
+                                        _openHouseNoticeDialog(state, notifier),
+                                    onManageAddresses: () =>
+                                        AddressManagerSheet.show(context),
+                                    onRefresh: () =>
+                                        notifier.refreshActiveHouseStatus(
+                                            forceRefresh: true),
+                                    onSelectGroup: notifier.selectAddressGroup,
+                                  ),
                                 Padding(
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 12.0),

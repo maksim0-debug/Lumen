@@ -1,6 +1,7 @@
 import '../../services/schedule_clock.dart';
 import 'package:flutter/material.dart';
 
+import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
 import '../../models/hour_segment.dart';
 import '../../models/interval_info.dart';
@@ -40,6 +41,11 @@ class HomeState {
   final bool isEmergencyStatusStale;
   final bool isEmergencyPossible;
   final String emergencyNoticeText;
+  final List<SavedAddress> savedAddresses;
+  final SavedAddress? activeAddress;
+  final Map<String, HouseOutageStatus> addressStatuses;
+  final bool isHouseStatusLoading;
+  final String? houseStatusError;
 
   const HomeState({
     this.allSchedules = const {},
@@ -71,7 +77,15 @@ class HomeState {
     this.isEmergencyStatusStale = false,
     this.isEmergencyPossible = false,
     this.emergencyNoticeText = '',
+    this.savedAddresses = const [],
+    this.activeAddress,
+    this.addressStatuses = const {},
+    this.isHouseStatusLoading = false,
+    this.houseStatusError,
   });
+
+  HouseOutageStatus? get activeHouseStatus =>
+      activeAddress == null ? null : addressStatuses[activeAddress!.id];
 
   bool get isHistoryMode =>
       viewMode == ScheduleViewMode.history ||
@@ -172,6 +186,13 @@ class HomeState {
     bool? isEmergencyStatusStale,
     bool? isEmergencyPossible,
     String? emergencyNoticeText,
+    List<SavedAddress>? savedAddresses,
+    SavedAddress? activeAddress,
+    bool clearActiveAddress = false,
+    Map<String, HouseOutageStatus>? addressStatuses,
+    bool? isHouseStatusLoading,
+    String? houseStatusError,
+    bool clearHouseStatusError = false,
   }) {
     return HomeState(
       allSchedules: allSchedules ?? this.allSchedules,
@@ -212,6 +233,15 @@ class HomeState {
       emergencyNoticeText: emergencyNoticeText ?? this.emergencyNoticeText,
       isEmergencyStatusStale:
           isEmergencyStatusStale ?? this.isEmergencyStatusStale,
+      savedAddresses: savedAddresses ?? this.savedAddresses,
+      activeAddress:
+          clearActiveAddress ? null : (activeAddress ?? this.activeAddress),
+      addressStatuses: addressStatuses ?? this.addressStatuses,
+      isHouseStatusLoading:
+          isHouseStatusLoading ?? this.isHouseStatusLoading,
+      houseStatusError: clearHouseStatusError
+          ? null
+          : (houseStatusError ?? this.houseStatusError),
     );
   }
 }

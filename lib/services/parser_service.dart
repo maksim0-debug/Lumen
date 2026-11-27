@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
+import 'dart:io' hide Cookie;
+import 'dart:io' as io show Cookie;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:path/path.dart' as path;
@@ -9,6 +10,7 @@ import 'parser_transport_policy.dart';
 import '../models/emergency_status.dart';
 import 'emergency_status_parser.dart';
 import 'emergency_status_service.dart';
+import 'dtek_house_parser.dart';
 import 'dtek_snapshot.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
@@ -49,7 +51,16 @@ class ParserFetchResult {
   }
 }
 
+class ParserSession {
+  final ParserCookieJar cookies = ParserCookieJar();
+  String? httpUserAgent;
+  String? csrfToken;
+  String? lastUpdateFact;
+}
+
 class ParserService {
+  static final ParserSession _sharedSession = ParserSession();
+
   static final ParserService _instance = ParserService._internal();
 
   factory ParserService() => _instance;
@@ -66,6 +77,7 @@ class ParserService {
         _windows = Platform.isWindows,
         _httpClientFactory = HttpClient.new,
         _environmentFactory = null,
+        _session = _sharedSession,
         _coordinator = Platform.isAndroid
             ? AndroidFetchCoordinator(() => HistoryService().database)
             : null,
@@ -81,11 +93,13 @@ class ParserService {
     Future<WebViewEnvironment?> Function()? environmentFactory,
     AndroidFetchCoordinator? coordinator,
     Future<bool?> Function()? networkAvailable,
+    ParserSession? session,
   })  : _policy = policy,
         _target = target ?? Uri.parse(_url),
         _windows = windows,
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
         _environmentFactory = environmentFactory,
+        _session = session ?? ParserSession(),
         _coordinator = coordinator,
         _networkAvailable = networkAvailable;
 
@@ -96,10 +110,58 @@ class ParserService {
   final bool _windows;
   final HttpClient Function() _httpClientFactory;
   final Future<WebViewEnvironment?> Function()? _environmentFactory;
-  final _cookies = ParserCookieJar();
+  final ParserSession _session;
   Future<WebViewEnvironment?>? _environment;
-  String? _httpUserAgent;
   DateTime? _retryNotBefore;
+
+  ParserCookieJar get _cookies => _session.cookies;
+  String? get _httpUserAgent => _session.httpUserAgent;
+  set _httpUserAgent(String? value) => _session.httpUserAgent = value;
+
+  String? get httpUserAgent => _session.httpUserAgent;
+  String? get csrfToken => _session.csrfToken;
+  String? get lastUpdateFact => _session.lastUpdateFact;
+  String get fallbackHttpUserAgent => _fallbackHttpUserAgent;
+
+  String cookieHeaderFor(Uri uri) => _cookies.header(uri, DateTime.now());
+
+  void updateCookiesFromHttp(List<io.Cookie> cookies, Uri origin) =>
+      _cookies.updateFromHttp(cookies, origin, DateTime.now());
+
+  void replaceSessionFromWebView({
+    required List<Cookie> cookies,
+    required Uri origin,
+    String? userAgent,
+    String? csrfToken,
+    String? updateFact,
+  }) {
+    _cookies.replaceFromWebView(cookies, origin, DateTime.now());
+    if (userAgent != null && userAgent.isNotEmpty) {
+      _session.httpUserAgent = userAgent;
+    }
+    if (csrfToken != null && csrfToken.isNotEmpty) {
+      _session.csrfToken = csrfToken;
+    }
+    if (updateFact != null && updateFact.isNotEmpty) {
+      _session.lastUpdateFact = updateFact;
+    }
+  }
+
+  void clearSessionCookies() {
+    _cookies.clear();
+    _session.csrfToken = null;
+  }
+
+  void capturePageMetadata(String? html) {
+    if (html == null || html.isEmpty) return;
+    final token = DtekHouseParser.extractCsrfToken(html);
+    if (token != null) _session.csrfToken = token;
+    final updateFact = DtekHouseParser.extractUpdateFact(html);
+    if (updateFact != null) _session.lastUpdateFact = updateFact;
+  }
+
+  Future<WebViewEnvironment?> getSharedWebViewEnvironment() =>
+      _getWebViewEnvironment();
 
   static const String _url = "https://www.dtek-krem.com.ua/ua/shutdowns";
 
@@ -319,6 +381,7 @@ class ParserService {
       return const ParserFetchResult({}, null);
     }
     final now = DateTime.now().millisecondsSinceEpoch;
+    capturePageMetadata(originalHtml);
     final observation = originalHtml == null
         ? null
         : EmergencyStatusParser.parseObservation(

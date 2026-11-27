@@ -4,8 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
 import '../../models/emergency_status.dart';
+import '../../services/address_outage_notification_service.dart';
+import '../../services/address_storage_service.dart';
+import '../../services/dtek_address_service.dart';
 import '../../services/emergency_status_service.dart';
 import '../../models/hour_segment.dart';
 import '../../models/power_event.dart';
@@ -44,6 +48,9 @@ class HomeNotifier extends Notifier<HomeState> {
   final AchievementService? _customAchievementService;
   final HistoryService? _customHistoryService;
   final EmergencyStatusService? _customEmergencyStatusService;
+  final AddressStorageService? _customAddressStorageService;
+  final DtekAddressService? _customDtekAddressService;
+  final AddressOutageNotificationService? _customAddressNotificationService;
 
   final DateTime Function() _now;
 
@@ -56,6 +63,9 @@ class HomeNotifier extends Notifier<HomeState> {
     AchievementService? achievementService,
     HistoryService? historyService,
     EmergencyStatusService? emergencyStatusService,
+    AddressStorageService? addressStorageService,
+    DtekAddressService? dtekAddressService,
+    AddressOutageNotificationService? addressNotificationService,
   })  : _now = now ?? ScheduleClock.now,
         _customNotifier = notifier,
         _customScheduleNotificationCoordinator =
@@ -64,7 +74,10 @@ class HomeNotifier extends Notifier<HomeState> {
         _customPowerMonitor = powerMonitor,
         _customAchievementService = achievementService,
         _customHistoryService = historyService,
-        _customEmergencyStatusService = emergencyStatusService;
+        _customEmergencyStatusService = emergencyStatusService,
+        _customAddressStorageService = addressStorageService,
+        _customDtekAddressService = dtekAddressService,
+        _customAddressNotificationService = addressNotificationService;
 
   late final NotificationService _notifier;
   late final ScheduleNotificationCoordinator _scheduleNotificationCoordinator;
@@ -73,15 +86,21 @@ class HomeNotifier extends Notifier<HomeState> {
   late final AchievementService _achievementService;
   late final HistoryService _historyService;
   late final EmergencyStatusService _emergencyService;
+  late final AddressStorageService _addressStorage;
+  late final DtekAddressService _addressService;
+  late final AddressOutageNotificationService _addressNotificationService;
   String? _versionsGroup;
   DateTime? _versionsDate;
 
   int _realOutageLoadRequestId = 0;
   int _historyLoadRequestId = 0;
+  int _houseStatusRequestId = 0;
 
   StreamSubscription? _fcmSubscription;
   StreamSubscription<Map<String, FullSchedule>>? _scheduleSubscription;
   StreamSubscription<EmergencyStatus>? _emergencySubscription;
+  StreamSubscription<List<SavedAddress>>? _addressesSubscription;
+  StreamSubscription<Map<String, HouseOutageStatus>>? _addressStatusesSubscription;
   EmergencyStatus _emergencyStatus = const EmergencyStatus();
 
   @override
@@ -96,6 +115,10 @@ class HomeNotifier extends Notifier<HomeState> {
     _historyService = _customHistoryService ?? HistoryService();
     _emergencyService =
         _customEmergencyStatusService ?? EmergencyStatusService();
+    _addressStorage = _customAddressStorageService ?? AddressStorageService();
+    _addressService = _customDtekAddressService ?? DtekAddressService();
+    _addressNotificationService = _customAddressNotificationService ??
+        AddressOutageNotificationService();
 
     ref.listen(scheduleVersionPreferencesProvider, (previous, next) {
       if (state.hideUnchangedScheduleVersions == next.hideUnchanged) return;
@@ -144,6 +167,31 @@ class HomeNotifier extends Notifier<HomeState> {
     _emergencySubscription =
         _emergencyService.changes.listen(_applyEmergencyStatus);
 
+    _addressesSubscription = _addressStorage.addressesStream.listen((list) {
+      if (!ref.mounted) return;
+      final currentActiveId = state.activeAddress?.id;
+      SavedAddress? updatedActive;
+      if (currentActiveId != null) {
+        for (final item in list) {
+          if (item.id == currentActiveId) {
+            updatedActive = item;
+            break;
+          }
+        }
+      }
+      state = state.copyWith(
+        savedAddresses: list,
+        activeAddress: updatedActive,
+        clearActiveAddress: currentActiveId != null && updatedActive == null,
+      );
+    });
+
+    _addressStatusesSubscription =
+        _addressStorage.statusesStream.listen((statuses) {
+      if (!ref.mounted) return;
+      state = state.copyWith(addressStatuses: statuses);
+    });
+
     _scheduleSubscription =
         ScheduleSyncService.onSyncCompleted.listen((schedules) {
       if (!ref.mounted || _scheduleSyncService.isFetching) return;
@@ -158,6 +206,8 @@ class HomeNotifier extends Notifier<HomeState> {
       _fcmSubscription?.cancel();
       _scheduleSubscription?.cancel();
       _emergencySubscription?.cancel();
+      _addressesSubscription?.cancel();
+      _addressStatusesSubscription?.cancel();
     });
 
     return HomeState(
@@ -667,8 +717,225 @@ class HomeNotifier extends Notifier<HomeState> {
   }
 
   // --- LOAD PREFERENCES & DATA ---
+  Future<void> loadSavedAddresses() async {
+    try {
+      final addresses = await _addressStorage.getAllAddresses();
+      final statuses = await _addressStorage.readAllOutageStatuses();
+      final activeId = await _addressStorage.getActiveAddressId();
+      if (!ref.mounted) return;
+      SavedAddress? active;
+      if (activeId != null) {
+        for (final item in addresses) {
+          if (item.id == activeId) {
+            active = item;
+            break;
+          }
+        }
+      }
+      state = state.copyWith(
+        savedAddresses: addresses,
+        activeAddress: active,
+        clearActiveAddress: active == null,
+        addressStatuses: statuses,
+      );
+    } catch (error) {
+      AppLogger.w('Cannot load saved addresses: ${error.runtimeType}',
+          tag: 'Main');
+    }
+  }
+
+  Future<void> selectAddress(SavedAddress address) async {
+    await _addressStorage.setActiveAddressId(address.id);
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      activeAddress: address,
+      clearHouseStatusError: true,
+    );
+    if (address.primaryGroup != state.currentGroup) {
+      await changeGroup(address.primaryGroup);
+    }
+    if (!ref.mounted) return;
+    unawaited(refreshActiveHouseStatus());
+  }
+
+  Future<void> clearActiveAddress() async {
+    await _addressStorage.setActiveAddressId(null);
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      clearActiveAddress: true,
+      clearHouseStatusError: true,
+      isHouseStatusLoading: false,
+    );
+  }
+
+  Future<void> selectAddressGroup(String group) async {
+    final active = state.activeAddress;
+    if (active != null && active.groups.contains(group)) {
+      await _addressStorage.updatePreferredGroup(active.id, group);
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        activeAddress: active.copyWith(preferredGroup: group),
+      );
+    }
+    await changeGroup(group);
+  }
+
+  Future<SavedAddress> addAndSelectAddress({
+    required SavedAddress address,
+    HouseOutageStatus? initialStatus,
+  }) async {
+    final saved = await _addressStorage.saveAddress(address);
+    if (initialStatus != null) {
+      await _addressStorage.saveOutageStatus(saved.id, initialStatus);
+      await _addressStorage.recordNotificationBaseline(saved.id, initialStatus);
+    }
+    await _addressStorage.setActiveAddressId(saved.id);
+    final all = await _addressStorage.getAllAddresses();
+    final statuses = await _addressStorage.readAllOutageStatuses();
+    if (!ref.mounted) return saved;
+    state = state.copyWith(
+      savedAddresses: all,
+      activeAddress: saved,
+      addressStatuses: statuses,
+      clearHouseStatusError: true,
+    );
+    if (saved.primaryGroup != state.currentGroup) {
+      await changeGroup(saved.primaryGroup);
+    }
+    if (initialStatus == null && ref.mounted) {
+      unawaited(refreshActiveHouseStatus(forceRefresh: true));
+    }
+    return saved;
+  }
+
+  Future<void> deleteSavedAddress(String id) async {
+    final wasActive = state.activeAddress?.id == id;
+    await _addressStorage.deleteAddress(id);
+    final all = await _addressStorage.getAllAddresses();
+    final statuses = await _addressStorage.readAllOutageStatuses();
+    final nextActiveId = await _addressStorage.getActiveAddressId();
+    if (!ref.mounted) return;
+    SavedAddress? nextActive;
+    if (nextActiveId != null) {
+      for (final item in all) {
+        if (item.id == nextActiveId) {
+          nextActive = item;
+          break;
+        }
+      }
+    }
+    state = state.copyWith(
+      savedAddresses: all,
+      activeAddress: nextActive,
+      clearActiveAddress: nextActive == null,
+      addressStatuses: statuses,
+      clearHouseStatusError: true,
+    );
+    if (wasActive && nextActive != null && nextActive.primaryGroup != state.currentGroup) {
+      await changeGroup(nextActive.primaryGroup);
+    }
+  }
+
+  Future<void> toggleFavoriteAddress(String id) async {
+    await _addressStorage.setFavorite(id);
+  }
+
+  Future<void> toggleAddressNotifications(String id, bool enabled) async {
+    await _addressStorage.setNotifyOutages(id, enabled);
+  }
+
+  Future<void> renameSavedAddress(String id, String label) async {
+    await _addressStorage.updateLabel(id, label);
+  }
+
+  Future<void> refreshActiveHouseStatus({bool forceRefresh = false}) async {
+    final active = state.activeAddress;
+    if (active == null) return;
+    final requestId = ++_houseStatusRequestId;
+    state = state.copyWith(
+      isHouseStatusLoading: true,
+      clearHouseStatusError: true,
+    );
+    try {
+      final status = await _addressService.fetchStatusForAddress(
+        active,
+        forceRefresh: forceRefresh,
+      );
+      if (!ref.mounted || requestId != _houseStatusRequestId) return;
+      if (status == null) {
+        state = state.copyWith(
+          isHouseStatusLoading: false,
+          houseStatusError: 'Будинок не знайдено у відповіді ДТЕК',
+        );
+        return;
+      }
+      await _addressNotificationService.observeAndNotify(active, status);
+      final updatedAddress = await _addressStorage.getAddressById(active.id);
+      final statuses = await _addressStorage.readAllOutageStatuses();
+      if (!ref.mounted || requestId != _houseStatusRequestId) return;
+      state = state.copyWith(
+        activeAddress: updatedAddress ?? active,
+        addressStatuses: statuses,
+        isHouseStatusLoading: false,
+        clearHouseStatusError: true,
+      );
+      if (updatedAddress != null &&
+          updatedAddress.primaryGroup != state.currentGroup &&
+          !updatedAddress.groups.contains(state.currentGroup)) {
+        await changeGroup(updatedAddress.primaryGroup);
+      }
+    } catch (error) {
+      AppLogger.w('Cannot refresh active house status: ${error.runtimeType}',
+          tag: 'Main');
+      if (!ref.mounted || requestId != _houseStatusRequestId) return;
+      state = state.copyWith(
+        isHouseStatusLoading: false,
+        houseStatusError: 'Не вдалося оновити статус будинку',
+      );
+    }
+  }
+
+  Future<void> refreshAllSavedAddresses() async {
+    final addresses = state.savedAddresses;
+    if (addresses.isEmpty) return;
+    state = state.copyWith(isHouseStatusLoading: true, clearHouseStatusError: true);
+    try {
+      await _addressNotificationService.refreshAddresses(
+        addresses,
+        forceRefresh: true,
+      );
+      final all = await _addressStorage.getAllAddresses();
+      final statuses = await _addressStorage.readAllOutageStatuses();
+      if (!ref.mounted) return;
+      final activeId = state.activeAddress?.id;
+      SavedAddress? refreshedActive;
+      if (activeId != null) {
+        for (final item in all) {
+          if (item.id == activeId) {
+            refreshedActive = item;
+            break;
+          }
+        }
+      }
+      state = state.copyWith(
+        savedAddresses: all,
+        activeAddress: refreshedActive,
+        clearActiveAddress: activeId != null && refreshedActive == null,
+        addressStatuses: statuses,
+        isHouseStatusLoading: false,
+      );
+    } catch (error) {
+      AppLogger.w('Cannot refresh all saved addresses: ${error.runtimeType}',
+          tag: 'Main');
+      if (!ref.mounted) return;
+      state = state.copyWith(isHouseStatusLoading: false);
+    }
+  }
+
   Future<void> loadPreferencesAndData({bool refreshSchedules = true}) async {
     await refreshEmergencyStatus();
+    if (!ref.mounted) return;
+    await loadSavedAddresses();
     if (!ref.mounted) return;
     SharedPreferences? prefs;
     try {
@@ -681,7 +948,8 @@ class HomeNotifier extends Notifier<HomeState> {
     bool groupChanged = false;
 
     if (prefs != null) {
-      final savedGroup = prefs.getString('selected_group') ?? "GPV2.1";
+      final activeGroup = state.activeAddress?.primaryGroup;
+      final savedGroup = activeGroup ?? prefs.getString('selected_group') ?? "GPV2.1";
       final savedNotifGroups =
           PreferencesHelper.getActiveNotificationGroups(prefs);
       groupChanged = savedGroup != previousGroup;
@@ -690,6 +958,10 @@ class HomeNotifier extends Notifier<HomeState> {
         currentGroup: savedGroup,
         notificationGroups: savedNotifGroups,
       );
+    }
+
+    if (state.activeAddress != null) {
+      unawaited(refreshActiveHouseStatus());
     }
 
     await updateNotificationsOnly();
@@ -839,6 +1111,8 @@ class HomeNotifier extends Notifier<HomeState> {
       if (!ref.mounted) return;
       await updateStatusDate();
     }
+
+    unawaited(refreshEmergencyStatus());
 
     if (isCachedData) return;
     await _scheduleNotificationCoordinator.handleScheduleUpdate(
@@ -1339,6 +1613,9 @@ class HomeNotifier extends Notifier<HomeState> {
       await loadData(
           silent: silent, force: true, diagnosticSource: 'manual_refresh');
       if (!ref.mounted) return;
+      if (state.activeAddress != null) {
+        unawaited(refreshActiveHouseStatus(forceRefresh: true));
+      }
     }
     if (state.powerMonitorEnabled) {
       _powerMonitor.forceRefresh();

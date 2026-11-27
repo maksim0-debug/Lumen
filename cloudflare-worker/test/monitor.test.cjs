@@ -603,3 +603,17 @@ test('new global publication replaces pending delivery while journal retains bot
   const page = await (await s.monitor.fetch(new Request('https://internal/api/v1/publications'))).json();
   assert.deepEqual(page.publications.map(p => p.sequence), [1, 2]);
 });
+
+test('snapshot endpoint includes latest emergency observation and refreshes observedAt on heartbeat', async () => {
+  const s = setup();
+  await sendEmergency(s, true);
+  const first = await (await s.monitor.fetch(new Request('https://internal/api/v1/snapshot'))).json();
+  assert.equal(first.emergency.active, true);
+  assert.equal(first.emergency.observedAt, now);
+  now += 5 * 60_000;
+  await sendEmergency(s, true);
+  const second = await (await s.monitor.fetch(new Request('https://internal/api/v1/snapshot'))).json();
+  assert.equal(second.emergency.active, true);
+  assert.equal(second.emergency.observedAt, now);
+  assert.equal(second.emergency.changedAt, first.emergency.changedAt);
+});

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 
+import 'address_outage_notification_service.dart';
 import 'app_logger.dart';
 import 'parser_service.dart';
 import 'schedule_sync_service.dart';
@@ -79,6 +80,8 @@ class DesktopSyncService {
         requestTimeout = const Duration(seconds: 75),
         _fetch = ScheduleSyncService().fetchSnapshotAndPublish,
         _notifyEmergency = EmergencyNotificationService().notifyLatest,
+        _checkMonitoredAddresses =
+            AddressOutageNotificationService().checkAllMonitoredAddresses,
         _loadConfig = DesktopAdminConfig.loadFromFile;
 
   @visibleForTesting
@@ -86,15 +89,18 @@ class DesktopSyncService {
     required Future<ParserFetchResult> Function() fetch,
     required Future<DesktopAdminConfig?> Function() loadConfig,
     Future<void> Function()? notifyEmergency,
+    Future<void> Function()? checkMonitoredAddresses,
     this.startDelay = const Duration(seconds: 20),
     this.interval = const Duration(minutes: 5),
     this.requestTimeout = const Duration(seconds: 75),
   })  : _fetch = fetch,
         _notifyEmergency = notifyEmergency ?? (() async {}),
+        _checkMonitoredAddresses = checkMonitoredAddresses ?? (() async {}),
         _loadConfig = loadConfig;
 
   final Future<ParserFetchResult> Function() _fetch;
   final Future<void> Function() _notifyEmergency;
+  final Future<void> Function() _checkMonitoredAddresses;
   final Future<DesktopAdminConfig?> Function() _loadConfig;
   final Duration startDelay;
   final Duration interval;
@@ -132,7 +138,9 @@ class DesktopSyncService {
       // not delay the local alert, nor may an OS display delay publication.
       final publication = _publishFetchedResult(result, generation);
       emergencyDelivery = _deliverEmergency(generation);
+      final addressCheck = _checkAddresses(generation);
       await publication;
+      await addressCheck;
     } catch (error) {
       AppLogger.w('Desktop synchronization failed: $error', tag: 'DesktopSync');
     } finally {
@@ -163,6 +171,16 @@ class DesktopSyncService {
     } catch (error, stack) {
       AppLogger.e('Desktop emergency notification failed',
           tag: 'DesktopSync', error: error, stackTrace: stack);
+    }
+  }
+
+  Future<void> _checkAddresses(int generation) async {
+    if (generation != _generation) return;
+    try {
+      await _checkMonitoredAddresses().timeout(const Duration(seconds: 30));
+    } catch (error) {
+      AppLogger.w('Desktop address outage check failed: ${error.runtimeType}',
+          tag: 'DesktopSync');
     }
   }
 

@@ -207,8 +207,11 @@ export class ScheduleMonitor {
       if (latest) validateCompactSnapshot(latest);
       const headers = { 'Cache-Control': 'no-store' };
       if (url.pathname === '/api/v1/snapshot') {
-        return Response.json({ snapshot: latest ?? null, lastCheckedAt: stored?.lastScheduleCheck ?? null },
-          { status: latest ? 200 : 503, headers });
+        return Response.json({
+          snapshot: latest ?? null,
+          lastCheckedAt: stored?.lastScheduleCheck ?? null,
+          emergency: stored?.emergency ?? null,
+        }, { status: latest ? 200 : 503, headers });
       }
       const rawAfter = url.searchParams.get('after') ?? '0';
       const rawLimit = url.searchParams.get('limit') ?? '32';

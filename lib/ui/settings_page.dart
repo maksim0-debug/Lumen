@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../services/address_storage_service.dart';
 import '../services/android_diagnostic_settings.dart';
 import '../services/api/local_api_service.dart';
 import '../services/app_info_service.dart';
@@ -18,6 +19,7 @@ import '../services/preferences_helper.dart';
 import '../services/schedule_change_notification_service.dart';
 import '../services/achievement_service.dart';
 import '../services/darkness_theme_service.dart';
+import 'dialogs/address_manager_sheet.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'logs_page.dart';
 import 'manual_schedule_editor.dart';
@@ -52,6 +54,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _notifyScheduleChange = true;
   bool _notifyTomorrowSchedule = true;
   bool _notifyEmergencyOutages = true;
+  bool _notifyHouseOutages = true;
   bool _isDarkMode = true;
   bool _animationsEnabled = true;
   bool _isLoading = true;
@@ -116,6 +119,9 @@ class _SettingsPageState extends State<SettingsPage> {
               prefs.getBool('notify_tomorrow_schedule') ?? true;
           _notifyEmergencyOutages =
               prefs.getBool('notify_emergency_outages') ?? true;
+          _notifyHouseOutages = prefs.getBool(
+                  AddressStorageService.notifyHouseOutagesPrefKey) ??
+              true;
           _isDarkMode = prefs.getBool('is_dark_mode') ?? true;
           _animationsEnabled = DarknessThemeService().areAnimationsEnabled;
           _enableLogging = prefs.getBool('enable_logging') ?? true;
@@ -510,6 +516,28 @@ class _SettingsPageState extends State<SettingsPage> {
             _saveSetting('notify_emergency_outages', val);
             unawaited(FcmService().syncTopicSubscriptions());
           },
+        ),
+        _buildSwitchTile(
+          "Аварійні відключення за адресою",
+          "Сповіщення про локальні аварійні та планові роботи з часом відновлення для збережених будинків",
+          _notifyHouseOutages,
+          (val) {
+            setState(() => _notifyHouseOutages = val);
+            _saveSetting(AddressStorageService.notifyHouseOutagesPrefKey, val);
+          },
+        ),
+        ListTile(
+          leading: Icon(Icons.location_on_outlined, color: colorScheme.primary),
+          title: const Text(
+            "Мої адреси",
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+          ),
+          subtitle: const Text(
+            "Додавання будинків, вибір основної адреси та налаштування сповіщень",
+            style: TextStyle(fontSize: 12),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => AddressManagerSheet.show(context),
         ),
       ],
     );

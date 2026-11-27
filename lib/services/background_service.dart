@@ -1,6 +1,7 @@
 import 'package:workmanager/workmanager.dart';
 import 'package:flutter/foundation.dart';
 
+import 'address_outage_notification_service.dart';
 import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
 import 'parser_service.dart';
@@ -64,6 +65,7 @@ Future<bool> refreshBackgroundSchedules({
   Future<bool> Function()? applyPending,
   Future<Map<String, FullSchedule>> Function()? fetchSchedules,
   Future<void> Function(Map<String, FullSchedule>)? applySchedules,
+  Future<void> Function()? checkAddresses,
 }) async {
   var pendingComplete = false;
   try {
@@ -76,6 +78,18 @@ Future<bool> refreshBackgroundSchedules({
         tag: 'Background', error: error, stackTrace: stack);
   }
   final schedules = await (fetchSchedules ?? _fetchBackgroundSchedules)();
+  // House outage monitoring runs independently of hourly schedule availability
+  // so local emergency repairs are reported even if DTEK hides schedule tables.
+  try {
+    await (checkAddresses ??
+            () => AddressOutageNotificationService()
+                .checkAllMonitoredAddresses(forceRefresh: true))()
+        .timeout(const Duration(seconds: 30));
+    await EmergencyNotificationService().notifyLatest();
+  } catch (error) {
+    AppLogger.w('Background house outage check deferred: ${error.runtimeType}',
+        tag: 'Background');
+  }
   if (schedules.isEmpty) {
     AndroidFetchDiagnostics.current?.event(
         'worker_result',

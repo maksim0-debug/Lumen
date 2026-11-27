@@ -4,6 +4,7 @@ import 'dart:io';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
+import 'emergency_status_service.dart';
 import 'history_service.dart';
 import 'parser_service.dart';
 import 'schedule_calculation_service.dart';
@@ -127,13 +128,37 @@ class ScheduleSyncService {
   Future<Map<String, FullSchedule>> _fetchSchedules() async {
     if (Platform.isAndroid) {
       try {
-        return await WorkerScheduleService().fetch();
+        final schedules = await WorkerScheduleService().fetch();
+        // Self-healing fallback: if Worker succeeded for schedules but did not
+        // provide a fresh emergency observation while an emergency alert is
+        // currently stale on the device, refresh directly from DTEK in parallel
+        // without blocking schedule display.
+        unawaited(_refreshStaleEmergencyDirectly());
+        return schedules;
       } catch (error) {
         AppLogger.w('Worker schedules unavailable; using DTEK parser',
             tag: 'ScheduleSync', error: error.runtimeType);
       }
     }
     return _parser.fetchAllSchedules();
+  }
+
+  Future<void> _refreshStaleEmergencyDirectly() async {
+    try {
+      final status = await EmergencyStatusService().read();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (status.active == true && !status.isFreshAt(nowMs)) {
+        AppLogger.i(
+          'Emergency status still stale after Worker sync; refreshing directly from DTEK',
+          tag: 'ScheduleSync',
+        );
+        await _parser.fetchSnapshot();
+      }
+    } catch (error) {
+      AppLogger.d(
+          'Direct stale-emergency fallback skipped (${error.runtimeType})',
+          tag: 'ScheduleSync');
+    }
   }
 
   Future<ParserFetchResult> fetchSnapshotAndPublish() async {

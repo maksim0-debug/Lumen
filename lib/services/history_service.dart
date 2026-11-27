@@ -12,6 +12,7 @@ import 'preferences_helper.dart';
 import 'schedule_clock.dart';
 import 'schedule_change_notification_store.dart';
 import 'android_fetch_coordinator.dart';
+import 'address_storage_service.dart';
 import 'schedule_day_store.dart';
 
 class HistoryService {
@@ -137,6 +138,7 @@ class HistoryService {
         await ScheduleChangeNotificationStore.createSchema(db);
         await ScheduleDayStore.createSchema(db);
         await AndroidFetchCoordinator.createSchema(db);
+        await AddressStorageService.createSchema(db);
         // Ensure all required tables exist even if imported from legacy/partial backups
         await db.execute('''
           CREATE TABLE IF NOT EXISTS schedule_history (

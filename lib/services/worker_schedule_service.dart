@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../models/emergency_status.dart';
 import '../models/schedule_snapshot.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
+import 'emergency_status_service.dart';
 import 'schedule_ingestion_service.dart';
 
 class WorkerScheduleService {
@@ -12,9 +14,13 @@ class WorkerScheduleService {
       'https://lumen-schedule-monitor.maksim0.workers.dev';
   final Uri endpoint;
   final ScheduleIngestionService ingestion;
+  final EmergencyStatusService? emergencyStatus;
   final Future<Object?> Function(Uri)? request;
   WorkerScheduleService(
-      {Uri? endpoint, ScheduleIngestionService? ingestion, this.request})
+      {Uri? endpoint,
+      ScheduleIngestionService? ingestion,
+      this.emergencyStatus,
+      this.request})
       : endpoint = endpoint ?? Uri.parse(defaultEndpoint),
         ingestion = ingestion ?? ScheduleIngestionService();
 
@@ -72,6 +78,7 @@ class WorkerScheduleService {
       AppLogger.w('Worker publication rejected; retaining local source state',
           tag: 'ScheduleSync', error: error);
     }
+    await _observeEmergency(raw['emergency']);
     final schedules = await ingestion.history.getLastKnownSchedules();
     if (schedules.isEmpty) {
       throw const FormatException('No usable Worker schedules');
@@ -83,6 +90,31 @@ class WorkerScheduleService {
           tag: 'ScheduleSync', error: error.runtimeType);
     }
     return schedules;
+  }
+
+  Future<void> _observeEmergency(Object? raw) async {
+    if (raw is! Map) return;
+    final active = raw['active'];
+    final observedAt = raw['observedAt'];
+    if (active is! bool || observedAt is! int || observedAt <= 0) return;
+    final nowMs = ingestion.now().millisecondsSinceEpoch;
+    final isPossible = active && raw['isPossible'] == true;
+    final noticeText = raw['noticeText'] is String ? raw['noticeText'] as String : '';
+    final observation = EmergencyObservation(
+      active,
+      observedAt,
+      confirmed: true,
+      isPossible: isPossible,
+      noticeText: noticeText,
+    );
+    if (!observation.isValidAt(nowMs)) return;
+    try {
+      final service = emergencyStatus ?? EmergencyStatusService();
+      await service.observe(observation, now: nowMs);
+    } catch (error) {
+      AppLogger.w('Cannot persist Worker emergency observation',
+          tag: 'ScheduleSync', error: error.runtimeType);
+    }
   }
 
   Future<void> syncHistory() async {

@@ -1,0 +1,508 @@
+import 'dart:convert';
+
+import '../models/address_models.dart';
+import 'parser_service.dart';
+
+/// Pure, deterministic parser for DTEK Kyiv Regional Power Grids address catalog,
+/// CSRF metadata, `/ua/ajax` `getHomeNum` responses, and verbatim notice rendering.
+class DtekHouseParser {
+  static const String _noBlackoutMessage =
+      'Якщо в даний момент у вас відсутнє світло, імовірно виникла аварійна '
+      'ситуація, або діють стабілізаційні або екстрені відключення. Просимо '
+      'перевірити інформацію через 15 хвилин, саме стільки часу потрібно для '
+      'оновлення даних на сайті.';
+
+  static const String _extraNoBlackoutMessage =
+      'У разі відсутності світла у зоні, що гарантує його наявність '
+      '(на графіку – білий колір), оформіть заявку нижче.';
+
+  static const String _voluntarilyMessage =
+      'Для отримання інформації про графік відключень за Вашою адресою '
+      'звертайтеся до ОСББ/ЖЕК/Керуючої компанії.';
+
+  static const String _unscheduledEmergencyWarning =
+      'Увага!\nГрафіки стабілізаційних відключень не діють. Час відновлення '
+      'світла може змінюватись відповідно до ситуації в енергосистемі та '
+      'команд НЕК Укренерго';
+
+  static final RegExp _emergencyUnscheduledPattern =
+      RegExp(r'екстрен[а-яіїєґ]*');
+  static final RegExp _emergencyRepairPattern = RegExp(r'аварійн[а-яіїєґ]*');
+  static final RegExp _stabilizationPattern = RegExp(
+      r'стабілізаційн[а-яіїєґ]*|графік[а-яіїєґ]*\s+погодинн|погодинн[а-яіїєґ]*\s+відключ');
+  static final RegExp _plannedPattern = RegExp(r'планов[а-яіїєґ]*');
+  static final RegExp _prefixStripPattern = RegExp(
+      r'^(?:м\.|с\.|смт\.?|с-ще|сел\.|вул\.|пров\.|просп\.|пр-т|бульв\.|б-р|пл\.|наб\.|шосе|туп\.|узвіз|ж/м|с/т|ст\.|масив)\s*',
+      caseSensitive: false);
+
+  /// Extracts the `<meta name="csrf-token" content="...">` token from DTEK HTML.
+  static String? extractCsrfToken(String html) {
+    if (html.isEmpty) return null;
+    for (final match in RegExp(r'<meta\b[^>]*>', caseSensitive: false)
+        .allMatches(html)) {
+      final tag = match.group(0)!;
+      if (!RegExp(r'''name\s*=\s*["']csrf-token["']''', caseSensitive: false)
+          .hasMatch(tag)) {
+        continue;
+      }
+      final content = RegExp(r'''content\s*=\s*["']([^"']+)["']''',
+              caseSensitive: false)
+          .firstMatch(tag);
+      if (content != null) {
+        final token = content.group(1)!.trim();
+        if (token.isNotEmpty) return token;
+      }
+    }
+    return null;
+  }
+
+  /// Extracts `updateFact` timestamp from `<input name="updateFact">` or `DisconSchedule.fact`.
+  static String? extractUpdateFact(String html) {
+    if (html.isEmpty) return null;
+    for (final match in RegExp(r'<input\b[^>]*>', caseSensitive: false)
+        .allMatches(html)) {
+      final tag = match.group(0)!;
+      if (!RegExp(r'''name\s*=\s*["']updateFact["']''', caseSensitive: false)
+          .hasMatch(tag)) {
+        continue;
+      }
+      final value = RegExp(r'''value\s*=\s*["']([^"']*)["']''',
+              caseSensitive: false)
+          .firstMatch(tag);
+      if (value != null && value.group(1)!.trim().isNotEmpty) {
+        return value.group(1)!.trim();
+      }
+    }
+    final factUpdate = RegExp(
+            r'''DisconSchedule\.fact\s*=\s*\{[^;]*?"update"\s*:\s*"([^"]+)"''')
+        .firstMatch(html);
+    if (factUpdate != null && factUpdate.group(1)!.trim().isNotEmpty) {
+      return factUpdate.group(1)!.trim();
+    }
+    return null;
+  }
+
+  /// Extracts `DisconSchedule.streets = { "<city>": ["<street>", ...] }` from HTML.
+  static Map<String, List<String>> extractStreetsCatalogFromHtml(String html) {
+    final literal = _extractJsAssignmentObject(html, 'DisconSchedule.streets');
+    if (literal.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(literal);
+      return parseStreetsMap(decoded);
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Parses `streets` map from either `DisconSchedule.streets` or `/ua/ajax` `getStreets`.
+  static Map<String, List<String>> parseStreetsMap(Object? raw) {
+    final Object? source = raw is Map && raw['streets'] is Map
+        ? raw['streets']
+        : raw;
+    if (source is! Map) return const {};
+    final catalog = <String, List<String>>{};
+    for (final entry in source.entries) {
+      final city = entry.key?.toString().trim() ?? '';
+      if (city.isEmpty) continue;
+      final value = entry.value;
+      if (value is! List) continue;
+      final streets = <String>[];
+      for (final item in value) {
+        if (item == null) continue;
+        streets.add(item.toString());
+      }
+      catalog[city] = List.unmodifiable(streets);
+    }
+    return catalog;
+  }
+
+  /// Classifies a house's outage status from DTEK `type` and `sub_type` fields.
+  static HouseOutageKind classifyOutage({
+    required String rawType,
+    required String subType,
+    required String startDate,
+    required String endDate,
+  }) {
+    final cleanSub = subType.trim();
+    final cleanStart = startDate.trim();
+    final cleanEnd = endDate.trim();
+    final cleanType = rawType.trim();
+
+    if (cleanSub.isEmpty &&
+        cleanStart.isEmpty &&
+        cleanEnd.isEmpty &&
+        cleanType.isEmpty) {
+      return HouseOutageKind.powerOn;
+    }
+
+    final normalized = cleanSub.toLowerCase().replaceAll('i', 'і');
+
+    // Planned repair works: DTEK type "1" or explicit "планові" wording.
+    if (cleanType == '1' || _plannedPattern.hasMatch(normalized)) {
+      return HouseOutageKind.plannedRepair;
+    }
+
+    // Stabilization outage per hourly schedule (even though DTEK uses type "2").
+    if (_stabilizationPattern.hasMatch(normalized) &&
+        !_emergencyUnscheduledPattern.hasMatch(normalized) &&
+        !_emergencyRepairPattern.hasMatch(normalized)) {
+      return HouseOutageKind.stabilization;
+    }
+
+    // Emergency unscheduled outage suspending hourly schedules.
+    if (_emergencyUnscheduledPattern.hasMatch(normalized)) {
+      return HouseOutageKind.emergencyUnscheduled;
+    }
+
+    // Local emergency repair works (e.g. "Аварійні ремонтні роботи").
+    if (_emergencyRepairPattern.hasMatch(normalized)) {
+      return HouseOutageKind.emergencyRepair;
+    }
+
+    // Fallback: if DTEK still marks type == "2" with an unknown non-empty outage reason.
+    if (cleanType == '2' && cleanSub.isNotEmpty) {
+      return HouseOutageKind.emergencyRepair;
+    }
+
+    // If neither emergency, repair, planned, nor stabilization is indicated, treat as powerOn.
+    return HouseOutageKind.powerOn;
+  }
+
+  /// Normalizes DTEK `sub_type_reason` array into valid Lumen group keys (`GPVx.y`).
+  static List<String> normalizeGroups(Object? rawReasons) {
+    if (rawReasons is! List) return const [];
+    final seen = <String>{};
+    final result = <String>[];
+    for (final item in rawReasons) {
+      final raw = item?.toString().trim() ?? '';
+      if (raw.isEmpty) continue;
+      final normalized = _normalizeGroupKey(raw);
+      if (normalized != null && seen.add(normalized)) {
+        result.add(normalized);
+      }
+    }
+    return List.unmodifiable(result);
+  }
+
+  static String? _normalizeGroupKey(String raw) {
+    final upper = raw.toUpperCase().replaceAll(' ', '');
+    if (ParserService.allGroups.contains(upper)) return upper;
+    final match = RegExp(r'([1-6]\.[12])').firstMatch(upper);
+    if (match != null) {
+      final candidate = 'GPV${match.group(1)}';
+      if (ParserService.allGroups.contains(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  /// Reconstructs the verbatim DTEK notice message matching `discon-schedule.js` `alertMessageBlock`.
+  static String buildDtekNoticeMessage({
+    required HouseOutageKind kind,
+    required String rawType,
+    required String subType,
+    required String startDate,
+    required String endDate,
+    required bool hasVoluntarilyNote,
+    required bool hasCekNote,
+    required String cekText,
+    required String updateTimestamp,
+  }) {
+    final parts = <String>[];
+
+    final isNoOutagePayload = subType.trim().isEmpty &&
+        startDate.trim().isEmpty &&
+        endDate.trim().isEmpty;
+
+    if (isNoOutagePayload) {
+      if (hasCekNote && cekText.trim().isNotEmpty) {
+        parts.add(cekText.trim());
+      } else {
+        parts.add(_noBlackoutMessage);
+        if (hasVoluntarilyNote) {
+          parts.add(_voluntarilyMessage);
+        }
+        parts.add(_extraNoBlackoutMessage);
+      }
+    } else {
+      final reasonText = rawType.trim() == '1'
+          ? 'планові ремонтні роботи'
+          : (subType.trim().isNotEmpty ? subType.trim() : 'відключення електроенергії');
+      final lines = <String>[
+        'За вашою адресою в даний момент відсутня електроенергія',
+        'Причина: $reasonText',
+      ];
+      if (startDate.trim().isNotEmpty) {
+        lines.add('Час початку – ${startDate.trim()}');
+      }
+      if (endDate.trim().isNotEmpty) {
+        lines.add('Орієнтовний час відновлення електроенергії – до ${endDate.trim()}');
+      }
+      parts.add(lines.join('\n'));
+      if (hasVoluntarilyNote) {
+        parts.add(_voluntarilyMessage);
+      }
+    }
+
+    if (updateTimestamp.trim().isNotEmpty) {
+      parts.add('Дата оновлення інформації – ${updateTimestamp.trim()}');
+    }
+
+    if (kind == HouseOutageKind.emergencyUnscheduled) {
+      parts.add(_unscheduledEmergencyWarning);
+    }
+
+    return parts.join('\n\n');
+  }
+
+  /// Parses the JSON returned by `POST /ua/ajax` (`method=getHomeNum`).
+  static Map<String, HouseOutageStatus> parseGetHomeNumResponse(
+    Map<String, dynamic> response, {
+    required String city,
+    required String street,
+    String cekText = '',
+    int? fetchedAt,
+  }) {
+    if (response['result'] != true) {
+      throw const FormatException('DTEK getHomeNum returned result != true');
+    }
+    final data = response['data'];
+    if (data is! Map) {
+      throw const FormatException('DTEK getHomeNum response missing data map');
+    }
+    final updateTimestamp = response['updateTimestamp']?.toString().trim() ?? '';
+    final timestamp = fetchedAt ?? DateTime.now().millisecondsSinceEpoch;
+    final parsed = <String, HouseOutageStatus>{};
+
+    for (final entry in data.entries) {
+      final house = entry.key?.toString().trim() ?? '';
+      if (house.isEmpty) continue;
+      final value = entry.value;
+      if (value is! Map) continue;
+
+      final rawType = value['type']?.toString().trim() ?? '';
+      final subType = value['sub_type']?.toString().trim() ?? '';
+      final startDate = value['start_date']?.toString().trim() ?? '';
+      final endDate = value['end_date']?.toString().trim() ?? '';
+      final groups = normalizeGroups(value['sub_type_reason']);
+      final hasVoluntarily = _isTruthy(value['voluntarily']);
+      final hasCek = _isTruthy(value['cek']);
+
+      final kind = classifyOutage(
+        rawType: rawType,
+        subType: subType,
+        startDate: startDate,
+        endDate: endDate,
+      );
+
+      final message = buildDtekNoticeMessage(
+        kind: kind,
+        rawType: rawType,
+        subType: subType,
+        startDate: startDate,
+        endDate: endDate,
+        hasVoluntarilyNote: hasVoluntarily,
+        hasCekNote: hasCek,
+        cekText: cekText,
+        updateTimestamp: updateTimestamp,
+      );
+
+      parsed[house] = HouseOutageStatus(
+        city: city,
+        street: street,
+        house: house,
+        kind: kind,
+        rawType: rawType,
+        subType: subType,
+        startDate: startDate,
+        endDate: endDate,
+        groups: groups,
+        hasVoluntarilyNote: hasVoluntarily,
+        hasCekNote: hasCek,
+        cekText: cekText,
+        updateTimestamp: updateTimestamp,
+        fetchedAt: timestamp,
+        fullDtekMessage: message,
+      );
+    }
+
+    return parsed;
+  }
+
+  /// Looks up a house in a parsed `getHomeNum` map with exact match first,
+  /// then case- and Cyrillic/Latin-homoglyph-insensitive fallback (e.g. `10A` vs `10А`).
+  static HouseOutageStatus? findHouseInStreetMap(
+    Map<String, HouseOutageStatus> houses,
+    String targetHouse,
+  ) {
+    final exact = houses[targetHouse];
+    if (exact != null) return exact;
+    final trimmed = targetHouse.trim();
+    if (houses.containsKey(trimmed)) return houses[trimmed];
+    final targetNorm = _normalizeHouseKey(trimmed);
+    for (final entry in houses.entries) {
+      if (_normalizeHouseKey(entry.key) == targetNorm) {
+        return entry.value;
+      }
+    }
+    if (houses.length == 1 && houses.containsKey('-')) {
+      return houses['-'];
+    }
+    return null;
+  }
+
+  static String _normalizeHouseKey(String value) {
+    // Normalize Latin homoglyphs to Cyrillic so user typing "10A" finds "10А".
+    const replacements = {
+      'a': 'а',
+      'b': 'в',
+      'c': 'с',
+      'e': 'е',
+      'h': 'н',
+      'i': 'і',
+      'k': 'к',
+      'm': 'м',
+      'o': 'о',
+      'p': 'р',
+      't': 'т',
+      'x': 'х',
+    };
+    final lower = value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final buffer = StringBuffer();
+    for (var i = 0; i < lower.length; i++) {
+      final ch = lower[i];
+      buffer.write(replacements[ch] ?? ch);
+    }
+    return buffer.toString();
+  }
+
+  /// Naturally sorts house numbers: `1, 2, 2А, 3, 10, 10А, 12`.
+  static List<String> sortHouseNumbers(Iterable<String> houses) {
+    final list = houses.toList();
+    list.sort((a, b) {
+      final aParts = _splitNatural(a);
+      final bParts = _splitNatural(b);
+      final minLen = aParts.length < bParts.length ? aParts.length : bParts.length;
+      for (var i = 0; i < minLen; i++) {
+        final ap = aParts[i];
+        final bp = bParts[i];
+        final an = int.tryParse(ap);
+        final bn = int.tryParse(bp);
+        final cmp = (an != null && bn != null)
+            ? an.compareTo(bn)
+            : ap.toLowerCase().compareTo(bp.toLowerCase());
+        if (cmp != 0) return cmp;
+      }
+      return aParts.length.compareTo(bParts.length);
+    });
+    return list;
+  }
+
+  static List<String> _splitNatural(String value) {
+    return RegExp(r'\d+|\D+')
+        .allMatches(value.trim())
+        .map((m) => m.group(0)!)
+        .toList();
+  }
+
+  /// Smart Ukrainian-normalized search for cities and streets.
+  /// Prioritizes exact/prefix matches after stripping common prefixes (`м.`, `вул.`, `пров.`).
+  static List<String> searchNormalized(
+    Iterable<String> items,
+    String query, {
+    int limit = 60,
+  }) {
+    final cleanQuery = _normalizeSearchText(query);
+    if (cleanQuery.isEmpty) {
+      return items.take(limit).toList();
+    }
+    final strippedQuery =
+        cleanQuery.replaceFirst(_prefixStripPattern, '').trim();
+    final effectiveQuery =
+        strippedQuery.isNotEmpty ? strippedQuery : cleanQuery;
+
+    final exactPrefix = <String>[];
+    final wordBoundary = <String>[];
+    final contains = <String>[];
+
+    for (final item in items) {
+      final normItem = _normalizeSearchText(item);
+      final strippedItem =
+          normItem.replaceFirst(_prefixStripPattern, '').trim();
+
+      if (normItem.startsWith(cleanQuery) ||
+          strippedItem.startsWith(effectiveQuery)) {
+        exactPrefix.add(item);
+      } else if (normItem.contains(' $effectiveQuery') ||
+          normItem.contains('-$effectiveQuery')) {
+        wordBoundary.add(item);
+      } else if (normItem.contains(effectiveQuery) ||
+          normItem.contains(cleanQuery)) {
+        contains.add(item);
+      }
+    }
+
+    final result = <String>[];
+    for (final bucket in [exactPrefix, wordBoundary, contains]) {
+      for (final item in bucket) {
+        result.add(item);
+        if (result.length >= limit) return result;
+      }
+    }
+    return result;
+  }
+
+  static String _normalizeSearchText(String input) {
+    return input
+        .trim()
+        .toLowerCase()
+        .replaceAll('i', 'і')
+        .replaceAll('’', "'")
+        .replaceAll('`', "'")
+        .replaceAll('ʼ', "'")
+        .replaceAll(RegExp(r'\s+'), ' ');
+  }
+
+  static bool _isTruthy(Object? value) {
+    if (value == null) return false;
+    if (value is bool) return value;
+    if (value is num) return value != 0;
+    if (value is String) {
+      final trimmed = value.trim().toLowerCase();
+      return trimmed.isNotEmpty && trimmed != 'false' && trimmed != '0';
+    }
+    return true;
+  }
+
+  static String _extractJsAssignmentObject(String html, String symbol) {
+    final pattern = RegExp('${RegExp.escape(symbol)}\\s*=\\s*');
+    for (final match in pattern.allMatches(html)) {
+      final start = match.end;
+      if (start >= html.length || html[start] != '{') continue;
+      var depth = 0;
+      var quoted = false;
+      var escaped = false;
+      for (var i = start; i < html.length; i++) {
+        final c = html[i];
+        if (quoted) {
+          if (escaped) {
+            escaped = false;
+          } else if (c == r'\') {
+            escaped = true;
+          } else if (c == '"') {
+            quoted = false;
+          }
+        } else if (c == '"') {
+          quoted = true;
+        } else if (c == '{') {
+          depth++;
+        } else if (c == '}') {
+          depth--;
+          if (depth == 0) {
+            return html.substring(start, i + 1);
+          }
+        }
+      }
+    }
+    return '';
+  }
+}
