@@ -13,6 +13,7 @@ import 'package:lumen/services/schedule_clock.dart';
 class _Plugin extends Fake implements FlutterLocalNotificationsPlugin {
   final pending = <int, PendingNotificationRequest>{};
   final scheduled = <int>[];
+  final scheduledTitles = <int, String>{};
   final shown = <int>[];
   final shownChannels = <String?>[];
   final cancelled = <int>[];
@@ -46,6 +47,7 @@ class _Plugin extends Fake implements FlutterLocalNotificationsPlugin {
     if (call.memberName == #zonedSchedule) {
       final id = call.positionalArguments[0] as int;
       scheduled.add(id);
+      scheduledTitles[id] = call.positionalArguments[1] as String;
       if (id == failedSchedule) {
         return Future<void>.error(StateError('Schedule failed'));
       }
@@ -123,6 +125,7 @@ void main() {
           .add(const Duration(seconds: 57));
       await update(_schedule(18, 20));
       expect(plugin.scheduled, [18002]);
+      expect(plugin.scheduledTitles[18002], 'Увага!');
       expect(plugin.cancelled, isEmpty);
       expect(plugin.shown, isEmpty);
       expect(plugin.pending.keys, [18002]);
@@ -137,6 +140,7 @@ void main() {
           .add(const Duration(seconds: 59));
       await update(_schedule(18, 20));
       expect(plugin.scheduled, [18002]);
+      expect(plugin.scheduledTitles[18002], 'Увага!');
       expect(plugin.cancelled, isEmpty);
     });
 
@@ -197,6 +201,8 @@ void main() {
       await update(_schedule(18, 20), group: 'GPV2.1', cancelExisting: false);
       expect(plugin.cancelled, isEmpty);
       expect(plugin.scheduled, [18002, 218002]);
+      expect(plugin.scheduledTitles[18002], 'Група 1.1: Увага!');
+      expect(plugin.scheduledTitles[218002], 'Група 2.1: Увага!');
       await prefs.setStringList('notification_groups', ['GPV2.1']);
       await update(_schedule(18, 20), group: 'GPV2.1');
       // Switching to a single group also removes the multi-group title prefix.

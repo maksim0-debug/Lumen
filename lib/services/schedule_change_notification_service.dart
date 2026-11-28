@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'android_outage_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../models/schedule_snapshot.dart';
@@ -84,9 +86,21 @@ class ScheduleChangeNotificationService {
     return 'group_$clean${versioned ? clientTopicSuffix : ''}${dayType == 'tomorrow' ? '_tomorrow' : ''}';
   }
 
-  Future<void> acknowledge(ScheduleChangeEvent event) => _store
-      .observe(event, nowMs: _now().millisecondsSinceEpoch, handled: true)
-      .then((_) {});
+  Future<void> acknowledge(ScheduleChangeEvent event) async {
+    final observation = await _store.observe(event,
+        nowMs: _now().millisecondsSinceEpoch, handled: true);
+    if (Platform.isAndroid &&
+        observation != ScheduleNotificationObservation.rejected) {
+      await _dismissSchedule(event);
+    }
+  }
+
+  static Future<void> _dismissSchedule(ScheduleChangeEvent event) =>
+      AndroidOutageNotifications.dismiss(
+          NotificationService.immediateGroupNotificationBaseId +
+              NotificationService.getGroupIndex(event.group),
+          AndroidOutageNotifications.scheduleTag(event),
+          version: event.sourceVersion);
 
   ScheduleChangeNotificationService({
     ScheduleChangeNotificationStore? store,
@@ -95,13 +109,44 @@ class ScheduleChangeNotificationService {
     DateTime Function()? now,
   })  : _store = store ?? ScheduleChangeNotificationStore(),
         _preferences = preferences ?? PreferencesHelper.getSafeInstance,
-        _show = show ?? _showNotification,
+        _show = show ??
+            ((claim) async => showScheduleCard(claim,
+                includeGroup: await NotificationService.shouldIncludeGroupTitle(
+                    preferences ?? PreferencesHelper.getSafeInstance))),
         _now = now ?? ScheduleClock.now;
 
-  static Future<void> _showNotification(ScheduleNotificationClaim claim) {
+  static Future<void> showScheduleCard(ScheduleNotificationClaim claim,
+      {bool? includeGroup}) async {
     final event = claim.event;
+    final showGroup =
+        includeGroup ?? await NotificationService.shouldIncludeGroupTitle();
+    if (Platform.isAndroid) {
+      await NotificationService().prepareAndroidCards();
+      final date = DateTime.parse(event.targetDate);
+      final index = NotificationService.getGroupIndex(event.group);
+      final correction = event.reminderCorrection(
+          await AndroidOutageNotifications.visibleReminder(index),
+          claim.previousHash);
+      return AndroidOutageNotifications.info(
+          kind: 'schedule',
+          id: NotificationService.immediateGroupNotificationBaseId + index,
+          tag: AndroidOutageNotifications.scheduleTag(event),
+          title: event.title(
+              absoluteDate: true,
+              includeGroup: showGroup,
+              published:
+                  claim.previousHash == null || claim.previousHash == '9' * 24),
+          body:
+              correction ?? event.body(claim.previousHash, absoluteDate: true),
+          version: event.sourceVersion,
+          date: event.targetDate,
+          group: index,
+          limit: ScheduleClock.calendar(date.year, date.month, date.day + 1)
+              .millisecondsSinceEpoch);
+    }
     return NotificationService().showImmediate(
       event.title(
+          includeGroup: showGroup,
           published:
               claim.previousHash == null || claim.previousHash == '9' * 24),
       event.body(claim.previousHash),
@@ -211,6 +256,11 @@ class ScheduleChangeNotificationService {
     }
     (Object, StackTrace)? failure;
     for (final (event, allowed, observation) in observations) {
+      if (Platform.isAndroid &&
+          event.isWithdrawal &&
+          observation != ScheduleNotificationObservation.rejected) {
+        await _dismissSchedule(event);
+      }
       if (!deliver ||
           !allowed ||
           event.isWithdrawal ||

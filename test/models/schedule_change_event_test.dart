@@ -65,5 +65,16 @@ void main() {
     expect(event(hash, 'today').title(), 'Графік змінено! (Група 2.1)');
     expect(event(hash, 'tomorrow').title(),
         'Графік на ЗАВТРА змінено! (Група 2.1)');
+
+    expect(event(hash, 'today').title(published: true, includeGroup: false),
+        'Опубліковано графік на СЬОГОДНІ!');
+    expect(
+        event(hash, 'tomorrow')
+            .title(published: true, absoluteDate: true, includeGroup: false),
+        'Опубліковано графік на 10.10.2026!');
+    expect(event(hash, 'today').title(includeGroup: false), 'Графік змінено!');
+    expect(
+        event(hash, 'tomorrow').title(absoluteDate: true, includeGroup: false),
+        'Графік на 10.10.2026 змінено!');
   });
 }

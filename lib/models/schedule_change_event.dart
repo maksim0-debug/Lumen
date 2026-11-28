@@ -89,15 +89,69 @@ class ScheduleChangeEvent {
     return event;
   }
 
-  String title({bool published = false}) {
+  String get _calendarLabel =>
+      AppFormatters.formatDate(DateTime.parse(targetDate));
+
+  String title({
+    bool published = false,
+    bool absoluteDate = false,
+    bool includeGroup = true,
+  }) {
+    final base = switch ((published, dayType == 'tomorrow', absoluteDate)) {
+      (true, true, true) => 'Опубліковано графік на $_calendarLabel!',
+      (false, true, true) => 'Графік на $_calendarLabel змінено!',
+      (true, true, false) => 'Опубліковано графік на ЗАВТРА!',
+      (true, false, _) => 'Опубліковано графік на СЬОГОДНІ!',
+      (false, true, false) => 'Графік на ЗАВТРА змінено!',
+      (false, false, _) => 'Графік змінено!',
+    };
+    if (!includeGroup) return base;
     final name = AppFormatters.formatGroupName(group);
-    if (published) {
-      return 'Опубліковано графік на ${dayType == 'tomorrow' ? 'ЗАВТРА' : 'СЬОГОДНІ'}! ($name)';
-    }
-    return 'Графік${dayType == 'tomorrow' ? ' на ЗАВТРА' : ''} змінено! ($name)';
+    return name.isEmpty ? base : '$base ($name)';
   }
 
-  String body(String? previousHash) {
+  /// Explain the change affecting a reminder already present in the shade.
+  String? reminderCorrection(
+      ({int time, bool restoration})? reminder, String? previousHash) {
+    if (reminder == null ||
+        previousHash == null ||
+        !DailySchedule.isValidCode(previousHash)) {
+      return null;
+    }
+    final event =
+        ScheduleClock.from(DateTime.fromMillisecondsSinceEpoch(reminder.time));
+    if (AppFormatters.formatDateKey(event) != targetDate) return null;
+    final off = !reminder.restoration;
+    final slot = event.hour * 2 + event.minute ~/ 30;
+    Set<int> transitions(DailySchedule day) {
+      final slots = day.toSlots();
+      return {
+        for (var i = 0; i < slots.length; i++)
+          if (off
+              ? slots[i] == SlotStatus.off &&
+                  (i == 0 || slots[i - 1] != SlotStatus.off)
+              : slots[i] == SlotStatus.on &&
+                  i > 0 &&
+                  (slots[i - 1] == SlotStatus.off ||
+                      slots[i - 1] == SlotStatus.maybe))
+            i
+      };
+    }
+
+    final before = transitions(DailySchedule.fromEncodedString(previousHash));
+    final after = transitions(schedule);
+    if (!before.contains(slot) || after.contains(slot)) return null;
+    String clock(int i) =>
+        '${(i ~/ 2).toString().padLeft(2, '0')}:${i.isEven ? "00" : "30"}';
+    final name = off ? 'Відключення' : 'Відновлення';
+    final added = after.difference(before);
+    if (before.difference(after).length == 1 && added.length == 1) {
+      return '$name перенесено з ${clock(slot)} на ${clock(added.single)}.';
+    }
+    return '$name о ${clock(slot)} прибрано з графіка.';
+  }
+
+  String body(String? previousHash, {bool absoluteDate = false}) {
     if (previousHash == null || previousHash == '9' * 24) {
       final minutes = schedule.totalOutageMinutes;
       return minutes == 0
@@ -109,7 +163,8 @@ class ScheduleChangeEvent {
             DailySchedule.fromEncodedString(previousHash).totalOutageMinutes,
         newMinutes: schedule.totalOutageMinutes);
     return dayType == 'tomorrow'
-        ? message.replaceAll('на сьогодні', 'на завтра')
+        ? message.replaceAll(
+            'на сьогодні', absoluteDate ? 'на $_calendarLabel' : 'на завтра')
         : message;
   }
 }

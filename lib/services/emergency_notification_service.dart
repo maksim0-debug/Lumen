@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'android_outage_notifications.dart';
 import '../models/emergency_status.dart';
 import 'app_logger.dart';
 import 'emergency_status_service.dart';
@@ -24,21 +26,38 @@ class EmergencyNotificationService {
     return prefs.getBool('notify_emergency_outages') ?? true;
   }
 
-  static Future<void> _showNotification(bool active, bool isPossible) =>
-      NotificationService().showImmediate(
-        active
-            ? (isPossible
-                ? 'Можливі екстрені відключення'
-                : 'Екстрені відключення')
-            : 'Екстрені відключення скасовано',
-        active
-            ? (isPossible
-                ? 'ДТЕК повідомляє про можливі або локальні відключення. Перевірте повідомлення ДТЕК.'
-                : 'ДТЕК повідомляє про екстрені відключення. Можливі відхилення від графіків.')
-            : 'ДТЕК повідомляє про скасування екстрених відключень.',
-        notificationId: NotificationService.emergencyNotificationId,
-        rethrowOnError: true,
-      );
+  static Future<void> _showNotification(EmergencyStatus status) async {
+    final active = status.active!;
+    final isPossible = status.isPossible;
+    final title = active
+        ? (isPossible ? 'Можливі екстрені відключення' : 'Екстрені відключення')
+        : 'Екстрені відключення скасовано';
+    final body = active
+        ? (isPossible
+            ? 'ДТЕК повідомляє про можливі або локальні відключення. Перевірте повідомлення ДТЕК.'
+            : 'ДТЕК повідомляє про екстрені відключення. Можливі відхилення від графіків.')
+        : 'ДТЕК повідомляє про скасування екстрених відключень.';
+    if (Platform.isAndroid) {
+      await NotificationService().prepareAndroidCards();
+      return AndroidOutageNotifications.info(
+          kind: 'emergency',
+          id: NotificationService.emergencyNotificationId,
+          tag: AndroidOutageNotifications.emergencyTag,
+          title: title,
+          body: body,
+          version: status.changedAt,
+          activeEmergency: active,
+          limit: active
+              ? status.observedAt + EmergencyStatus.freshness.inMilliseconds
+              : null);
+    }
+    return NotificationService().showImmediate(
+      title,
+      body,
+      notificationId: NotificationService.emergencyNotificationId,
+      rethrowOnError: true,
+    );
+  }
 
   Future<bool> handlePush(Map<String, dynamic> data,
       {bool notify = true}) async {
@@ -69,11 +88,15 @@ class EmergencyNotificationService {
           !await _enabled()) {
         return;
       }
-      await statusService.deliverNotification(
-          status,
-          () =>
-              _show?.call(status.active!) ??
-              _showNotification(status.active!, status.isPossible));
+      await statusService.deliverNotification(status,
+          () => _show?.call(status.active!) ?? _showNotification(status));
+      if (Platform.isAndroid && status.active == true) {
+        await AndroidOutageNotifications.extendVisible(
+            NotificationService.emergencyNotificationId,
+            AndroidOutageNotifications.emergencyTag,
+            status.observedAt + EmergencyStatus.freshness.inMilliseconds,
+            version: status.changedAt);
+      }
       final latest = await statusService.read();
       if (latest.changedAt > status.changedAt) {
         await notifyStatus(latest, rethrowOnError: rethrowOnError);

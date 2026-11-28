@@ -1,0 +1,22 @@
+group 'ua.maksim0.lumen.notifications'
+version '1.0'
+
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'ua.maksim0.lumen.notifications'
+    compileSdk 35
+    defaultConfig {
+        minSdk 24
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'junit:junit:4.13.2'
+}

@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:lumen/models/schedule_change_event.dart';
 import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/services/dtek_snapshot.dart';
+import 'package:lumen/services/android_outage_notifications.dart';
+import 'package:lumen/services/schedule_reminder_plan.dart';
 import 'package:lumen/services/fcm_service.dart';
 import 'package:lumen/services/history_service.dart';
 import 'package:lumen/services/notification_service.dart';
@@ -61,6 +63,14 @@ class _DeviceQaState extends State<_DeviceQa> {
     const b = '111111110000000000000000';
     const c = '011111000000000000000000';
     final store = ScheduleChangeNotificationStore(database: () async => db);
+    // Android 16 may inject its own aggregate group header into activeNotifications.
+    // Count every app card (including unexpected legacy cards), excluding only that header.
+    Future<List<ActiveNotification>> appCards() async =>
+        (await plugin.getActiveNotifications()).where((card) =>
+            !(card.id == 0 && card.title == null &&
+              (card.tag?.contains('|g:Aggregate_') ?? false))).toList();
+
+    var scenario = 0;
     var displays = 0;
     var failDisplay = false;
     final service = ScheduleChangeNotificationService(
@@ -70,17 +80,7 @@ class _DeviceQaState extends State<_DeviceQa> {
           if (failDisplay) {
             throw StateError('Injected platform display failure');
           }
-          final e = claim.event;
-          await NotificationService().showImmediate(
-              e.title(), e.body(claim.previousHash),
-              groupName: e.group,
-              notificationId:
-                  NotificationService.immediateGroupNotificationBaseId +
-                      2 +
-                      (e.dayType == 'tomorrow' ? 100 : 0),
-              notificationTag: claim.identity,
-              onlyAlertOnce: true,
-              rethrowOnError: true);
+          await ScheduleChangeNotificationService.showScheduleCard(claim);
           displays++;
         });
     ScheduleChangeEvent event(String hash, int revision,
@@ -88,7 +88,8 @@ class _DeviceQaState extends State<_DeviceQa> {
         ScheduleChangeEvent(
             group: 'GPV2.1',
             targetDate: tomorrow ? tomorrowDate : date,
-            sourceVersion: midnight.millisecondsSinceEpoch + revision * 1000,
+            sourceVersion: midnight.millisecondsSinceEpoch +
+                (scenario * 10 + revision) * 1000,
             hash: hash,
             dayType: tomorrow ? 'tomorrow' : 'today');
     Map<String, dynamic> push(ScheduleChangeEvent e) => {
@@ -101,8 +102,23 @@ class _DeviceQaState extends State<_DeviceQa> {
           'dayType': e.dayType,
           'eventId': e.id,
         };
+    // Android enqueues notify/cancel work in system_server. Wait for the
+    // observable shade result before checking contents or starting another case.
+    Future<List<ActiveNotification>> shade(int expected) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      List<ActiveNotification> cards;
+      do {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        cards = await appCards();
+        if (cards.length == expected) return cards;
+      } while (DateTime.now().isBefore(deadline));
+      throw StateError('Expected $expected cards, saw ${cards.map((c) => (c.id, c.tag, c.title)).toList()}');
+    }
+
     Future<void> reset() async {
+      scenario++;
       await plugin.cancelAll();
+      await shade(0);
       await db.delete('schedule_notification_state');
       displays = 0;
       failDisplay = false;
@@ -162,10 +178,10 @@ class _DeviceQaState extends State<_DeviceQa> {
           initializeFirebase: () async {},
           refreshSchedules: () async {});
       require(displays == 1, 'Late background FCM repeated local fallback');
-      final active = await plugin.getActiveNotifications();
+      final active = await shade(1);
       require(active.length == 1, 'Android shade contains a duplicate');
-      require(active.single.title == 'Графік змінено! (Група 2.1)',
-          'Group title mismatch');
+      require(active.single.title == 'Графік змінено!',
+          'Single-group title mismatch');
       require(active.single.body == 'Світла стало БІЛЬШЕ на 1 год. 🎉',
           'Delta mismatch');
       await report(
@@ -180,16 +196,16 @@ class _DeviceQaState extends State<_DeviceQa> {
       await service.handlePush(push(event(a, 3)));
       await service.handlePush(push(event(a, 3)));
       require(displays == 2, '6 → 8 → 6 lost a change or repeated a delivery');
-      require((await plugin.getActiveNotifications()).length == 2,
-          'Real transitions missing from Android shade');
-      await report('6 → 8 → 6: two distinct Android notifications');
+      require((await shade(1)).length == 1,
+          'Revisions must share a visible card');
+      await report('6 → 8 → 6: two deliveries and one current Android card');
 
       await reset();
       await store.observe(event('1${'0' * 23}', 1),
           nowMs: now.millisecondsSinceEpoch, handled: true);
       await service.handlePush(push(event('01${'0' * 22}', 2)));
       require(
-          (await plugin.getActiveNotifications()).single.body ==
+          (await shade(1)).single.body ==
               'Змінився час відключень на сьогодні ⚡',
           'Equal-duration shift missed');
       await report('Equal outage duration, shifted hours: change displayed');
@@ -197,7 +213,7 @@ class _DeviceQaState extends State<_DeviceQa> {
       await reset();
       await service.acknowledge(event(b, 2));
       await service.handlePush(push(event(b, 2)));
-      require(displays == 0 && (await plugin.getActiveNotifications()).isEmpty,
+      require(displays == 0 && (await shade(0)).isEmpty,
           'Viewed graph repeated');
       await report('Viewed schedule + late push: no Android notification');
 
@@ -205,7 +221,7 @@ class _DeviceQaState extends State<_DeviceQa> {
       await Future.wait(
           List.generate(20, (_) => service.handlePush(push(event(b, 2)))));
       require(
-          displays == 1 && (await plugin.getActiveNotifications()).length == 1,
+          displays == 1 && (await shade(1)).length == 1,
           'Concurrent duplicate display');
       await report(
           '20 concurrent deliveries: one SQLite winner and one Android notification');
@@ -213,7 +229,7 @@ class _DeviceQaState extends State<_DeviceQa> {
       await reset();
       await service.handlePush(push(event(b, 2)));
       await service.handlePush(push(event(c, 2, tomorrow: true)));
-      final publications = await plugin.getActiveNotifications();
+      final publications = await shade(2);
       require(displays == 2 && publications.length == 2,
           'Today/tomorrow collision');
       require(
@@ -241,7 +257,7 @@ class _DeviceQaState extends State<_DeviceQa> {
       require(
           refreshes == 1 &&
               displays == 0 &&
-              (await plugin.getActiveNotifications()).isEmpty,
+              (await shade(0)).isEmpty,
           'Failed background display did not queue recovery');
       final pending = (await db.query('schedule_notification_state')).single;
       require(pending['pending_since'] != null && pending['claim_key'] == null,
@@ -250,7 +266,7 @@ class _DeviceQaState extends State<_DeviceQa> {
       await service.handlePush(push(event(b, 2)));
       await service.handlePush(push(event(b, 2)));
       require(
-          displays == 1 && (await plugin.getActiveNotifications()).length == 1,
+          displays == 1 && (await shade(1)).length == 1,
           'Recovered delivery missing or duplicated');
       await report(
           'Failed background display queues recovery and retries once');
@@ -266,11 +282,12 @@ class _DeviceQaState extends State<_DeviceQa> {
         'GPV2.1': FullSchedule(
           today: DailySchedule.fromEncodedString(b),
           tomorrow: DailySchedule.fromEncodedString(c),
-          lastUpdatedSource: '$sourceDate 00:00:01',
+          lastUpdatedSource:
+              '$sourceDate 00:${((scenario * 10 + 1) ~/ 60).toString().padLeft(2, '0')}:${((scenario * 10 + 1) % 60).toString().padLeft(2, '0')}',
         ),
       });
       require(
-          displays == 1 && (await plugin.getActiveNotifications()).length == 1,
+          displays == 1 && (await shade(1)).length == 1,
           'Conflicting today blocked tomorrow');
       require(
           (await db.query('schedule_notification_state',
@@ -279,6 +296,93 @@ class _DeviceQaState extends State<_DeviceQa> {
               a,
           'Conflict overwrote the accepted source version');
       await report('Conflicting today is rejected without blocking tomorrow');
+      await reset();
+      await service.handlePush(push(event(b, 2)));
+      await prefs.setInt(AndroidOutageNotifications.graceKey, 0);
+      await AndroidOutageNotifications.syncPolicy(prefs);
+      final start = ScheduleClock.now();
+      final edge = start.add(const Duration(seconds: 17));
+      final thresholds = [
+        for (final (id, seconds) in [(215001, 3), (215004, 10)])
+          ScheduleReminder(id, '', '', start.add(Duration(seconds: seconds)),
+              edge, 'Планове відключення', 'Поріг $seconds')
+      ];
+      await AndroidOutageNotifications.plan(2, start, '', thresholds);
+      Future<void> waitFor(
+          bool Function(List<ActiveNotification>) condition) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
+        while (DateTime.now().isBefore(deadline)) {
+          if (condition(await appCards())) return;
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+        throw StateError(
+            'Unexpected cards: ${(await appCards()).map((c) => c.body).toList()}');
+      }
+
+      await waitFor((cards) =>
+          cards.length == 2 && cards.any((c) => c.body == 'Поріг 3'));
+      await waitFor((cards) =>
+          cards.length == 2 && cards.any((c) => c.body == 'Поріг 10'));
+      await waitFor((cards) =>
+          cards.length == 1 &&
+          cards.single.tag ==
+              AndroidOutageNotifications.scheduleTag(event(b, 2)));
+      await report(
+          'Native thresholds replace one card, then expire independently of the publication');
+      await prefs.setInt(AndroidOutageNotifications.graceKey, 60);
+      await AndroidOutageNotifications.syncPolicy(prefs);
+      final second = ScheduleClock.now();
+      final secondEdge = second.add(const Duration(seconds: 8));
+      final grant = ScheduleReminder(
+          215002,
+          '',
+          '',
+          second.add(const Duration(seconds: 3)),
+          secondEdge,
+          'Планове відключення',
+          'Година після події');
+      await AndroidOutageNotifications.plan(2, second, '', [grant]);
+      await waitFor((cards) => cards.any((c) => c.body == grant.cardBody));
+      await Future<void>.delayed(secondEdge.difference(ScheduleClock.now()) +
+          const Duration(seconds: 1));
+      require(
+          (await appCards())
+              .any((c) => c.body == grant.cardBody),
+          'Card disappeared at event despite one-hour grace');
+      await prefs.setInt(AndroidOutageNotifications.graceKey, 0);
+      await AndroidOutageNotifications.syncPolicy(prefs);
+      await waitFor((cards) =>
+          cards.length == 1 &&
+          cards.single.tag ==
+              AndroidOutageNotifications.scheduleTag(event(b, 2)));
+      await report(
+          'Grace survives the event and a new setting shortens an already-visible card');
+
+      final third = ScheduleClock.now();
+      final cancelled = ScheduleReminder(
+          215004,
+          '',
+          '',
+          third.add(const Duration(seconds: 4)),
+          third.add(const Duration(seconds: 20)),
+          'Скасовано',
+          'Obsolete alarm');
+      await AndroidOutageNotifications.plan(2, third, '', [cancelled]);
+      await AndroidOutageNotifications.plan(2, third, '', []);
+      await Future<void>.delayed(const Duration(seconds: 5));
+      require((await appCards()).length == 1,
+          'Withdrawn alarm fired');
+      await report(
+          'Withdrawing a plan cancels its alarm without clearing the schedule card');
+      await AndroidOutageNotifications.clearPlans();
+      if (const bool.fromEnvironment('LUMEN_QA_HEADLESS')) {
+        final armed = ScheduleClock.now();
+        final fire = armed.add(const Duration(seconds: 24));
+        final expiry = armed.add(const Duration(seconds: 44));
+        await AndroidOutageNotifications.plan(2, armed, '', [
+          ScheduleReminder(215002, '', '', fire, expiry, 'Headless QA', 'Process-death delivery')
+        ]);
+      }
       debugPrint('LUMEN_NOTIFICATION_QA: COMPLETE ${results.length} passed');
     } catch (error, stack) {
       results.add('FAIL: $error');

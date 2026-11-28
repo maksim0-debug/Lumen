@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/models/schedule_status.dart';
+import 'package:lumen/services/notification_service.dart';
 import 'package:lumen/services/schedule_clock.dart';
+import 'package:lumen/services/android_outage_notifications.dart';
 import 'package:lumen/services/schedule_reminder_plan.dart';
 
 const allEnabled = ReminderPreferences(
@@ -23,6 +25,112 @@ void main() {
           day: day,
           groupIndex: 2,
           preferences: preferences);
+
+  test('Android keeps distinct alarms and anchors grace to the event', () {
+    final day = ScheduleClock.calendar(2026, 11, 28);
+    final reminders = ScheduleReminderPlan.build(
+        schedule: scheduleWithOutage(15, 18),
+        day: day,
+        groupIndex: 2,
+        preferences: allEnabled,
+        androidCards: true);
+    final off = reminders.take(3).toList();
+    expect(off.map((r) => r.id).toSet(), hasLength(3));
+    expect(off.map((r) => r.time.minute), [0, 30, 55]);
+    expect(off.map((r) => r.eventTime).toSet(),
+        {ScheduleClock.calendar(2026, 11, 28, 15)});
+    expect(
+        off.map((r) => r.cardTitle).toSet(), {'Відключення з 15:00 до 18:00'});
+    expect(off.map((r) => r.cardBody).toSet(), {'Триватиме 3 год.'});
+    final wire = AndroidOutageNotifications.signals(off);
+    expect(wire.values.map((r) => (r as Map)['last']), [false, false, true]);
+  });
+
+  test('short Android outage coalesces restoration alarms at its start', () {
+    final hours = List.filled(24, LightStatus.on)..[15] = LightStatus.semiOn;
+    final reminders = ScheduleReminderPlan.build(
+        schedule: FullSchedule(
+            today: DailySchedule(hours), tomorrow: DailySchedule.empty()),
+        day: ScheduleClock.calendar(2026, 11, 28),
+        groupIndex: 2,
+        preferences: allEnabled,
+        androidCards: true);
+    final off = reminders.where((r) => r.cardTitle.startsWith('Відключення'));
+    expect(off.map((r) => r.cardTitle).toSet(),
+        {'Відключення з 15:00 до 15:30'});
+    expect(off.map((r) => r.cardBody).toSet(), {'Триватиме 30 хв.'});
+    final restore =
+        reminders.where((r) => r.cardTitle.startsWith('Відновлення')).single;
+    expect(restore.time, ScheduleClock.calendar(2026, 11, 28, 15));
+    expect(restore.eventTime, ScheduleClock.calendar(2026, 11, 28, 15, 30));
+    expect(restore.cardTitle, 'Відновлення о 15:30');
+    expect(restore.cardBody, 'Планове повернення живлення.');
+  });
+
+  test('Android cards stay concise across mixed durations, overnight spans, and unknown ends', () {
+    final day = ScheduleClock.calendar(2026, 11, 28);
+    final todayHours = List.filled(24, LightStatus.on);
+    todayHours[10] = LightStatus.off;
+    todayHours[11] = LightStatus.semiOn;
+    todayHours[14] = LightStatus.off;
+    todayHours[22] = LightStatus.off;
+    todayHours[23] = LightStatus.off;
+    final tomorrowHours = List.filled(24, LightStatus.on);
+    tomorrowHours[0] = LightStatus.off;
+    tomorrowHours[1] = LightStatus.off;
+    final reminders = ScheduleReminderPlan.build(
+        schedule: FullSchedule(
+            today: DailySchedule(todayHours),
+            tomorrow: DailySchedule(tomorrowHours)),
+        day: day,
+        groupIndex: 2,
+        preferences: allEnabled,
+        titlePrefix: 'Група 2.1: ',
+        androidCards: true);
+
+    final firstOff =
+        reminders.firstWhere((r) => r.eventTime == ScheduleClock.calendar(2026, 11, 28, 10));
+    expect(firstOff.cardTitle, 'Група 2.1: Відключення з 10:00 до 11:30');
+    expect(firstOff.cardBody, 'Триватиме 1 год 30 хв.');
+
+    final firstOn = reminders.firstWhere(
+        (r) => r.eventTime == ScheduleClock.calendar(2026, 11, 28, 11, 30));
+    expect(firstOn.cardTitle, 'Група 2.1: Відновлення о 11:30');
+    expect(firstOn.cardBody, 'Світло буде 2 год 30 хв, до 14:00.');
+
+    final secondOn = reminders.firstWhere(
+        (r) => r.eventTime == ScheduleClock.calendar(2026, 11, 28, 15));
+    expect(secondOn.cardTitle, 'Група 2.1: Відновлення о 15:00');
+    expect(secondOn.cardBody, 'Світло буде 7 год, до 22:00.');
+
+    final overnightOff = reminders.firstWhere(
+        (r) => r.eventTime == ScheduleClock.calendar(2026, 11, 28, 22));
+    expect(overnightOff.cardTitle,
+        'Група 2.1: Відключення з 22:00 до 02:00 (29.11)');
+    expect(overnightOff.cardBody, 'Триватиме 4 год.');
+
+    final overnightOn = reminders.firstWhere(
+        (r) => r.eventTime == ScheduleClock.calendar(2026, 11, 29, 2));
+    expect(overnightOn.cardTitle, 'Група 2.1: Відновлення о 02:00 (29.11)');
+    expect(overnightOn.cardBody, 'Планове повернення живлення.');
+
+    final unknownEndReminders = ScheduleReminderPlan.build(
+        schedule: scheduleWithOutage(22, 24),
+        day: day,
+        groupIndex: 2,
+        preferences: allEnabled,
+        titlePrefix: 'Група 2.1: ',
+        androidCards: true);
+    expect(unknownEndReminders.first.cardTitle, 'Група 2.1: Відключення о 22:00');
+    expect(unknownEndReminders.first.cardBody,
+        'Час відновлення ще не опубліковано.');
+
+    for (final reminder in [...reminders, ...unknownEndReminders]) {
+      expect(reminder.cardTitle, isNot(contains('Очікуване')));
+      expect(reminder.cardTitle, isNot(contains('Планове відключення')));
+      expect(reminder.cardBody, isNot(contains('ДТЕК')));
+    }
+  });
 
   test('known outage keeps deterministic IDs and all five reminder kinds', () {
     final reminders =
@@ -87,6 +195,8 @@ void main() {
         ScheduleClock.calendar(2026, 3, 28));
     expect(reminders[3].time, ScheduleClock.calendar(2026, 3, 29, 4));
     expect(reminders[4].time, ScheduleClock.calendar(2026, 3, 29, 4, 30));
+    expect(reminders.first.cardTitle, 'Відключення з 22:00 до 05:00 (29.03)');
+    expect(reminders.first.cardBody, 'Триватиме 6 год.');
   });
 
   test('half-hour boundaries retain the existing notification IDs', () {
@@ -121,5 +231,16 @@ void main() {
                 on1h: false,
                 on30m: false)),
         isEmpty);
+  });
+
+  test('reminderTitlePrefix omits group name when only one group is active',
+      () {
+    expect(NotificationService.reminderTitlePrefix('GPV2.1', ['GPV2.1']), '');
+    expect(NotificationService.reminderTitlePrefix(null, ['GPV2.1', 'GPV3.1']),
+        '');
+    expect(
+        NotificationService.reminderTitlePrefix(
+            'GPV2.1', ['GPV2.1', 'GPV3.1']),
+        'Група 2.1: ');
   });
 }

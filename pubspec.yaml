@@ -1,7 +1,7 @@
 name: lumen
 description: "Lumen — Сучасний додаток для моніторингу графіків відключень електроенергії."
 publish_to: "none"
-version: 1.5.0+15
+version: 1.6.0+17
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -26,6 +26,8 @@ dependencies:
   home_widget: ^0.6.0
   lumen_android_diagnostics:
     path: packages/lumen_android_diagnostics
+  lumen_notifications:
+    path: packages/lumen_notifications
   lumen_schedule_widgets:
     path: packages/lumen_schedule_widgets
 

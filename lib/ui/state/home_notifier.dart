@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../services/android_outage_notifications.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -221,8 +222,16 @@ class HomeNotifier extends Notifier<HomeState> {
   AchievementService get achievementService => _achievementService;
   EmergencyStatus get emergencyStatus => _emergencyStatus;
 
-  Future<bool> acknowledgeDisplayedEmergency(EmergencyStatus status) =>
-      _emergencyService.acknowledge(status);
+  Future<bool> acknowledgeDisplayedEmergency(EmergencyStatus status) async {
+    final accepted = await _emergencyService.acknowledge(status);
+    if (Platform.isAndroid && accepted) {
+      await AndroidOutageNotifications.dismiss(
+          NotificationService.emergencyNotificationId,
+          AndroidOutageNotifications.emergencyTag,
+          version: status.changedAt);
+    }
+    return accepted;
+  }
 
   Future<void> refreshEmergencyStatus() async {
     final status = await _emergencyService.read();
@@ -811,6 +820,12 @@ class HomeNotifier extends Notifier<HomeState> {
   Future<void> deleteSavedAddress(String id) async {
     final wasActive = state.activeAddress?.id == id;
     await _addressStorage.deleteAddress(id);
+    if (Platform.isAndroid) {
+      await AndroidOutageNotifications.addressScope(id);
+      await AndroidOutageNotifications.dismiss(
+          AddressOutageNotificationService.notificationIdForAddress(id),
+          AndroidOutageNotifications.houseTag(id));
+    }
     final all = await _addressStorage.getAllAddresses();
     final statuses = await _addressStorage.readAllOutageStatuses();
     final nextActiveId = await _addressStorage.getActiveAddressId();
@@ -842,6 +857,12 @@ class HomeNotifier extends Notifier<HomeState> {
 
   Future<void> toggleAddressNotifications(String id, bool enabled) async {
     await _addressStorage.setNotifyOutages(id, enabled);
+    if (Platform.isAndroid && !enabled) {
+      await AndroidOutageNotifications.addressScope(id);
+      await AndroidOutageNotifications.dismiss(
+          AddressOutageNotificationService.notificationIdForAddress(id),
+          AndroidOutageNotifications.houseTag(id));
+    }
   }
 
   Future<void> renameSavedAddress(String id, String label) async {

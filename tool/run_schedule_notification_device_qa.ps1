@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$DeviceId,
-    [string]$AdbPath = "$env:LOCALAPPDATA/Android/sdk/platform-tools/adb.exe"
+    [string]$AdbPath = "$env:LOCALAPPDATA/Android/sdk/platform-tools/adb.exe",
+    [switch]$VerifyProcessDeath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,10 +67,13 @@ flutter:
     Set-Content -LiteralPath $appPath -Value $app
     $manifestPath = "$qaRoot/android/app/src/main/AndroidManifest.xml"
     $manifest = Get-Content -Raw $manifestPath
-    if (!$manifest.Contains('android.permission.POST_NOTIFICATIONS')) {
-        $manifest = $manifest.Replace('<application', '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>' + "`n    <application")
-        Set-Content -LiteralPath $manifestPath -Value $manifest
+    foreach ($permission in @('POST_NOTIFICATIONS', 'SCHEDULE_EXACT_ALARM')) {
+        if (!$manifest.Contains("android.permission.$permission")) {
+            $entry = '<uses-permission android:name="android.permission.' + $permission + '"/>'
+            $manifest = $manifest.Replace('<application', $entry + "`n    <application")
+        }
     }
+    Set-Content -LiteralPath $manifestPath -Value $manifest
     Get-ChildItem -LiteralPath "$qaRoot/android/app/src/main/res" -Filter ic_launcher.png -Recurse | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $_.DirectoryName 'launcher_icon.png') -Force
     }
@@ -78,19 +82,27 @@ flutter:
     Assert-CommandSucceeded 'Resolving locked QA dependencies'
     flutter analyze *> "$logRoot/device-analyze.log"
     Assert-CommandSucceeded 'Analyzing isolated QA application'
-    flutter build apk --debug *> "$logRoot/device-build.log"
+    $headless = $VerifyProcessDeath.IsPresent.ToString().ToLowerInvariant()
+    flutter build apk --debug "--dart-define=LUMEN_QA_HEADLESS=$headless" *> "$logRoot/device-build.log"
     Assert-CommandSucceeded 'Building isolated QA APK'
     & $AdbPath -s $DeviceId install -r "$qaRoot/build/app/outputs/flutter-apk/app-debug.apk"
     Assert-CommandSucceeded 'Installing isolated QA APK'
+    # Each run replays synthetic source versions. Reset only this QA package's receipts.
+    & $AdbPath -s $DeviceId shell pm clear $packageName
+    Assert-CommandSucceeded 'Resetting isolated QA application data'
     $androidSdk = [int](& $AdbPath -s $DeviceId shell getprop ro.build.version.sdk)
     if ($androidSdk -ge 33) {
         & $AdbPath -s $DeviceId shell pm grant $packageName android.permission.POST_NOTIFICATIONS
         Assert-CommandSucceeded 'Granting notifications to isolated QA package'
     }
+    if ($androidSdk -ge 31) {
+        & $AdbPath -s $DeviceId shell appops set $packageName SCHEDULE_EXACT_ALARM allow
+        Assert-CommandSucceeded 'Granting exact alarms to isolated QA package'
+    }
     & $AdbPath -s $DeviceId shell am force-stop $packageName
     & $AdbPath -s $DeviceId shell am start -n "$packageName/.MainActivity"
     Assert-CommandSucceeded 'Starting QA'
-    $deadline = (Get-Date).AddSeconds(90)
+    $deadline = (Get-Date).AddSeconds(150)
     do {
         Start-Sleep -Seconds 2
         $qaProcess = ((& $AdbPath -s $DeviceId shell pidof $packageName).Trim() -split '\s+')[0]
@@ -100,6 +112,32 @@ flutter:
         if ($results -match 'LUMEN_NOTIFICATION_QA: COMPLETE') {
             $results | Set-Content -LiteralPath "$logRoot/device-results.log"
             $results
+            if ($VerifyProcessDeath) {
+                $userId = (& $AdbPath -s $DeviceId shell am get-current-user).Trim()
+                & $AdbPath -s $DeviceId shell input keyevent KEYCODE_HOME
+                # SIGKILL ends our debug process without Android's force-stop semantics,
+                # which also revoke the application's scheduled alarms.
+                & $AdbPath -s $DeviceId shell run-as $packageName --user $userId kill -9 $qaProcess
+                Assert-CommandSucceeded 'Terminating the isolated QA process'
+                $prefix = "$userId|$packageName|"
+                $seen = $false
+                $expires = (Get-Date).AddSeconds(60)
+                do {
+                    $keys = @(& $AdbPath -s $DeviceId shell cmd notification list)
+                    $visible = @($keys | Where-Object { $_.StartsWith("${prefix}9200002|lumen.reminder|") }).Count -gt 0
+                    if ($visible) { $seen = $true }
+                    if ($seen -and !$visible) {
+                        if (!($keys | Where-Object { $_.StartsWith("${prefix}9000002|schedule/") })) {
+                            throw 'Expiring the reminder also removed the schedule card'
+                        }
+                        'PASS: native delivery and expiry after process death' |
+                            Tee-Object -FilePath "$logRoot/device-results.log" -Append
+                        return
+                    }
+                    Start-Sleep -Seconds 1
+                } while ((Get-Date) -lt $expires)
+                throw "Native reminder lifecycle incomplete after process death (appeared=$seen)"
+            }
             return
         }
     } while ((Get-Date) -lt $deadline)

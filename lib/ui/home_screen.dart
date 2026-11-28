@@ -446,6 +446,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         context,
         MaterialPageRoute(
           builder: (context) => SettingsPage(
+            onNotificationsChanged: ref.read(homeNotifierProvider.notifier).updateNotificationsOnly,
             onThemeChanged: widget.onThemeChanged,
             onScaleChanged: widget.onScaleChanged,
           ),

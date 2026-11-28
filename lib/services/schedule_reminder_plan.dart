@@ -11,7 +11,12 @@ class ScheduleReminder {
   final String body;
   final tz.TZDateTime time;
 
-  const ScheduleReminder(this.id, this.title, this.body, this.time);
+  final tz.TZDateTime eventTime;
+  final String cardTitle;
+  final String cardBody;
+
+  const ScheduleReminder(this.id, this.title, this.body, this.time,
+      this.eventTime, this.cardTitle, this.cardBody);
 
   // Windows pending requests expose only IDs, so retain the full identity locally.
   String get identity => jsonEncode([time.millisecondsSinceEpoch, title, body]);
@@ -49,6 +54,7 @@ class ScheduleReminderPlan {
     required int groupIndex,
     required ReminderPreferences preferences,
     String titlePrefix = '',
+    bool androidCards = false,
   }) {
     final today = schedule.today.toSlots();
     final slots = [...today, ...schedule.tomorrow.toSlots()];
@@ -82,11 +88,23 @@ class ScheduleReminderPlan {
       return '$hour:$minute${slot >= 48 ? ' (завтра)' : ''}';
     }
 
+    String formatCardDuration(
+        tz.TZDateTime start, tz.TZDateTime end, int slotSpan) {
+      final rawMinutes = end.difference(start).inMinutes;
+      final totalMinutes = rawMinutes > 0 ? rawMinutes : slotSpan * 30;
+      final hours = totalMinutes ~/ 60;
+      final minutes = totalMinutes % 60;
+      if (hours > 0 && minutes > 0) return '$hours год $minutes хв';
+      if (hours > 0) return '$hours год';
+      return '$minutes хв';
+    }
+
     final result = <ScheduleReminder>[];
     final prefix = groupIndex * 100000;
     int idFor(int slot, int kind) =>
         prefix + slot ~/ 2 * 1000 + slot % 2 * 300 + kind;
 
+    tz.TZDateTime? previousEnd;
     for (final period in periods) {
       final startText = formatSlot(period.startSlot);
       final endText = formatSlot(period.endSlot);
@@ -94,26 +112,60 @@ class ScheduleReminderPlan {
           ? 'до $endText'
           : 'час відновлення ще не опублікований';
       final startTime = atSlot(period.startSlot);
+      String absoluteSlot(int slot) {
+        final time = atSlot(slot);
+        final clock = formatSlot(slot).split(' ').first;
+        return slot < 48
+            ? clock
+            : '$clock (${time.day.toString().padLeft(2, '0')}.${time.month.toString().padLeft(2, '0')})';
+      }
+
+      final offTitle = period.hasKnownEnd
+          ? '$titlePrefixВідключення з ${absoluteSlot(period.startSlot)} до ${absoluteSlot(period.endSlot)}'
+          : '$titlePrefixВідключення о ${absoluteSlot(period.startSlot)}';
+      final offBody = period.hasKnownEnd
+          ? 'Триватиме ${formatCardDuration(startTime, atSlot(period.endSlot), period.endSlot - period.startSlot)}.'
+          : 'Час відновлення ще не опубліковано.';
+
+      // A later transition must never displace a nearer transition. Multiple
+      // thresholds clipped to the same boundary generate one signal.
+      tz.TZDateTime threshold(
+          tz.TZDateTime event, int minutes, tz.TZDateTime? earliest) {
+        final fire = event.subtract(Duration(minutes: minutes));
+        return androidCards && earliest != null && fire.isBefore(earliest)
+            ? earliest
+            : fire;
+      }
+
       if (preferences.off1h) {
         result.add(ScheduleReminder(
             idFor(period.startSlot, 1),
             '$titlePrefixСкоро відключення',
             'О $startText світла не буде ($durationText)',
-            startTime.subtract(const Duration(hours: 1))));
+            threshold(startTime, 60, previousEnd),
+            startTime,
+            offTitle,
+            offBody));
       }
       if (preferences.off30m) {
         result.add(ScheduleReminder(
             idFor(period.startSlot, 4),
             '$titlePrefixСкоро відключення',
             'Через 30 хвилин ($startText) вимкнуть світло ($durationText)',
-            startTime.subtract(const Duration(minutes: 30))));
+            threshold(startTime, 30, previousEnd),
+            startTime,
+            offTitle,
+            offBody));
       }
       if (preferences.off5m) {
         result.add(ScheduleReminder(
             idFor(period.startSlot, 2),
             '$titlePrefixУвага!',
             'Відключення через 5 хв ($startText), $durationText',
-            startTime.subtract(const Duration(minutes: 5))));
+            threshold(startTime, 5, previousEnd),
+            startTime,
+            offTitle,
+            offBody));
       }
       if (!period.hasKnownEnd) continue;
 
@@ -127,20 +179,42 @@ class ScheduleReminderPlan {
         untilText = ' (до ${formatSlot(nextSlot)})';
       }
       final endTime = atSlot(period.endSlot);
+      previousEnd = endTime;
+      final onTitle =
+          '$titlePrefixВідновлення о ${absoluteSlot(period.endSlot)}';
+      final onBody =
+          nextSlot < slots.length && slots[nextSlot] == SlotStatus.off
+              ? 'Світло буде ${formatCardDuration(endTime, atSlot(nextSlot), nextSlot - period.endSlot)}, до ${absoluteSlot(nextSlot)}.'
+              : 'Планове повернення живлення.';
       if (preferences.on1h) {
         result.add(ScheduleReminder(
             idFor(period.endSlot, 3),
             '$titlePrefixСкоро ввімкнення',
             'О $endText світло мають увімкнути$untilText',
-            endTime.subtract(const Duration(hours: 1))));
+            threshold(endTime, 60, startTime),
+            endTime,
+            onTitle,
+            onBody));
       }
       if (preferences.on30m) {
         result.add(ScheduleReminder(
             idFor(period.endSlot, 5),
             '$titlePrefixСкоро ввімкнення',
             'Через 30 хвилин ($endText) світло мають увімкнути$untilText',
-            endTime.subtract(const Duration(minutes: 30))));
+            threshold(endTime, 30, startTime),
+            endTime,
+            onTitle,
+            onBody));
       }
+    }
+    if (androidCards) {
+      final thresholds = <(int, int)>{};
+      return result
+          .where((entry) => thresholds.add((
+                entry.eventTime.millisecondsSinceEpoch,
+                entry.time.millisecondsSinceEpoch
+              )))
+          .toList();
     }
     return result;
   }

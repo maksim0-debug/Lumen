@@ -10,6 +10,7 @@ import 'package:timezone/timezone.dart' as tz;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
+import 'android_outage_notifications.dart';
 import 'parser_service.dart';
 import 'preferences_helper.dart';
 import 'schedule_clock.dart';
@@ -148,6 +149,8 @@ class NotificationService {
         AppLogger.d("Платформа: Android. Налаштування каналів...",
             tag: 'NotificationService');
         await _createNotificationChannels();
+        await AndroidOutageNotifications.syncPolicy(
+            await PreferencesHelper.getSafeInstance());
       }
 
       _isInitialized = true;
@@ -339,7 +342,7 @@ class NotificationService {
 
     try {
       String finalTitle = title;
-      if (groupName != null) {
+      if (groupName != null && await shouldIncludeGroupTitle()) {
         String formattedGroup = AppFormatters.formatGroupName(groupName);
         if (!title.contains(formattedGroup) && !title.contains(groupName)) {
           finalTitle = "$title ($formattedGroup)";
@@ -432,6 +435,9 @@ class NotificationService {
       }
       // Never delete working reminders when preferences cannot be loaded.
       final prefs = await PreferencesHelper.getSafeInstance();
+      if (Platform.isAndroid) {
+        await AndroidOutageNotifications.syncPolicy(prefs);
+      }
       final activeGroups = PreferencesHelper.getActiveNotificationGroups(prefs);
       final index =
           groupName == null ? 0 : ParserService.allGroups.indexOf(groupName);
@@ -443,9 +449,8 @@ class NotificationService {
         schedule: fullSchedule,
         day: now,
         groupIndex: index,
-        titlePrefix: groupName != null && activeGroups.length > 1
-            ? '${AppFormatters.formatGroupName(groupName)}: '
-            : '',
+        androidCards: Platform.isAndroid,
+        titlePrefix: reminderTitlePrefix(groupName, activeGroups),
         preferences: ReminderPreferences(
           off1h: prefs.getBool('notify_1h_before_off') ?? true,
           off30m: prefs.getBool('notify_30m_before_off') ?? true,
@@ -454,6 +459,14 @@ class NotificationService {
           on30m: prefs.getBool('notify_30m_before_on') ?? true,
         ),
       );
+      if (Platform.isAndroid) {
+        await AndroidOutageNotifications.plan(
+            index, now, fullSchedule.lastUpdatedSource, reminders,
+            scheduleHash:
+                '${fullSchedule.today.scheduleHash}:${fullSchedule.tomorrow.scheduleHash}');
+        await _retireLegacyReminders(prefs, index, activeGroups);
+        return;
+      }
       final desired = {for (final reminder in reminders) reminder.id: reminder};
       // Enumeration failure must not result in blind duplicate Windows schedules.
       final pending = await _notificationsPlugin.pendingNotificationRequests();
@@ -559,6 +572,39 @@ class NotificationService {
     }
   }
 
+  Future<void> _retireLegacyReminders(
+      SharedPreferences prefs, int group, List<String> activeGroups) async {
+    final key = 'android_reminder_migrated_$group';
+    if (prefs.getBool(key) == true) return;
+    final owners = activeGroups.map(ParserService.allGroups.indexOf).toSet();
+    bool owned(int id) =>
+        _isScheduleReminderId(id) &&
+        (id ~/ 100000 == group || !owners.contains(id ~/ 100000));
+    final pending = await _notificationsPlugin.pendingNotificationRequests();
+    final active = await _notificationsPlugin.getActiveNotifications();
+    final ids = {
+      for (final request in pending)
+        if (owned(request.id)) request.id,
+      for (final card in active)
+        if (card.id != null && card.tag == null && owned(card.id!)) card.id!,
+    };
+    for (final id in ids) {
+      await _notificationsPlugin.cancel(id);
+    }
+    if (!await prefs.setBool(key, true)) {
+      throw StateError('Cannot persist reminder migration');
+    }
+  }
+
+  Future<void> prepareAndroidCards() async {
+    await init(requestPermissions: false);
+    if (!_isInitialized) {
+      throw StateError('Notification service could not initialize');
+    }
+    await AndroidOutageNotifications.syncPolicy(
+        await PreferencesHelper.getSafeInstance());
+  }
+
   Map<String, String> _readReminderState(SharedPreferences prefs) {
     final encoded = prefs.getString(_reminderStateKey);
     if (encoded == null) return {};
@@ -584,6 +630,29 @@ class NotificationService {
         kind <= 5 &&
         (minuteComponent == 0 || minuteComponent == 300);
   }
+
+  /// Returns true when multiple notification groups are active so titles can
+  /// disambiguate which group a notification belongs to.
+  static Future<bool> shouldIncludeGroupTitle(
+      [Future<SharedPreferences> Function()? preferences]) async {
+    try {
+      final prefs = await (preferences ?? PreferencesHelper.getSafeInstance)();
+      await prefs.reload();
+      return PreferencesHelper.getActiveNotificationGroups(prefs).length > 1;
+    } catch (error) {
+      AppLogger.w('Cannot read active notification groups; omitting group label',
+          tag: 'NotificationService', error: error);
+      return false;
+    }
+  }
+
+  /// Prefix reminder titles only when multiple notification groups are active.
+  @visibleForTesting
+  static String reminderTitlePrefix(
+          String? groupName, List<String> activeGroups) =>
+      groupName != null && activeGroups.length > 1
+          ? '${AppFormatters.formatGroupName(groupName)}: '
+          : '';
 
   /// Отримати числовий індекс групи (0..11) для детермінованих ID сповіщень.
   static int getGroupIndex(String groupName) {
@@ -775,6 +844,9 @@ class NotificationService {
   Future<void> _cancelAllScheduled() async {
     if (Platform.isAndroid || Platform.isWindows) {
       try {
+        if (Platform.isAndroid) {
+          await AndroidOutageNotifications.clearPlans();
+        }
         final pending =
             await _notificationsPlugin.pendingNotificationRequests();
         for (var request in pending) {

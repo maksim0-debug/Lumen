@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -9,9 +10,26 @@ import 'package:lumen/models/schedule_change_event.dart';
 import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/services/fcm_service.dart';
 import 'package:lumen/services/android_fetch_diagnostics.dart';
+import 'package:lumen/services/notification_service.dart';
 import 'package:lumen/services/schedule_change_notification_service.dart';
 import 'package:lumen/services/schedule_change_notification_store.dart';
 import 'package:lumen/services/schedule_clock.dart';
+
+class _ImmediateRecordingPlugin extends Fake
+    implements FlutterLocalNotificationsPlugin {
+  final List<String> shownTitles;
+  _ImmediateRecordingPlugin(this.shownTitles);
+
+  @override
+  dynamic noSuchMethod(Invocation call) {
+    if (call.memberName == #initialize) return Future<bool?>.value(true);
+    if (call.memberName == #show) {
+      shownTitles.add(call.positionalArguments[1] as String);
+      return Future<void>.value();
+    }
+    return super.noSuchMethod(call);
+  }
+}
 
 class _CountingStore extends ScheduleChangeNotificationStore {
   int claims = 0;
@@ -50,6 +68,76 @@ void main() {
               ScheduleClock.calendar(2026, 10, 9, hour).millisecondsSinceEpoch,
           hash: hash,
           dayType: dayType);
+  test(
+      'corrects a moved or cancelled visible outage without guessing between multiple new starts',
+      () {
+    const old = '000000000000000110000000';
+    final shown = (
+      time: ScheduleClock.calendar(2026, 10, 9, 15).millisecondsSinceEpoch,
+      restoration: false
+    );
+    expect(event('000000000000000000110000', 12).reminderCorrection(shown, old),
+        'Відключення перенесено з 15:00 на 18:00.');
+    expect(event('0' * 24, 12).reminderCorrection(shown, old),
+        'Відключення о 15:00 прибрано з графіка.');
+    expect(event('000000000000000001000100', 12).reminderCorrection(shown, old),
+        'Відключення о 15:00 прибрано з графіка.');
+    expect(event(old, 12).reminderCorrection(shown, old), isNull);
+    expect(event(old, 12).reminderCorrection(null, old), isNull);
+
+    final shownRestore = (
+      time: ScheduleClock.calendar(2026, 10, 9, 17).millisecondsSinceEpoch,
+      restoration: true
+    );
+    expect(
+        event('000000000000000111000000', 12)
+            .reminderCorrection(shownRestore, old),
+        'Відновлення перенесено з 17:00 на 18:00.');
+    expect(event('0' * 24, 12).reminderCorrection(shownRestore, old),
+        'Відновлення о 17:00 прибрано з графіка.');
+  });
+
+  test('tomorrow publication stays readable after midnight', () {
+    final change = event(b, 12, dayType: 'tomorrow', date: '2026-10-10');
+    expect(change.title(absoluteDate: true), contains('10.10.2026'));
+    expect(change.title(published: true, absoluteDate: true),
+        contains('10.10.2026'));
+    expect(change.title(absoluteDate: true).toLowerCase(),
+        isNot(contains('завтра')));
+  });
+
+  test('schedule change titles include group only when multiple groups are active',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'selected_group': 'GPV2.1',
+      'notification_groups': ['GPV2.1'],
+    });
+    expect(
+        await NotificationService.shouldIncludeGroupTitle(
+            SharedPreferences.getInstance),
+        isFalse);
+
+    final shownTitles = <String>[];
+    final plugin = _ImmediateRecordingPlugin(shownTitles);
+    final notifications = NotificationService.forTesting(plugin);
+    await notifications.showImmediate('Графік змінено!', 'Текст',
+        groupName: 'GPV2.1');
+    expect(shownTitles.single, 'Графік змінено!');
+
+    SharedPreferences.setMockInitialValues({
+      'selected_group': 'GPV2.1',
+      'notification_groups': ['GPV2.1', 'GPV3.1'],
+    });
+    expect(
+        await NotificationService.shouldIncludeGroupTitle(
+            SharedPreferences.getInstance),
+        isTrue);
+
+    await notifications.showImmediate('Графік змінено!', 'Текст',
+        groupName: 'GPV2.1');
+    expect(shownTitles.last, 'Графік змінено! (Група 2.1)');
+  });
+
   Map<String, dynamic> push(ScheduleChangeEvent e) => {
         'type': 'schedule_updated',
         'schemaVersion': '2',

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/address_storage_service.dart';
 import '../services/android_diagnostic_settings.dart';
+import '../services/android_outage_notifications.dart';
 import '../services/api/local_api_service.dart';
 import '../services/app_info_service.dart';
 import '../services/app_logger.dart';
@@ -39,13 +40,30 @@ class SettingsPage extends StatefulWidget {
   final VoidCallback? onThemeChanged;
   final VoidCallback? onScaleChanged;
 
-  const SettingsPage({super.key, this.onThemeChanged, this.onScaleChanged});
+  final Future<void> Function()? onNotificationsChanged;
+
+  /// Allows widget tests on desktop hosts to render Android-only settings.
+  @visibleForTesting
+  final bool? showAndroidNotificationControls;
+
+  const SettingsPage(
+      {super.key,
+      this.onThemeChanged,
+      this.onScaleChanged,
+      this.onNotificationsChanged,
+      this.showAndroidNotificationControls});
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  bool _mergeReminders = true;
+  int _graceMinutes = 60;
+  int _retentionHours = 24;
+
+  bool get _showAndroidNotificationControls =>
+      widget.showAndroidNotificationControls ?? Platform.isAndroid;
   bool _notify1hBeforeOff = true;
   bool _notify30mBeforeOff = true;
   bool _notify5mBeforeOff = true;
@@ -110,6 +128,10 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() {
         _appVersion = appVersion;
         if (prefs != null) {
+          _mergeReminders =
+              prefs.getBool(AndroidOutageNotifications.mergeKey) ?? true;
+          _graceMinutes = AndroidOutageNotifications.grace(prefs);
+          _retentionHours = AndroidOutageNotifications.hours(prefs);
           _notify1hBeforeOff = prefs.getBool('notify_1h_before_off') ?? true;
           _notify30mBeforeOff = prefs.getBool('notify_30m_before_off') ?? true;
           _notify5mBeforeOff = prefs.getBool('notify_5m_before_off') ?? true;
@@ -207,12 +229,39 @@ class _SettingsPageState extends State<SettingsPage> {
         await ScheduleChangeNotificationService().updatePreferences(
             notifyToday: key == 'notify_schedule_change' ? value : null,
             notifyTomorrow: key == 'notify_tomorrow_schedule' ? value : null);
-        await FcmService().syncTopicSubscriptions();
       } else {
-        await prefs.setBool(key, value);
+        if (!await prefs.setBool(key, value)) {
+          throw StateError('Cannot save $key');
+        }
+      }
+      if (_showAndroidNotificationControls &&
+          (key.startsWith('notify_') ||
+              key == AndroidOutageNotifications.mergeKey)) {
+        await _applyCardSettings(prefs);
+        if (Platform.isAndroid &&
+            (key == 'notify_schedule_change' ||
+                key == 'notify_tomorrow_schedule')) {
+          await FcmService().syncTopicSubscriptions();
+        }
       }
     } catch (e) {
       AppLogger.e("Error saving setting $key", tag: 'SettingsPage', error: e);
+    }
+  }
+
+  Future<void> _applyCardSettings(SharedPreferences prefs) async {
+    await AndroidOutageNotifications.syncPolicy(prefs);
+    await widget.onNotificationsChanged?.call();
+  }
+
+  Future<void> _saveDuration(String key, int value) async {
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      if (!await prefs.setInt(key, value)) throw StateError('Cannot save $key');
+      await _applyCardSettings(prefs);
+    } catch (error) {
+      AppLogger.e('Cannot apply notification duration',
+          tag: 'SettingsPage', error: error);
     }
   }
 
@@ -223,6 +272,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (Platform.isAndroid) {
         await ScheduleChangeNotificationService()
             .updatePreferences(groups: groups);
+        await _applyCardSettings(prefs);
       } else {
         await prefs.setStringList('notification_groups', groups);
       }
@@ -526,6 +576,50 @@ class _SettingsPageState extends State<SettingsPage> {
           color: colorScheme.outlineVariant.withValues(alpha: 0.15),
         ),
         const SizedBox(height: 4),
+        if (_showAndroidNotificationControls) ...[
+          _buildSwitchTile(
+              'Замінювати попередні нагадування',
+              'Кожне нове нагадування про ту саму подію оновлює попереднє у шторці',
+              _mergeReminders, (value) {
+            setState(() => _mergeReminders = value);
+            _saveSetting(AndroidOutageNotifications.mergeKey, value);
+          }),
+          _buildNotificationSubBlock(
+              icon: Icons.timer_outlined,
+              title: 'Залишати після планового часу',
+              subtitle: 'Для нагадувань про відключення та відновлення',
+              chips: [
+                for (final minutes in AndroidOutageNotifications.graceChoices)
+                  _buildNotificationChip(
+                      label: minutes == 0
+                          ? 'Одразу'
+                          : minutes >= 60
+                              ? '${minutes ~/ 60} год'
+                              : '$minutes хв',
+                      selected: _graceMinutes == minutes,
+                      onSelected: (_) {
+                        setState(() => _graceMinutes = minutes);
+                        _saveDuration(
+                            AndroidOutageNotifications.graceKey, minutes);
+                      })
+              ]),
+          _buildNotificationSubBlock(
+              icon: Icons.history,
+              title: 'Прибирати інформаційні сповіщення через',
+              subtitle:
+                  'Про зміни графіка, завершення робіт і скасування екстрених',
+              chips: [
+                for (final hours in AndroidOutageNotifications.hoursChoices)
+                  _buildNotificationChip(
+                      label: '$hours год',
+                      selected: _retentionHours == hours,
+                      onSelected: (_) {
+                        setState(() => _retentionHours = hours);
+                        _saveDuration(
+                            AndroidOutageNotifications.hoursKey, hours);
+                      })
+              ]),
+        ],
         _buildSwitchTile(
           "Зміна графіка",
           "Сповіщення, якщо кількість годин зі світлом змінилась",

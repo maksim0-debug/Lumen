@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'android_outage_notifications.dart';
 
 import 'package:flutter/foundation.dart';
 
@@ -21,7 +23,7 @@ class AddressOutageNotificationService {
   AddressOutageNotificationService._internal()
       : _storage = AddressStorageService(),
         _addressService = DtekAddressService(),
-        _show = _defaultShowNotification,
+        _show = null,
         _isGloballyEnabled = _defaultGlobalEnabled,
         _now = ScheduleClock.now;
 
@@ -38,7 +40,7 @@ class AddressOutageNotificationService {
     DateTime Function()? now,
   })  : _storage = storage,
         _addressService = addressService,
-        _show = show ?? _defaultShowNotification,
+        _show = show,
         _isGloballyEnabled = isGloballyEnabled ?? _defaultGlobalEnabled,
         _now = now ?? ScheduleClock.now;
 
@@ -52,7 +54,7 @@ class AddressOutageNotificationService {
     required int id,
     required String title,
     required String body,
-  }) _show;
+  })? _show;
   final Future<bool> Function() _isGloballyEnabled;
   final DateTime Function() _now;
 
@@ -152,13 +154,24 @@ class AddressOutageNotificationService {
       await _storage.updateGroupsFromStatus(address.id, current.groups);
     }
 
+    if (Platform.isAndroid &&
+        _show == null &&
+        current.isFreshAt(_now().millisecondsSinceEpoch)) {
+      await AndroidOutageNotifications.addressScope(address.id,
+          observed: current.fetchedAt,
+          until: current.kind.suspendsSchedule && address.notifyOutages
+              ? current.fetchedAt + HouseOutageStatus.freshness.inMilliseconds
+              : null,
+          label: address.displayTitle,
+          groups: current.groups.isEmpty ? address.groups : current.groups);
+    }
+
     if (!address.notifyOutages || !await _isGloballyEnabled()) {
       return false;
     }
 
     final notifState = await _storage.readNotificationState(address.id);
-    final lastNotifiedKind =
-        HouseOutageKind.fromName(notifState?.lastKind);
+    final lastNotifiedKind = HouseOutageKind.fromName(notifState?.lastKind);
     final lastNotifiedFingerprint = notifState?.lastFingerprint ?? '';
     final lastNotifiedEndDate = notifState?.lastEndDate ?? '';
 
@@ -172,6 +185,17 @@ class AddressOutageNotificationService {
     );
 
     if (payload == null) {
+      if (Platform.isAndroid &&
+          _show == null &&
+          current.kind.isAlertWorthy &&
+          current.outageFingerprint == lastNotifiedFingerprint &&
+          current.fetchedAt > 0) {
+        await AndroidOutageNotifications.extendVisible(
+            notificationIdForAddress(address.id),
+            AndroidOutageNotifications.houseTag(address.id),
+            current.fetchedAt + HouseOutageStatus.freshness.inMilliseconds,
+            fingerprint: current.outageFingerprint);
+      }
       // Quietly establish initial powerOn/stabilization baseline so future outages alert cleanly.
       if (lastNotifiedFingerprint.isEmpty && !current.kind.isAlertWorthy) {
         await _storage.recordNotificationBaseline(address.id, current);
@@ -187,11 +211,31 @@ class AddressOutageNotificationService {
 
     var delivered = false;
     try {
-      await _show(
-        id: notificationIdForAddress(address.id),
-        title: payload.title,
-        body: payload.body,
-      ).timeout(const Duration(seconds: 10));
+      if (Platform.isAndroid && _show == null) {
+        await NotificationService().prepareAndroidCards();
+        final saved = await _storage.getAddressById(address.id);
+        final latest = await _storage.readOutageStatus(address.id);
+        if (saved?.notifyOutages != true || latest?.outageFingerprint != current.outageFingerprint) {
+          return false;
+        }
+        await AndroidOutageNotifications.info(
+            kind: 'house',
+            id: notificationIdForAddress(address.id),
+            tag: AndroidOutageNotifications.houseTag(address.id),
+            title: payload.title,
+            body: payload.body,
+            version: current.fetchedAt,
+            fingerprint: current.outageFingerprint,
+            limit: current.kind.isAlertWorthy && current.fetchedAt > 0
+                ? current.fetchedAt + HouseOutageStatus.freshness.inMilliseconds
+                : null);
+      } else {
+        await (_show ?? _defaultShowNotification)(
+          id: notificationIdForAddress(address.id),
+          title: payload.title,
+          body: payload.body,
+        ).timeout(const Duration(seconds: 10));
+      }
       delivered = true;
       return true;
     } catch (error, stack) {
