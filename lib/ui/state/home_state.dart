@@ -47,6 +47,7 @@ class HomeState {
   final bool isHouseStatusLoading;
   final String? houseStatusError;
   final bool hideHouseStatusCard;
+  final bool alwaysShowHouseStatusCard;
 
   const HomeState({
     this.allSchedules = const {},
@@ -84,10 +85,24 @@ class HomeState {
     this.isHouseStatusLoading = false,
     this.houseStatusError,
     this.hideHouseStatusCard = false,
+    this.alwaysShowHouseStatusCard = false,
   });
 
   HouseOutageStatus? get activeHouseStatus =>
       activeAddress == null ? null : addressStatuses[activeAddress!.id];
+
+  /// Whether the house status card above the grid should be rendered.
+  ///
+  /// By default (`alwaysShowHouseStatusCard == false`), once an address is
+  /// configured the card is shown only for alert-worthy outages (emergency
+  /// unscheduled, emergency repair, or planned repair) so unreliable DTEK
+  /// "power is on" statuses do not mislead users.
+  bool get shouldShowHouseStatusCard {
+    if (isHistoryMode || hideHouseStatusCard) return false;
+    if (activeAddress == null) return true;
+    if (alwaysShowHouseStatusCard) return true;
+    return activeHouseStatus?.kind.isAlertWorthy == true;
+  }
 
   bool get isHistoryMode =>
       viewMode == ScheduleViewMode.history ||
@@ -196,6 +211,7 @@ class HomeState {
     String? houseStatusError,
     bool clearHouseStatusError = false,
     bool? hideHouseStatusCard,
+    bool? alwaysShowHouseStatusCard,
   }) {
     return HomeState(
       allSchedules: allSchedules ?? this.allSchedules,
@@ -246,6 +262,8 @@ class HomeState {
           ? null
           : (houseStatusError ?? this.houseStatusError),
       hideHouseStatusCard: hideHouseStatusCard ?? this.hideHouseStatusCard,
+      alwaysShowHouseStatusCard:
+          alwaysShowHouseStatusCard ?? this.alwaysShowHouseStatusCard,
     );
   }
 }

@@ -16,19 +16,34 @@ class ScheduleVersionFilterTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final preference = ref.watch(scheduleVersionPreferencesProvider);
+    final colorScheme = Theme.of(context).colorScheme;
+    final subtitleStyle = TextStyle(
+      fontSize: 12,
+      color: colorScheme.onSurfaceVariant,
+    );
     return SwitchListTile(
       key: const ValueKey('hide-unchanged-schedule-versions'),
       dense: compact,
       onFocusChange: onFocusChange,
-      title: const Text('Приховувати версії без змін'),
+      title: const Text(
+        'Приховувати версії без змін',
+        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+      ),
       subtitle: preference.loadFailed
-          ? const Text('Не вдалося прочитати налаштування. '
-              'Використано типове значення.')
+          ? Text(
+              'Не вдалося прочитати налаштування. '
+              'Використано типове значення.',
+              style: subtitleStyle,
+            )
           : compact
               ? null
-              : const Text('Приховувати повторні публікації з однаковим '
-                  'розкладом вибраної групи'),
+              : Text(
+                  'Приховувати повторні публікації з однаковим '
+                  'розкладом вибраної групи',
+                  style: subtitleStyle,
+                ),
       value: preference.hideUnchanged,
+      activeThumbColor: colorScheme.primary,
       onChanged: !preference.isLoaded || preference.isSaving
           ? null
           : (value) async {

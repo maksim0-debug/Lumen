@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lumen/models/address_models.dart';
 import 'package:lumen/models/data_source_mode.dart';
 import 'package:lumen/models/hour_segment.dart';
 import 'package:lumen/models/power_event.dart';
@@ -242,6 +243,106 @@ void main() {
 
         final restoredState = emergencyState.copyWith(isEmergencyActive: false);
         expect(restoredState.isEmergencyActive, isFalse);
+      });
+    });
+
+    group('shouldShowHouseStatusCard', () {
+      const address = SavedAddress(
+        id: 'addr_kyiv',
+        city: 'м. Київ',
+        street: 'вул. Хрещатик',
+        house: '10А',
+        groups: ['GPV2.1'],
+        preferredGroup: 'GPV2.1',
+      );
+
+      test('defaults alwaysShowHouseStatusCard to false', () {
+        const state = HomeState();
+        expect(state.alwaysShowHouseStatusCard, isFalse);
+      });
+
+      test('shows add-address prompt when activeAddress is null and not hidden',
+          () {
+        const state = HomeState(viewMode: ScheduleViewMode.today);
+        expect(state.shouldShowHouseStatusCard, isTrue);
+      });
+
+      test('hides card in history mode or when hideHouseStatusCard is true',
+          () {
+        const emergencyStatus = HouseOutageStatus(
+          city: 'м. Київ',
+          street: 'вул. Хрещатик',
+          house: '10А',
+          kind: HouseOutageKind.emergencyRepair,
+        );
+        const historyState = HomeState(
+          viewMode: ScheduleViewMode.yesterday,
+          activeAddress: address,
+          addressStatuses: {'addr_kyiv': emergencyStatus},
+          alwaysShowHouseStatusCard: true,
+        );
+        expect(historyState.shouldShowHouseStatusCard, isFalse);
+
+        const hiddenState = HomeState(
+          viewMode: ScheduleViewMode.today,
+          activeAddress: address,
+          addressStatuses: {'addr_kyiv': emergencyStatus},
+          alwaysShowHouseStatusCard: true,
+          hideHouseStatusCard: true,
+        );
+        expect(hiddenState.shouldShowHouseStatusCard, isFalse);
+      });
+
+      test('when alwaysShowHouseStatusCard is false, shows card only for alert-worthy outages',
+          () {
+        const noStatusState = HomeState(
+          activeAddress: address,
+          alwaysShowHouseStatusCard: false,
+        );
+        expect(noStatusState.shouldShowHouseStatusCard, isFalse);
+
+        for (final kind in HouseOutageKind.values) {
+          final status = HouseOutageStatus(
+            city: 'м. Київ',
+            street: 'вул. Хрещатик',
+            house: '10А',
+            kind: kind,
+          );
+          final state = HomeState(
+            activeAddress: address,
+            addressStatuses: {'addr_kyiv': status},
+            alwaysShowHouseStatusCard: false,
+          );
+          expect(
+            state.shouldShowHouseStatusCard,
+            kind.isAlertWorthy,
+            reason: 'Expected ${kind.name} visibility to match isAlertWorthy',
+          );
+        }
+      });
+
+      test('when alwaysShowHouseStatusCard is true, shows card for any non-hidden status',
+          () {
+        const noStatusState = HomeState(
+          activeAddress: address,
+          alwaysShowHouseStatusCard: true,
+        );
+        expect(noStatusState.shouldShowHouseStatusCard, isTrue);
+
+        for (final kind in HouseOutageKind.values) {
+          final status = HouseOutageStatus(
+            city: 'м. Київ',
+            street: 'вул. Хрещатик',
+            house: '10А',
+            kind: kind,
+          );
+          final state = HomeState(
+            activeAddress: address,
+            addressStatuses: {'addr_kyiv': status},
+            alwaysShowHouseStatusCard: true,
+          );
+          expect(state.shouldShowHouseStatusCard, isTrue);
+        }
       });
     });
   });

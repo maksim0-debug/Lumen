@@ -58,6 +58,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _isDarkMode = true;
   bool _animationsEnabled = true;
   bool _hideHouseStatusCard = false;
+  bool _alwaysShowHouseStatusCard = false;
   bool _isLoading = true;
   bool _enableLogging = true;
   bool _verboseAndroidDiagnostics = false;
@@ -127,6 +128,9 @@ class _SettingsPageState extends State<SettingsPage> {
           _animationsEnabled = DarknessThemeService().areAnimationsEnabled;
           _hideHouseStatusCard =
               prefs.getBool(PreferencesHelper.hideHouseStatusCardKey) ?? false;
+          _alwaysShowHouseStatusCard = prefs.getBool(
+                  PreferencesHelper.alwaysShowHouseStatusCardKey) ??
+              false;
           _enableLogging = prefs.getBool('enable_logging') ?? true;
           _verboseAndroidDiagnostics = AndroidDiagnosticSettings.resolve(
                   loggingEnabled: _enableLogging,
@@ -378,13 +382,34 @@ class _SettingsPageState extends State<SettingsPage> {
         _buildScaleSelector(),
         const ScheduleVersionFilterTile(),
         _buildSwitchTile(
+          "Завжди показувати картку будинку",
+          _hideHouseStatusCard
+              ? "Недоступно, поки увімкнено повне приховування картки будинку"
+              : "За замовчуванням картка показується лише під час екстрених, аварійних або ремонтних відключень",
+          _alwaysShowHouseStatusCard,
+          _hideHouseStatusCard
+              ? null
+              : (val) async {
+                  if (val) {
+                    final confirmed =
+                        await _confirmAlwaysShowHouseStatusCard();
+                    if (!confirmed || !mounted) return;
+                  }
+                  setState(() => _alwaysShowHouseStatusCard = val);
+                  await _saveSetting(
+                      PreferencesHelper.alwaysShowHouseStatusCardKey, val);
+                },
+          switchKey: const ValueKey('always_show_house_status_card_switch'),
+        ),
+        _buildSwitchTile(
           "Приховати картку будинку",
-          "Не показувати блок статусу обраної адреси над графіком",
+          "Повністю не показувати блок статусу обраної адреси над графіком",
           _hideHouseStatusCard,
           (val) async {
             setState(() => _hideHouseStatusCard = val);
             await _saveSetting(PreferencesHelper.hideHouseStatusCardKey, val);
           },
+          switchKey: const ValueKey('hide_house_status_card_switch'),
         ),
       ],
     );
@@ -1300,6 +1325,43 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Future<bool> _confirmAlwaysShowHouseStatusCard() async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: Icon(
+          Icons.warning_amber_rounded,
+          color: Theme.of(dialogContext).brightness == Brightness.dark
+              ? const Color(0xFFFFB74D)
+              : const Color(0xFFE65100),
+          size: 30,
+        ),
+        title: const Text('Увага: неточні дані ДТЕК'),
+        content: const Text(
+          'На дані сайту ДТЕК не можна покладатися для визначення реальної '
+          'наявності світла в будинку — інформація оновлюється із запізненням '
+          'або занадто часто помиляється.\n\n'
+          'Навіть якщо картка показуватиме, що світло є, у реальності '
+          'електроенергії може не бути. За цими даними неможливо надійно '
+          'визначити, чи є світло в домі — можна відстежувати лише зафіксовані '
+          'аварійні, екстрені відключення та ремонтні роботи.\n\n'
+          'Для точного контролю наявності світла використовуйте датчик 220 В.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Скасувати'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Увімкнути все одно'),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
+  }
+
   Widget _buildScaleSelector() {
     const availableScales = [0.50, 0.75, 0.90, 1.00, 1.15];
     final selectedScale = availableScales.contains(_uiScale) ? _uiScale : 1.00;
@@ -1347,9 +1409,11 @@ class _SettingsPageState extends State<SettingsPage> {
     String title,
     String subtitle,
     bool value,
-    ValueChanged<bool> onChanged,
-  ) {
+    ValueChanged<bool>? onChanged, {
+    Key? switchKey,
+  }) {
     return SwitchListTile(
+      key: switchKey,
       title: Text(
         title,
         style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/services/achievement_service.dart';
+import 'package:lumen/models/address_models.dart';
 import 'package:lumen/models/app_update_info.dart';
 import 'package:lumen/services/history_service.dart';
 import 'package:lumen/ui/home_screen.dart';
@@ -14,6 +15,7 @@ import 'package:lumen/ui/state/app_update_notifier.dart';
 import 'package:lumen/ui/widgets/home/countdown_card.dart';
 import 'package:lumen/ui/widgets/home/data_source_toggle.dart';
 import 'package:lumen/ui/widgets/home/emergency_alert_banner.dart';
+import 'package:lumen/ui/widgets/home/house_status_card.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -32,7 +34,16 @@ class _TestPathProvider extends Fake
 class _LayoutHomeNotifier extends HomeNotifier {
   final bool monitoring;
   final bool emergency;
-  _LayoutHomeNotifier({required this.monitoring, required this.emergency});
+  final SavedAddress? activeAddress;
+  final HouseOutageStatus? houseStatus;
+  final bool alwaysShowHouseCard;
+  _LayoutHomeNotifier({
+    required this.monitoring,
+    required this.emergency,
+    this.activeAddress,
+    this.houseStatus,
+    this.alwaysShowHouseCard = false,
+  });
 
   @override
   HomeState build() {
@@ -44,6 +55,11 @@ class _LayoutHomeNotifier extends HomeNotifier {
       isEmergencyActive: emergency,
       isEmergencyPossible: true,
       emergencyNoticeText: 'Повний текст повідомлення ДТЕК.',
+      activeAddress: activeAddress,
+      addressStatuses: activeAddress != null && houseStatus != null
+          ? {activeAddress!.id: houseStatus!}
+          : const {},
+      alwaysShowHouseStatusCard: alwaysShowHouseCard,
     );
   }
 
@@ -330,5 +346,76 @@ void main() {
         emergency: false);
     expect(find.byType(EmergencyAlertBanner), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'HomeScreen hides normal house status card by default and shows it during emergency or when alwaysShow is enabled',
+      (tester) async {
+    const kyivAddress = SavedAddress(
+      id: 'addr_kyiv_home',
+      city: 'м. Київ',
+      street: 'вул. Хрещатик',
+      house: '10А',
+      label: 'Дім',
+      groups: ['GPV2.1'],
+      preferredGroup: 'GPV2.1',
+    );
+    const powerOnStatus = HouseOutageStatus(
+      city: 'м. Київ',
+      street: 'вул. Хрещатик',
+      house: '10А',
+      kind: HouseOutageKind.powerOn,
+      groups: ['GPV2.1'],
+    );
+    const emergencyStatus = HouseOutageStatus(
+      city: 'м. Київ',
+      street: 'вул. Хрещатик',
+      house: '10А',
+      kind: HouseOutageKind.emergencyRepair,
+      subType: 'Аварійні ремонтні роботи',
+      groups: ['GPV2.1'],
+    );
+
+    Future<void> pumpWithHouse({
+      required HouseOutageStatus status,
+      required bool alwaysShow,
+    }) async {
+      final container = ProviderContainer(overrides: [
+        homeNotifierProvider.overrideWith(() => _LayoutHomeNotifier(
+              monitoring: false,
+              emergency: false,
+              activeAddress: kyivAddress,
+              houseStatus: status,
+              alwaysShowHouseCard: alwaysShow,
+            )),
+        appUpdateProvider.overrideWith(IdleAppUpdateNotifier.new),
+      ]);
+      addTearDown(container.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: ThemeData.dark(),
+          home: const HomeScreen(),
+        ),
+      ));
+      await tester.pump();
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    // Default (alwaysShow: false) + powerOn -> hidden
+    await pumpWithHouse(status: powerOnStatus, alwaysShow: false);
+    expect(find.byType(HouseStatusCard), findsNothing);
+
+    // Default (alwaysShow: false) + emergencyRepair -> visible
+    await pumpWithHouse(status: emergencyStatus, alwaysShow: false);
+    expect(find.byType(HouseStatusCard), findsOneWidget);
+    expect(find.text('Аварійні ремонтні роботи'), findsOneWidget);
+
+    // alwaysShow: true + powerOn -> visible
+    await pumpWithHouse(status: powerOnStatus, alwaysShow: true);
+    expect(find.byType(HouseStatusCard), findsOneWidget);
+    expect(find.text('За даними ДТЕК світло у будинку є'), findsOneWidget);
   });
 }

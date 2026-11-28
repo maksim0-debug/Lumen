@@ -859,6 +859,18 @@ class HomeNotifier extends Notifier<HomeState> {
     }
   }
 
+  Future<void> setAlwaysShowHouseStatusCard(bool alwaysShow) async {
+    state = state.copyWith(alwaysShowHouseStatusCard: alwaysShow);
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setBool(
+          PreferencesHelper.alwaysShowHouseStatusCardKey, alwaysShow);
+    } catch (e) {
+      AppLogger.e('Error saving alwaysShowHouseStatusCard preference',
+          tag: 'Main', error: e);
+    }
+  }
+
   Future<void> refreshActiveHouseStatus({bool forceRefresh = false}) async {
     final active = state.activeAddress;
     if (active == null) return;
@@ -965,12 +977,16 @@ class HomeNotifier extends Notifier<HomeState> {
           PreferencesHelper.getActiveNotificationGroups(prefs);
       final hideHouseCard =
           prefs.getBool(PreferencesHelper.hideHouseStatusCardKey) ?? false;
+      final alwaysShowHouseCard =
+          prefs.getBool(PreferencesHelper.alwaysShowHouseStatusCardKey) ??
+              false;
       groupChanged = savedGroup != previousGroup;
 
       state = state.copyWith(
         currentGroup: savedGroup,
         notificationGroups: savedNotifGroups,
         hideHouseStatusCard: hideHouseCard,
+        alwaysShowHouseStatusCard: alwaysShowHouseCard,
       );
     }
 

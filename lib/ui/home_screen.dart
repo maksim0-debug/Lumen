@@ -1157,8 +1157,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                           : ListView(
                               physics: const AlwaysScrollableScrollPhysics(),
                               children: [
-                                if (!state.isHistoryMode &&
-                                    !state.hideHouseStatusCard)
+                                if (state.shouldShowHouseStatusCard)
                                   HouseStatusCard(
                                     address: state.activeAddress,
                                     status: state.activeHouseStatus,

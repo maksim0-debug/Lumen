@@ -113,6 +113,7 @@ class _WindowsStartupSettingsState extends State<WindowsStartupSettings> {
           subtitle: Text('Автоматично запускати під час входу в систему',
               style: subtitleStyle),
           value: _enabled,
+          activeThumbColor: Theme.of(context).colorScheme.primary,
           onChanged: busy || !_loaded
               ? null
               : (value) => _save(() async {

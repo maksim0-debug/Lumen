@@ -5,6 +5,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:lumen/services/app_info_service.dart';
 import 'package:lumen/services/power_monitor_service.dart';
+import 'package:lumen/services/preferences_helper.dart';
 import 'package:lumen/ui/settings_page.dart';
 
 void main() {
@@ -142,5 +143,103 @@ void main() {
     // Verify footer
     expect(find.text('Lumen v1.4.0+15'), findsOneWidget);
     expect(find.text('Розробник: @maksim0-debug'), findsOneWidget);
+  });
+
+  testWidgets(
+      'alwaysShowHouseStatusCard switch defaults to false, warns on enable, and respects confirmation',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 3000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          home: SettingsPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final switchFinder =
+        find.byKey(const ValueKey('always_show_house_status_card_switch'));
+    expect(switchFinder, findsOneWidget);
+    expect(tester.widget<SwitchListTile>(switchFinder).value, isFalse);
+
+    // Tapping to enable opens the DTEK unreliability warning dialog.
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Увага: неточні дані ДТЕК'), findsOneWidget);
+    expect(find.textContaining('не можна покладатися'), findsOneWidget);
+
+    // Canceling leaves the switch OFF and does not persist true.
+    await tester.tap(find.text('Скасувати'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(switchFinder).value, isFalse);
+    var prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool(PreferencesHelper.alwaysShowHouseStatusCardKey),
+        isNot(true));
+
+    // Tapping again and confirming turns the switch ON and persists true.
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Увімкнути все одно'));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<SwitchListTile>(switchFinder).value, isTrue);
+    prefs = await SharedPreferences.getInstance();
+    expect(
+        prefs.getBool(PreferencesHelper.alwaysShowHouseStatusCardKey), isTrue);
+
+    // Turning it back OFF does not require confirmation.
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(switchFinder).value, isFalse);
+    expect(
+        prefs.getBool(PreferencesHelper.alwaysShowHouseStatusCardKey), isFalse);
+
+    // Enabling complete hide disables the always-show switch.
+    await tester.tap(find.text('Приховати картку будинку'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(switchFinder).onChanged, isNull);
+  });
+
+  testWidgets(
+      'all SwitchListTile widgets in SettingsPage share uniform styling',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 3000);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      const ProviderScope(
+        child: MaterialApp(
+          home: SettingsPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final primary = Theme.of(
+      tester.element(find.byType(SettingsPage)),
+    ).colorScheme.primary;
+
+    final tiles = tester.widgetList<SwitchListTile>(find.byType(SwitchListTile));
+    expect(tiles, isNotEmpty);
+    for (final tile in tiles) {
+      expect(tile.activeThumbColor, primary);
+      final title = tile.title as Text;
+      expect(title.style?.fontSize, 14);
+      expect(title.style?.fontWeight, FontWeight.w500);
+      final subtitle = tile.subtitle as Text;
+      expect(subtitle.style?.fontSize, 12);
+    }
   });
 }
