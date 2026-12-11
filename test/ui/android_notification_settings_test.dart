@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/services/android_outage_notifications.dart';
 import 'package:lumen/services/app_info_service.dart';
 import 'package:lumen/services/power_monitor_service.dart';
+import 'package:lumen/services/schedule_change_notification_service.dart';
 import 'package:lumen/ui/settings_page.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -106,5 +107,18 @@ void main() {
     expect(prefs.getBool(AndroidOutageNotifications.mergeKey), false);
     expect(notificationsChangedCalls, 3);
     expect(policyPayloads.last['merge'], false);
+
+    // Past-only schedule change setting defaults to false and persists when enabled.
+    expect(find.text('Зміни у минулих годинах'), findsOneWidget);
+    expect(
+      prefs.getBool(ScheduleChangeNotificationService.notifyPastChangesPrefKey),
+      isNull,
+    );
+    await tester.tap(find.text('Зміни у минулих годинах'));
+    await tester.pumpAndSettle();
+    expect(
+      prefs.getBool(ScheduleChangeNotificationService.notifyPastChangesPrefKey),
+      true,
+    );
   });
 }

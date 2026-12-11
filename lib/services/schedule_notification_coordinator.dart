@@ -10,19 +10,23 @@ import '../services/widget_service.dart';
 import '../utils/app_formatters.dart';
 import 'schedule_clock.dart';
 import 'schedule_change_notification_service.dart';
+import 'schedule_diff_formatter.dart';
 
 class ScheduleNotificationCoordinator {
   final NotificationService _notifier;
   final WidgetService _widgetService;
   final bool? _isPlatformSupported;
+  final DateTime Function() _now;
 
   ScheduleNotificationCoordinator({
     NotificationService? notifier,
     WidgetService? widgetService,
     bool? isPlatformSupported,
+    DateTime Function()? now,
   })  : _notifier = notifier ?? NotificationService(),
         _widgetService = widgetService ?? WidgetService(),
-        _isPlatformSupported = isPlatformSupported;
+        _isPlatformSupported = isPlatformSupported,
+        _now = now ?? ScheduleClock.now;
 
   NotificationService get notifier => _notifier;
   WidgetService get widgetService => _widgetService;
@@ -69,7 +73,13 @@ class ScheduleNotificationCoordinator {
     try {
       final prefs = await PreferencesHelper.getSafeInstance();
       final notifyChange = prefs.getBool('notify_schedule_change') ?? true;
-      final now = ScheduleClock.now();
+      final notifyTomorrow = prefs.getBool('notify_tomorrow_schedule') ?? true;
+      final notifyPastChanges = prefs.getBool(
+              ScheduleChangeNotificationService.notifyPastChangesPrefKey) ??
+          false;
+      final now = _now();
+      final todayStr = _formatDateKey(now);
+      final tomorrowStr = _formatDateKey(ScheduleClock.day(now, 1));
 
       final groupsToCheck =
           PreferencesHelper.getActiveNotificationGroups(prefs).toSet();
@@ -80,32 +90,103 @@ class ScheduleNotificationCoordinator {
         final schedule = allSchedules[group]!;
         final keyHash = "prev_hash_${group}_today";
         final keyDate = "prev_date_${group}_today";
-        final todayStr = _formatDateKey(now);
 
         final oldHash = prefs.getString(keyHash);
         final savedDate = prefs.getString(keyDate);
         final newHash = schedule.today.scheduleHash;
+        int? sourceVersion;
+        if (schedule.lastUpdatedSource.isNotEmpty) {
+          try {
+            sourceVersion =
+                ScheduleClock.parseVersion(schedule.lastUpdatedSource);
+          } on FormatException {
+            sourceVersion = null;
+          }
+        }
 
         if (notifyChange &&
             savedDate == todayStr &&
             oldHash != null &&
             oldHash != newHash) {
           if (Platform.isWindows) {
-            final newMinutes = schedule.today.totalOutageMinutes;
-            final oldMinutes =
-                DailySchedule.fromEncodedString(oldHash).totalOutageMinutes;
-            final msg = AppFormatters.formatScheduleChangeMessage(
-              oldMinutes: oldMinutes,
-              newMinutes: newMinutes,
-            );
-
-            await _notifier.showImmediate("Графік змінено!", msg,
-                groupName: group);
+            final suppressPastOnly = !notifyPastChanges &&
+                ScheduleDiffFormatter.isPastOnlyChange(
+                  previousHash: oldHash,
+                  currentHash: newHash,
+                  targetDate: todayStr,
+                  now: now,
+                );
+            if (!suppressPastOnly) {
+              final content = ScheduleDiffFormatter.format(
+                currentSchedule: schedule.today,
+                previousHash: oldHash,
+                group: group,
+                dayType: 'today',
+                targetDate: todayStr,
+                absoluteDate: false,
+                includeGroup: false,
+                sourceVersion: sourceVersion,
+                now: now,
+              );
+              await _notifier.showImmediate(
+                content.title,
+                content.expandedBody,
+                groupName: group,
+              );
+            }
           }
         }
 
         await prefs.setString(keyHash, newHash);
         await prefs.setString(keyDate, todayStr);
+
+        // Track and notify tomorrow publication / updates on Windows as well.
+        final keyTomorrowHash = "prev_hash_${group}_tomorrow";
+        final keyTomorrowDate = "prev_date_${group}_tomorrow";
+        final oldTomorrowHash = prefs.getString(keyTomorrowHash);
+        final savedTomorrowDate = prefs.getString(keyTomorrowDate);
+        final newTomorrowHash = schedule.tomorrow.scheduleHash;
+        final hasTomorrow = !schedule.tomorrow.isEmpty &&
+            newTomorrowHash != DailySchedule.emptyCode;
+
+        if (Platform.isWindows && notifyTomorrow && hasTomorrow) {
+          final isSameTomorrow = savedTomorrowDate == tomorrowStr;
+          final isPublication = isSameTomorrow
+              ? oldTomorrowHash == DailySchedule.emptyCode
+              : savedDate == todayStr;
+          final isChange = isSameTomorrow &&
+              oldTomorrowHash != null &&
+              oldTomorrowHash != DailySchedule.emptyCode &&
+              oldTomorrowHash != newTomorrowHash;
+          if (isPublication || isChange) {
+            final content = ScheduleDiffFormatter.format(
+              currentSchedule: schedule.tomorrow,
+              previousHash: isPublication ? null : oldTomorrowHash,
+              group: group,
+              dayType: 'tomorrow',
+              targetDate: tomorrowStr,
+              published: isPublication,
+              absoluteDate: false,
+              includeGroup: false,
+              sourceVersion: sourceVersion,
+              now: now,
+            );
+            await _notifier.showImmediate(
+              content.title,
+              content.expandedBody,
+              groupName: group,
+              notificationId:
+                  NotificationService.immediateGroupNotificationBaseId +
+                      NotificationService.getGroupIndex(group) +
+                      100,
+            );
+          }
+        }
+
+        if (hasTomorrow || savedTomorrowDate == tomorrowStr) {
+          await prefs.setString(keyTomorrowHash, newTomorrowHash);
+          await prefs.setString(keyTomorrowDate, tomorrowStr);
+        }
       }
     } catch (e) {
       AppLogger.e("Error syncing hash", tag: 'Main', error: e);

@@ -20,7 +20,7 @@ class OpenApiSpecs {
           'get': {
             'summary': 'Combined dashboard status snapshot',
             'description':
-                'Returns current real power state, today\'s schedule, and countdown timer in a single unified payload.',
+                'Returns current real power state, today\'s schedule, countdown timer, and DTEK emergency outage status (emergency) in a single unified payload.',
             'parameters': [
               {
                 'name': 'group',
@@ -32,6 +32,62 @@ class OpenApiSpecs {
             'responses': {
               '200': {'description': 'OK'},
               '400': {'description': 'Invalid group provided'}
+            }
+          }
+        },
+        '/emergency': {
+          'get': {
+            'summary': 'Current DTEK emergency outage status',
+            'description':
+                'Returns current DTEK emergency outage notice status (inactive, active, possible, or unknown when stale/unobserved), freshness state, notice text, and UTC ISO8601 timestamps.',
+            'responses': {
+              '200': {
+                'description': 'OK',
+                'content': {
+                  'application/json': {
+                    'schema': {
+                      'type': 'object',
+                      'properties': {
+                        'success': {'type': 'boolean'},
+                        'timestamp': {'type': 'string', 'format': 'date-time'},
+                        'data': {
+                          'type': 'object',
+                          'properties': {
+                            'is_active': {'type': 'boolean'},
+                            'is_fresh': {'type': 'boolean'},
+                            'is_possible': {'type': 'boolean'},
+                            'state': {
+                              'type': 'string',
+                              'enum': [
+                                'inactive',
+                                'active',
+                                'possible',
+                                'unknown'
+                              ]
+                            },
+                            'notice_text': {'type': 'string'},
+                            'observed_at': {
+                              'type': 'string',
+                              'format': 'date-time',
+                              'nullable': true
+                            },
+                            'changed_at': {
+                              'type': 'string',
+                              'format': 'date-time',
+                              'nullable': true
+                            },
+                            'seen_at': {
+                              'type': 'string',
+                              'format': 'date-time',
+                              'nullable': true
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -66,7 +122,7 @@ class OpenApiSpecs {
           'get': {
             'summary': 'Server-Sent Events (SSE) real-time event stream',
             'description':
-                'Establishes a persistent SSE stream broadcasting real-time power changes and schedule updates.',
+                'Establishes a persistent SSE stream broadcasting real-time power_status, emergency_status, and schedule_updated events.',
             'responses': {
               '200': {
                 'description': 'SSE stream established',

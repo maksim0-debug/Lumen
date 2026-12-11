@@ -70,6 +70,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _notify1hBeforeOn = true;
   bool _notify30mBeforeOn = true;
   bool _notifyScheduleChange = true;
+  bool _notifyPastScheduleChanges = false;
   bool _notifyTomorrowSchedule = true;
   bool _notifyEmergencyOutages = true;
   bool _notifyHouseOutages = true;
@@ -139,6 +140,9 @@ class _SettingsPageState extends State<SettingsPage> {
           _notify30mBeforeOn = prefs.getBool('notify_30m_before_on') ?? true;
           _notifyScheduleChange =
               prefs.getBool('notify_schedule_change') ?? true;
+          _notifyPastScheduleChanges = prefs.getBool(
+                  ScheduleChangeNotificationService.notifyPastChangesPrefKey) ??
+              false;
           _notifyTomorrowSchedule =
               prefs.getBool('notify_tomorrow_schedule') ?? true;
           _notifyEmergencyOutages =
@@ -622,13 +626,26 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
         _buildSwitchTile(
           "Зміна графіка",
-          "Сповіщення, якщо кількість годин зі світлом змінилась",
+          "Сповіщення про зміни у сьогоднішньому графіку відключень",
           _notifyScheduleChange,
           (val) {
             setState(() => _notifyScheduleChange = val);
             _saveSetting('notify_schedule_change', val);
           },
         ),
+        if (_notifyScheduleChange)
+          _buildSwitchTile(
+            "Зміни у минулих годинах",
+            "Сповіщати, якщо оновлення торкнулося лише вже минулих годин сьогодні",
+            _notifyPastScheduleChanges,
+            (val) {
+              setState(() => _notifyPastScheduleChanges = val);
+              _saveSetting(
+                ScheduleChangeNotificationService.notifyPastChangesPrefKey,
+                val,
+              );
+            },
+          ),
         _buildSwitchTile(
           "Графік на завтра",
           "Сповіщення у разі публікації чи зміни графіка на наступний день",

@@ -21,6 +21,7 @@ class ScheduleChangeNotificationService {
   final Future<void> Function(ScheduleNotificationClaim) _show;
   final DateTime Function() _now;
   static const clientTopicSuffix = '_v2';
+  static const notifyPastChangesPrefKey = 'notify_past_schedule_changes';
   static Future<void> _settingsTail = Future.value();
 
   /// Persist every transition, including off/on between two source refreshes.
@@ -110,16 +111,23 @@ class ScheduleChangeNotificationService {
   })  : _store = store ?? ScheduleChangeNotificationStore(),
         _preferences = preferences ?? PreferencesHelper.getSafeInstance,
         _show = show ??
-            ((claim) async => showScheduleCard(claim,
-                includeGroup: await NotificationService.shouldIncludeGroupTitle(
-                    preferences ?? PreferencesHelper.getSafeInstance))),
+            ((claim) async => showScheduleCard(
+                  claim,
+                  includeGroup: await NotificationService
+                      .shouldIncludeGroupTitle(
+                          preferences ?? PreferencesHelper.getSafeInstance),
+                  now: (now ?? ScheduleClock.now)(),
+                )),
         _now = now ?? ScheduleClock.now;
 
   static Future<void> showScheduleCard(ScheduleNotificationClaim claim,
-      {bool? includeGroup}) async {
+      {bool? includeGroup, DateTime? now}) async {
     final event = claim.event;
     final showGroup =
         includeGroup ?? await NotificationService.shouldIncludeGroupTitle();
+    final published =
+        claim.previousHash == null || claim.previousHash == '9' * 24;
+    final currentNow = now ?? ScheduleClock.now();
     if (Platform.isAndroid) {
       await NotificationService().prepareAndroidCards();
       final date = DateTime.parse(event.targetDate);
@@ -127,29 +135,38 @@ class ScheduleChangeNotificationService {
       final correction = event.reminderCorrection(
           await AndroidOutageNotifications.visibleReminder(index),
           claim.previousHash);
+      final content = event.formatNotification(
+        previousHash: claim.previousHash,
+        published: published,
+        absoluteDate: true,
+        includeGroup: showGroup,
+        now: currentNow,
+        reminderCorrection: correction,
+      );
       return AndroidOutageNotifications.info(
           kind: 'schedule',
           id: NotificationService.immediateGroupNotificationBaseId + index,
           tag: AndroidOutageNotifications.scheduleTag(event),
-          title: event.title(
-              absoluteDate: true,
-              includeGroup: showGroup,
-              published:
-                  claim.previousHash == null || claim.previousHash == '9' * 24),
-          body:
-              correction ?? event.body(claim.previousHash, absoluteDate: true),
+          title: content.title,
+          body: content.shortBody,
+          bigBody: content.expandedBody,
+          subText: content.subText,
           version: event.sourceVersion,
           date: event.targetDate,
           group: index,
           limit: ScheduleClock.calendar(date.year, date.month, date.day + 1)
               .millisecondsSinceEpoch);
     }
+    final content = event.formatNotification(
+      previousHash: claim.previousHash,
+      published: published,
+      absoluteDate: false,
+      includeGroup: showGroup,
+      now: currentNow,
+    );
     return NotificationService().showImmediate(
-      event.title(
-          includeGroup: showGroup,
-          published:
-              claim.previousHash == null || claim.previousHash == '9' * 24),
-      event.body(claim.previousHash),
+      content.title,
+      content.expandedBody,
       groupName: event.group,
       notificationId: NotificationService.immediateGroupNotificationBaseId +
           NotificationService.getGroupIndex(event.group) +

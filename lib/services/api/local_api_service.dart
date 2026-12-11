@@ -2,8 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
+import '../../models/emergency_status.dart';
 import '../app_info_service.dart';
 import '../app_logger.dart';
+import '../emergency_status_service.dart';
 import '../history_service.dart';
 import '../power_monitor_service.dart';
 import '../preferences_helper.dart';
@@ -20,13 +24,47 @@ import 'openapi_specs.dart';
 /// Runs exclusively on loopback (127.0.0.1) with 0% CPU footprint when idle.
 class LocalApiService {
   static final LocalApiService _instance = LocalApiService._internal();
-  factory LocalApiService() => _instance;
-  LocalApiService._internal();
+
+  factory LocalApiService({
+    EmergencyStatusService? emergencyStatusService,
+  }) {
+    if (emergencyStatusService == null) {
+      return _instance;
+    }
+    return LocalApiService._internal(
+      emergencyStatusService: emergencyStatusService,
+    );
+  }
+
+  LocalApiService._internal({
+    EmergencyStatusService? emergencyStatusService,
+    DateTime Function()? nowProvider,
+  })  : _emergencyStatusService =
+            emergencyStatusService ?? EmergencyStatusService(),
+        _nowProvider = nowProvider ?? DateTime.now;
+
+  @visibleForTesting
+  LocalApiService.forTesting({
+    EmergencyStatusService? emergencyStatusService,
+    DateTime Function()? nowProvider,
+  }) : this._internal(
+          emergencyStatusService: emergencyStatusService,
+          nowProvider: nowProvider,
+        );
+
+  static Map<String, dynamic> buildEmergencyPayload(
+    EmergencyStatus status, {
+    DateTime? now,
+    int? nowMs,
+  }) =>
+      buildEmergencyStatusPayload(status, now: now, nowMs: nowMs);
 
   static const int defaultPort = 18080;
   static const String prefsEnabledKey = 'local_api_enabled';
   static const String prefsPortKey = 'local_api_port';
 
+  final EmergencyStatusService _emergencyStatusService;
+  final DateTime Function() _nowProvider;
   HttpServer? _server;
   int _configuredPort = defaultPort;
   String? _lastError;
@@ -109,7 +147,10 @@ class LocalApiService {
       _server = server;
       _configuredPort = server.port;
       _startedAt = DateTime.now();
-      _streamController = SseStreamController();
+      _streamController = SseStreamController(
+        emergencyStatusService: _emergencyStatusService,
+        nowProvider: _nowProvider,
+      );
 
       AppLogger.i(
           'Local REST API started at http://127.0.0.1:$_configuredPort/api/v1',
@@ -229,7 +270,10 @@ class LocalApiService {
       // 4. Server-Sent Events (SSE) stream endpoint
       if (path == '/api/v1/stream') {
         if (request.method == 'GET') {
-          _streamController ??= SseStreamController();
+          _streamController ??= SseStreamController(
+            emergencyStatusService: _emergencyStatusService,
+            nowProvider: _nowProvider,
+          );
           await _streamController!.handleStream(request);
           return;
         } else {
@@ -258,6 +302,15 @@ class LocalApiService {
         } else {
           response = ApiResponse.methodNotAllowed(
             'Ендпоінт /status підтримує лише метод GET',
+            allowedMethods: ['GET'],
+          );
+        }
+      } else if (path == '/api/v1/emergency') {
+        if (request.method == 'GET') {
+          response = await _handleEmergencyStatus(request);
+        } else {
+          response = ApiResponse.methodNotAllowed(
+            'Ендпоінт /emergency підтримує лише метод GET',
             allowedMethods: ['GET'],
           );
         }
@@ -353,6 +406,7 @@ class LocalApiService {
       <ul style="color: #cbd5e1; line-height: 2;">
         <li><a href="/api/v1/openapi.json" style="color: #38bdf8; font-weight: 600;" target="_blank">Специфікація OpenAPI (/api/v1/openapi.json)</a></li>
         <li><a href="/api/v1/status" style="color: #38bdf8;" target="_blank">Зведений статус системи (/api/v1/status)</a></li>
+        <li><a href="/api/v1/emergency" style="color: #38bdf8;" target="_blank">Екстрені відключення ДТЕК (/api/v1/emergency)</a></li>
         <li><a href="/api/v1/power/current" style="color: #38bdf8;" target="_blank">Поточний стан світла (/api/v1/power/current)</a></li>
         <li><a href="/api/v1/schedule/today" style="color: #38bdf8;" target="_blank">Графік на сьогодні (/api/v1/schedule/today)</a></li>
         <li><a href="/api/v1/schedule/countdown" style="color: #38bdf8;" target="_blank">Таймер зворотного відліку (/api/v1/schedule/countdown)</a></li>
@@ -384,7 +438,18 @@ class LocalApiService {
 </html>''';
   }
 
-  /// Combined dashboard status (Power + Schedule + Countdown in 1 call)
+  Future<Map<String, dynamic>> _readEmergencyPayload() async {
+    final status = await _emergencyStatusService.read();
+    return buildEmergencyStatusPayload(status, now: _nowProvider());
+  }
+
+  /// Current DTEK emergency outage status endpoint.
+  Future<ApiResponse> _handleEmergencyStatus(HttpRequest request) async {
+    final emergencyPayload = await _readEmergencyPayload();
+    return ApiResponse.ok(emergencyPayload);
+  }
+
+  /// Combined dashboard status (Power + Schedule + Countdown + Emergency in 1 call)
   /// Optimizes database access by preloading schedules once.
   Future<ApiResponse> _handleStatusSnapshot(HttpRequest request) async {
     final resolution = await ApiHelpers.resolveGroup(request);
@@ -403,6 +468,7 @@ class LocalApiService {
       request,
       preloadedSchedules: cachedSchedules,
     );
+    final emergencyPayload = await _readEmergencyPayload();
 
     return ApiResponse.ok({
       'group': resolution.group,
@@ -415,6 +481,7 @@ class LocalApiService {
       'countdown': countResp.success
           ? countResp.data
           : {'error': countResp.error?.toMap()},
+      'emergency': emergencyPayload,
     });
   }
 

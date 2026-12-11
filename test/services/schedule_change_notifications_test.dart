@@ -50,9 +50,9 @@ void main() {
   late ScheduleChangeNotificationService service;
   late List<ScheduleNotificationClaim> shown;
   late DateTime now;
-  const a = '111111000000000000000000';
-  const b = '111111110000000000000000';
-  const c = '011111000000000000000000';
+  const a = '000000000000000011111100';
+  const b = '000000000000000011111111';
+  const c = '000000000000000001111100';
 
   ScheduleChangeEvent event(
     String hash,
@@ -414,7 +414,7 @@ void main() {
     await service.observeSchedules(snapshot(c, 1));
     expect(shown, hasLength(1));
     expect(shown.single.event.body(shown.single.previousHash),
-        'Світла стало БІЛЬШЕ на 1 год. 🎉');
+        'Змінено: 16:00–22:00 → 17:00–22:00\nУсього без світла: 5 год (було 6 год)');
     var refreshes = 0;
     await handleFcmBackgroundMessage(RemoteMessage(data: push(event(c, 1))),
         scheduleChanges: service,
@@ -450,9 +450,9 @@ void main() {
     expect(shown.map((x) => x.event.hash), [b, a]);
     expect(shown.map((x) => x.identity).toSet(), hasLength(2));
     expect(shown[0].event.body(shown[0].previousHash),
-        'Світла стало МЕНШЕ на 2 год. 😔');
+        'Змінено: 16:00–22:00 → 16:00–24:00\nУсього без світла: 8 год (було 6 год)');
     expect(shown[1].event.body(shown[1].previousHash),
-        'Світла стало БІЛЬШЕ на 2 год. 🎉');
+        'Змінено: 16:00–24:00 → 16:00–22:00\nУсього без світла: 6 год (було 8 год)');
   });
 
   test('local polling 6 to 8 to 6 delivers each transition immediately',
@@ -508,15 +508,17 @@ void main() {
 
   test('local equal-duration shift alerts immediately with FCM configured',
       () async {
+    now = ScheduleClock.calendar(2026, 10, 9, 0);
     await service.observeSchedules(snapshot('1${'0' * 23}', 0));
     await service.observeSchedules(snapshot('01${'0' * 22}', 1));
     expect(shown, hasLength(1));
     expect(shown.single.event.body(shown.single.previousHash),
-        'Змінився час відключень на сьогодні ⚡');
+        'Перенесено: 00:00–01:00 → 01:00–02:00\nУсього без світла: 1 год (без змін)');
   });
 
   test('every one-hour shift is a change even with equal total outage duration',
       () async {
+    now = ScheduleClock.calendar(2026, 10, 9, 0);
     for (var hour = 0; hour < 23; hour++) {
       final left = '${'0' * hour}1${'0' * (23 - hour)}';
       final right = '${'0' * (hour + 1)}1${'0' * (22 - hour)}';
@@ -535,19 +537,20 @@ void main() {
       await store.observe(e1, nowMs: now.millisecondsSinceEpoch, handled: true);
       await service.handlePush(push(e2));
       expect(shown.last.event.body(shown.last.previousHash),
-          'Змінився час відключень на сьогодні ⚡');
+          contains('Перенесено:'));
     }
     expect(shown, hasLength(23));
   });
 
   test('half-hour changes and maybe statuses use the complete schedule code',
       () async {
+    now = ScheduleClock.calendar(2026, 10, 9, 0);
     await service.observeSchedules(snapshot('2${'0' * 23}', 0));
     await service.handlePush(push(event('3${'0' * 23}', 1)));
     await service.handlePush(push(event('4${'0' * 23}', 2)));
     expect(shown, hasLength(2));
     expect(shown.first.event.body(shown.first.previousHash),
-        'Змінився час відключень на сьогодні ⚡');
+        'Перенесено: 00:00–00:30 → 00:30–01:00\nУсього без світла: 0.5 год (без змін)');
   });
 
   test(
@@ -637,7 +640,7 @@ void main() {
         .handlePush(push(event(b, 3, date: '2026-10-10', dayType: 'tomorrow')));
     expect(shown, hasLength(1));
     expect(shown.single.event.title(published: true),
-        'Опубліковано графік на ЗАВТРА! (Група 2.1)');
+        'Опубліковано графік на завтра (Група 2.1)');
   });
 
   test(
@@ -791,7 +794,7 @@ void main() {
     expect(shown.map((claim) => claim.event.hash), [b, a]);
     expect(shown.last.previousHash, b);
     expect(shown.last.event.body(shown.last.previousHash),
-        'Світла стало БІЛЬШЕ на 2 год. 🎉');
+        'Змінено: 16:00–24:00 → 16:00–22:00\nУсього без світла: 6 год (було 8 год)');
   });
 
   test(
@@ -876,5 +879,61 @@ void main() {
       await second.close();
       await dir.delete(recursive: true);
     }
+  });
+
+  test(
+      'past-only today change is suppressed by default and does not block subsequent future change',
+      () async {
+    const past1 = '111100000000000011110000'; // 00:00-04:00 & 16:00-20:00
+    const past2 = '110000000000000011110000'; // 00:00-02:00 & 16:00-20:00 (only 02-04 changed)
+    const future3 = '110000000000000011000000'; // 16:00-18:00 (future changed)
+
+    now = ScheduleClock.calendar(2026, 10, 9, 12);
+    await service.observeSchedules(snapshot(past1, 8));
+    await service.observeSchedules(snapshot(past2, 12));
+    expect(shown, isEmpty);
+
+    // State is settled to past2 so subsequent future change diffs cleanly against past2.
+    await service.observeSchedules(snapshot(future3, 13));
+    expect(shown, hasLength(1));
+    expect(shown.single.previousHash, past2);
+    expect(shown.single.event.hash, future3);
+  });
+
+  test('past-only today change notifies when notify_past_schedule_changes is enabled',
+      () async {
+    await prefs.setBool(
+        ScheduleChangeNotificationService.notifyPastChangesPrefKey, true);
+    const past1 = '111100000000000000000000';
+    const past2 = '110000000000000000000000';
+
+    now = ScheduleClock.calendar(2026, 10, 9, 12);
+    await service.observeSchedules(snapshot(past1, 8));
+    await service.observeSchedules(snapshot(past2, 12));
+    expect(shown, hasLength(1));
+    expect(
+      shown.single.event.title(
+        previousHash: shown.single.previousHash,
+        includeGroup: false,
+        now: now,
+      ),
+      'Сьогодні: зміни у минулих годинах',
+    );
+  });
+
+  test('pending future change is not suppressed if a newer update tweaks a past slot',
+      () async {
+    const base = '111100000000000000000000'; // 00:00-04:00
+    const futurePending = '111100000000000011110000'; // + 16:00-20:00
+    const pastTweakOnTop = '110000000000000011110000'; // past 02-04 changed, future 16-20 still added
+
+    now = ScheduleClock.calendar(2026, 10, 9, 12);
+    await service.observeSchedules(snapshot(base, 8));
+    await service.observeSchedules(snapshot(futurePending, 11), deliver: false);
+    expect(shown, isEmpty);
+
+    await service.observeSchedules(snapshot(pastTweakOnTop, 12));
+    expect(shown, hasLength(1));
+    expect(shown.single.event.hash, pastTweakOnTop);
   });
 }

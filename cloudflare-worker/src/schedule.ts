@@ -197,8 +197,8 @@ export function formatDiffMessage(minutes: number, dayType: DayType): string {
   const verb = dayType === 'tomorrow' ? 'стане' : 'стало';
   const hours = Math.abs(minutes) / 60;
   const text = Number.isInteger(hours) ? String(hours) : hours.toFixed(1);
-  return minutes === 0 ? `Змінився час відключень на ${dayType === 'today' ? 'сьогодні' : 'завтра'} ⚡`
-    : `Світла ${verb} ${minutes > 0 ? 'МЕНШЕ' : 'БІЛЬШЕ'} на ${text} год. ${minutes > 0 ? '😔' : '🎉'}`;
+  return minutes === 0 ? `Змінився час відключень на ${dayType === 'today' ? 'сьогодні' : 'завтра'}.`
+    : `Світла ${verb} ${minutes > 0 ? 'менше' : 'більше'} на ${text} год.`;
 }
 
 /** Enforce byte limits while reading, including chunked uploads without Content-Length. */

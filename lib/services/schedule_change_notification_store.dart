@@ -7,12 +7,15 @@ import '../models/schedule_change_event.dart';
 import 'history_service.dart';
 import 'parser_service.dart';
 import 'preferences_helper.dart';
+import 'schedule_change_notification_service.dart';
 import 'schedule_clock.dart';
+import 'schedule_diff_formatter.dart';
 import 'app_logger.dart';
 
 class ScheduleNotificationPolicy {
   final List<Map<String, Object?>> rows;
-  ScheduleNotificationPolicy(this.rows);
+  final bool notifyPastChanges;
+  ScheduleNotificationPolicy(this.rows, {this.notifyPastChanges = false});
 
   Map<String, Object?>? _row(ScheduleChangeEvent event) {
     for (final row in rows) {
@@ -132,7 +135,11 @@ class ScheduleChangeNotificationStore {
       }
     }
     return ScheduleNotificationPolicy(
-        await txn.query('schedule_notification_policy'));
+      await txn.query('schedule_notification_policy'),
+      notifyPastChanges: prefs.getBool(
+              ScheduleChangeNotificationService.notifyPastChangesPrefKey) ??
+          false,
+    );
   }
 
   Future<bool> _seedBaselineIn(DatabaseExecutor txn, String group, String date,
@@ -205,6 +212,7 @@ class ScheduleChangeNotificationStore {
         handled: handled ||
             !policy.allows(event) ||
             (policy.needsBaseline(event) && !fromPush),
+        notifyPastChanges: policy.notifyPastChanges,
         legacyHash: legacyHash);
     if (result != ScheduleNotificationObservation.rejected) {
       await txn.update('schedule_notification_policy', {'baseline_date': null},
@@ -239,11 +247,13 @@ class ScheduleChangeNotificationStore {
       {required int nowMs,
       bool fromPush = false,
       bool handled = false,
+      bool notifyPastChanges = false,
       String? legacyHash}) async {
     return _transaction((txn) => observeIn(txn, event,
         nowMs: nowMs,
         fromPush: fromPush,
         handled: handled,
+        notifyPastChanges: notifyPastChanges,
         legacyHash: legacyHash));
   }
 
@@ -252,6 +262,7 @@ class ScheduleChangeNotificationStore {
       {required int nowMs,
       bool fromPush = false,
       bool handled = false,
+      bool notifyPastChanges = false,
       String? legacyHash}) async {
     final rows = await txn.query('schedule_notification_state',
         where: _where, whereArgs: _args(event));
@@ -275,17 +286,33 @@ class ScheduleChangeNotificationStore {
     final handledHash =
         old?['handled_hash'] as String? ?? (validLegacy ? legacyHash : null);
     final baseline = old == null && !fromPush && !validLegacy;
-    final consume =
-        handled || baseline || event.isWithdrawal || handledHash == event.hash;
+    final compareHash = handledHash ?? previous;
+    final pastOnlySuppressed = !notifyPastChanges &&
+        !event.isWithdrawal &&
+        !baseline &&
+        compareHash != null &&
+        compareHash != event.hash &&
+        ScheduleDiffFormatter.isPastOnlyChange(
+          previousHash: compareHash,
+          currentHash: event.hash,
+          targetDate: event.targetDate,
+          now: ScheduleClock.from(DateTime.fromMillisecondsSinceEpoch(nowMs)),
+        );
+    final consume = handled ||
+        baseline ||
+        event.isWithdrawal ||
+        handledHash == event.hash ||
+        pastOnlySuppressed;
     final next = <String, Object?>{
       'group_key': event.group, 'target_date': event.targetDate,
       'source_version': event.sourceVersion, 'schedule_hash': event.hash,
       // Content-equivalent republications retain the pending transition.
       'event_key': same && old != null ? old['event_key'] : event.id,
       'handled_hash': consume ? event.hash : handledHash,
-      'handled_version': handled || baseline || event.isWithdrawal
-          ? event.sourceVersion
-          : old?['handled_version'] ?? 0,
+      'handled_version':
+          handled || baseline || event.isWithdrawal || pastOnlySuppressed
+              ? event.sourceVersion
+              : old?['handled_version'] ?? 0,
       'previous_hash': same && old != null ? old['previous_hash'] : previous,
       'pending_since': consume
           ? null

@@ -13,20 +13,20 @@ void main() {
       );
 
   const durations = <int, String>{
-    0: 'Відключень не заплановано 🎉',
-    30: 'Заплановано відключень: 0.5 год. ⚡',
-    60: 'Заплановано відключень: 1 год. ⚡',
-    90: 'Заплановано відключень: 1.5 год. ⚡',
-    180: 'Заплановано відключень: 3 год. ⚡',
-    240: 'Заплановано відключень: 4 год. ⚡',
-    1440: 'Заплановано відключень: 24 год. ⚡',
+    0: 'Відключень не заплановано.',
+    30: 'Без світла (0.5 год):\n00:00–00:30',
+    60: 'Без світла (1 год):\n00:00–01:00',
+    90: 'Без світла (1.5 год):\n00:00–01:30',
+    180: 'Без світла (3 год):\n00:00–03:00',
+    240: 'Без світла (4 год):\n00:00–04:00',
+    1440: 'Без світла (24 год):\n00:00–24:00',
   };
 
   for (final dayType in ['today', 'tomorrow']) {
     for (final previousHash in <String?>[null, '9' * 24]) {
       for (final duration in durations.entries) {
         test(
-            '$dayType initial publication of ${duration.key} minutes with ${previousHash == null ? 'no baseline' : 'withdrawn baseline'} formats outage hours',
+            '$dayType initial publication of ${duration.key} minutes with ${previousHash == null ? 'no baseline' : 'withdrawn baseline'} formats outage hours and intervals',
             () {
           final hours = duration.key ~/ 60;
           final halfHour = duration.key % 60 == 0 ? '' : '2';
@@ -39,42 +39,67 @@ void main() {
     }
   }
 
-  test('half-hour in the second part of an hour has the same duration text',
+  test('half-hour in the second part of an hour formats exact half-hour interval',
       () {
-    expect(event('3${'0' * 23}', 'today').body(null), durations[30]);
+    expect(
+      event('3${'0' * 23}', 'today').body(null),
+      'Без світла (0.5 год):\n00:30–01:00',
+    );
   });
 
-  test('known schedules preserve delta and time-shift messages', () {
+  test('known schedules format exact interval deltas and shifts', () {
     final six = '111111${'0' * 18}';
     final eight = '11111111${'0' * 16}';
     final shiftedSix = '0111111${'0' * 17}';
-    expect(event(eight, 'today').body(six), 'Світла стало МЕНШЕ на 2 год. 😔');
-    expect(event(six, 'today').body(eight), 'Світла стало БІЛЬШЕ на 2 год. 🎉');
-    expect(event(shiftedSix, 'today').body(six),
-        'Змінився час відключень на сьогодні ⚡');
-    expect(event(shiftedSix, 'tomorrow').body(six),
-        'Змінився час відключень на завтра ⚡');
+    expect(
+      event(eight, 'today').body(six),
+      'Змінено: 00:00–06:00 → 00:00–08:00\nУсього без світла: 8 год (було 6 год)',
+    );
+    expect(
+      event(six, 'today').body(eight),
+      'Змінено: 00:00–08:00 → 00:00–06:00\nУсього без світла: 6 год (було 8 год)',
+    );
+    expect(
+      event(shiftedSix, 'today').body(six),
+      'Змінено: 00:00–06:00 → 01:00–07:00\nУсього без світла: 6 год (без змін)',
+    );
+    expect(
+      event(shiftedSix, 'tomorrow').body(six),
+      'Змінено: 00:00–06:00 → 01:00–07:00\nУсього без світла: 6 год (без змін)',
+    );
   });
 
-  test('publication and change titles distinguish today and tomorrow', () {
+  test('publication and change titles distinguish today, tomorrow, and delta verdict', () {
     final hash = '1${'0' * 23}';
+    final twoHours = '11${'0' * 22}';
     expect(event(hash, 'today').title(published: true),
-        'Опубліковано графік на СЬОГОДНІ! (Група 2.1)');
+        'Опубліковано графік на сьогодні (Група 2.1)');
     expect(event(hash, 'tomorrow').title(published: true),
-        'Опубліковано графік на ЗАВТРА! (Група 2.1)');
-    expect(event(hash, 'today').title(), 'Графік змінено! (Група 2.1)');
+        'Опубліковано графік на завтра (Група 2.1)');
+    expect(event(hash, 'today').title(), 'Графік змінено (Група 2.1)');
     expect(event(hash, 'tomorrow').title(),
-        'Графік на ЗАВТРА змінено! (Група 2.1)');
+        'Графік на завтра змінено (Група 2.1)');
 
     expect(event(hash, 'today').title(published: true, includeGroup: false),
-        'Опубліковано графік на СЬОГОДНІ!');
+        'Опубліковано графік на сьогодні');
     expect(
         event(hash, 'tomorrow')
             .title(published: true, absoluteDate: true, includeGroup: false),
-        'Опубліковано графік на 10.10.2026!');
-    expect(event(hash, 'today').title(includeGroup: false), 'Графік змінено!');
+        'Опубліковано графік на 10.10.2026');
+    expect(event(hash, 'today').title(includeGroup: false), 'Графік змінено');
     expect(
         event(hash, 'tomorrow').title(absoluteDate: true, includeGroup: false),
-        'Графік на 10.10.2026 змінено!');
+        'Графік на 10.10.2026 змінено');
+
+    expect(
+      event(twoHours, 'today')
+          .title(previousHash: hash, includeGroup: false),
+      'Сьогодні: світла −1 год',
+    );
+    expect(
+      event(twoHours, 'tomorrow')
+          .title(previousHash: hash, absoluteDate: true, includeGroup: false),
+      '10.10.2026: світла −1 год',
+    );
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,9 +7,12 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:lumen/models/emergency_status.dart';
 import 'package:lumen/services/api/api_response.dart';
+import 'package:lumen/services/api/controllers/stream_controller.dart';
 import 'package:lumen/services/api/local_api_service.dart';
 import 'package:lumen/services/api/openapi_specs.dart';
+import 'package:lumen/services/emergency_status_service.dart';
 
 class MockPathProviderPlatform extends Fake
     with MockPlatformInterfaceMixin
@@ -86,6 +90,7 @@ void main() {
 
       final paths = spec['paths'] as Map<String, dynamic>;
       expect(paths.containsKey('/status'), isTrue);
+      expect(paths.containsKey('/emergency'), isTrue);
       expect(paths.containsKey('/health'), isTrue);
       expect(paths.containsKey('/power/current'), isTrue);
       expect(paths.containsKey('/power/events'), isTrue);
@@ -101,6 +106,39 @@ void main() {
       expect(paths.containsKey('/analytics/accuracy'), isTrue);
       expect(paths.containsKey('/analytics/switch-lag'), isTrue);
       expect(paths.containsKey('/analytics/records'), isTrue);
+    });
+
+    test('/emergency and /status specs describe emergency status contract', () {
+      final spec = OpenApiSpecs.generateSpec(port: 18080);
+      final paths = spec['paths'] as Map<String, dynamic>;
+
+      final statusGet = paths['/status']['get'] as Map<String, dynamic>;
+      expect(statusGet['description'].toString().toLowerCase(),
+          contains('emergency'));
+
+      final streamGet = paths['/stream']['get'] as Map<String, dynamic>;
+      expect(streamGet['description'].toString(), contains('emergency_status'));
+
+      final emergencyPath = paths['/emergency'] as Map<String, dynamic>;
+      final emergencyGet = emergencyPath['get'] as Map<String, dynamic>;
+      expect(emergencyGet['responses']['200']['description'], 'OK');
+
+      final dataProps = emergencyGet['responses']['200']['content']
+              ['application/json']['schema']['properties']['data']['properties']
+          as Map<String, dynamic>;
+      expect(
+        dataProps.keys,
+        containsAll([
+          'is_active',
+          'is_fresh',
+          'is_possible',
+          'state',
+          'notice_text',
+          'observed_at',
+          'changed_at',
+          'seen_at',
+        ]),
+      );
     });
   });
 
@@ -163,6 +201,7 @@ void main() {
       expect(body['data'].containsKey('power'), isTrue);
       expect(body['data'].containsKey('schedule_today'), isTrue);
       expect(body['data'].containsKey('countdown'), isTrue);
+      expect(body['data'].containsKey('emergency'), isTrue);
     });
 
     test('OPTIONS pre-flight request returns 204 with CORS headers', () async {
@@ -435,6 +474,421 @@ void main() {
 
       await service.stop();
       expect(service.isRunning, isFalse);
+    });
+  });
+
+  group('Canonical Emergency Payload Helper Tests', () {
+    test('default unobserved EmergencyStatus produces unknown payload', () {
+      final nowMs = DateTime.utc(2026, 12, 4, 12, 0).millisecondsSinceEpoch;
+      final payload = buildEmergencyStatusPayload(
+        const EmergencyStatus(),
+        nowMs: nowMs,
+      );
+
+      expect(payload, {
+        'is_active': false,
+        'is_fresh': false,
+        'is_possible': false,
+        'state': 'unknown',
+        'notice_text': '',
+        'observed_at': null,
+        'changed_at': null,
+        'seen_at': null,
+      });
+      expect(
+        LocalApiService.buildEmergencyPayload(
+          const EmergencyStatus(),
+          now: DateTime.fromMillisecondsSinceEpoch(nowMs, isUtc: true),
+        ),
+        payload,
+      );
+    });
+
+    test('maps inactive, active, possible, and freshness boundaries accurately',
+        () {
+      final t0 = DateTime.utc(2026, 12, 4, 10, 0).millisecondsSinceEpoch;
+      final t1 = DateTime.utc(2026, 12, 4, 10, 5).millisecondsSinceEpoch;
+
+      final inactive = EmergencyStatus(
+        active: false,
+        observedAt: t1,
+        changedAt: t0,
+        seenAt: t1,
+        isPossible: true, // Defensive check: ignored when active == false
+        noticeText: '',
+      );
+      expect(buildEmergencyStatusPayload(inactive, nowMs: t1), {
+        'is_active': false,
+        'is_fresh': true,
+        'is_possible': false,
+        'state': 'inactive',
+        'notice_text': '',
+        'observed_at': '2026-12-04T10:05:00.000Z',
+        'changed_at': '2026-12-04T10:00:00.000Z',
+        'seen_at': '2026-12-04T10:05:00.000Z',
+      });
+
+      final active = EmergencyStatus(
+        active: true,
+        observedAt: t1,
+        changedAt: t0,
+        seenAt: t1,
+        isPossible: false,
+        noticeText: 'Аварійні відключення у м. Київ.',
+      );
+      expect(buildEmergencyStatusPayload(active, nowMs: t1), {
+        'is_active': true,
+        'is_fresh': true,
+        'is_possible': false,
+        'state': 'active',
+        'notice_text': 'Аварійні відключення у м. Київ.',
+        'observed_at': '2026-12-04T10:05:00.000Z',
+        'changed_at': '2026-12-04T10:00:00.000Z',
+        'seen_at': '2026-12-04T10:05:00.000Z',
+      });
+
+      final possible = EmergencyStatus(
+        active: true,
+        observedAt: t1,
+        changedAt: t1,
+        seenAt: t1,
+        isPossible: true,
+        noticeText: 'Можливі екстрені відключення.',
+      );
+
+      // Exact 30m boundary is still fresh
+      final atBoundary = t1 + EmergencyStatus.freshness.inMilliseconds;
+      expect(buildEmergencyStatusPayload(possible, nowMs: atBoundary), {
+        'is_active': true,
+        'is_fresh': true,
+        'is_possible': true,
+        'state': 'possible',
+        'notice_text': 'Можливі екстрені відключення.',
+        'observed_at': '2026-12-04T10:05:00.000Z',
+        'changed_at': '2026-12-04T10:05:00.000Z',
+        'seen_at': '2026-12-04T10:05:00.000Z',
+      });
+
+      // 1ms past 30m freshness -> stale -> unknown
+      expect(buildEmergencyStatusPayload(possible, nowMs: atBoundary + 1), {
+        'is_active': false,
+        'is_fresh': false,
+        'is_possible': false,
+        'state': 'unknown',
+        'notice_text': 'Можливі екстрені відключення.',
+        'observed_at': '2026-12-04T10:05:00.000Z',
+        'changed_at': '2026-12-04T10:05:00.000Z',
+        'seen_at': '2026-12-04T10:05:00.000Z',
+      });
+
+      // Future clock skew beyond +1m is treated as not fresh -> unknown
+      final pastSkew = t1 - const Duration(minutes: 1, milliseconds: 1).inMilliseconds;
+      final futureSkewResult =
+          buildEmergencyStatusPayload(active, nowMs: pastSkew);
+      expect(futureSkewResult['is_fresh'], isFalse);
+      expect(futureSkewResult['is_active'], isFalse);
+      expect(futureSkewResult['state'], 'unknown');
+    });
+  });
+
+  group('LocalApiService Emergency Endpoint & SSE Streaming Tests', () {
+    const emergencyPort = 18890;
+    late Database db;
+    late EmergencyStatusService emergencyService;
+    late DateTime currentNow;
+    late LocalApiService apiService;
+
+    setUpAll(() {
+      HttpOverrides.global = null;
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+      PathProviderPlatform.instance = MockPathProviderPlatform();
+    });
+
+    setUp(() async {
+      currentNow = DateTime.utc(2026, 12, 4, 14, 0, 0);
+      db = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      emergencyService = EmergencyStatusService.forTesting(() async => db);
+      apiService = LocalApiService.forTesting(
+        emergencyStatusService: emergencyService,
+        nowProvider: () => currentNow,
+      );
+      final started = await apiService.start(port: emergencyPort);
+      expect(started, isTrue);
+    });
+
+    tearDown(() async {
+      await apiService.stop();
+      await db.close();
+    });
+
+    test('LocalApiService factory supports optional EmergencyStatusService DI',
+        () {
+      final singleton = LocalApiService();
+      final injected =
+          LocalApiService(emergencyStatusService: emergencyService);
+      expect(identical(singleton, LocalApiService()), isTrue);
+      expect(identical(singleton, injected), isFalse);
+    });
+
+    test(
+        'GET /api/v1/emergency and GET /api/v1/status return unknown, inactive, active, possible, and stale->unknown states',
+        () async {
+      Future<Map<String, dynamic>> fetchEmergency() async {
+        final res = await http.get(
+          Uri.parse('http://127.0.0.1:$emergencyPort/api/v1/emergency'),
+        );
+        expect(res.statusCode, HttpStatus.ok);
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        expect(body['success'], isTrue);
+        return body['data'] as Map<String, dynamic>;
+      }
+
+      Future<Map<String, dynamic>> fetchStatusEmergency() async {
+        final res = await http.get(
+          Uri.parse('http://127.0.0.1:$emergencyPort/api/v1/status'),
+        );
+        expect(res.statusCode, HttpStatus.ok);
+        final body = jsonDecode(res.body) as Map<String, dynamic>;
+        expect(body['success'], isTrue);
+        return body['data']['emergency'] as Map<String, dynamic>;
+      }
+
+      // 1. Initial unobserved -> unknown
+      expect(await fetchEmergency(), {
+        'is_active': false,
+        'is_fresh': false,
+        'is_possible': false,
+        'state': 'unknown',
+        'notice_text': '',
+        'observed_at': null,
+        'changed_at': null,
+        'seen_at': null,
+      });
+      expect(await fetchStatusEmergency(), await fetchEmergency());
+
+      // 2. Inactive
+      final t0 = currentNow.millisecondsSinceEpoch;
+      await emergencyService.observe(
+        EmergencyObservation(false, t0, confirmed: true),
+        now: t0,
+      );
+      final inactiveExpected = {
+        'is_active': false,
+        'is_fresh': true,
+        'is_possible': false,
+        'state': 'inactive',
+        'notice_text': '',
+        'observed_at': '2026-12-04T14:00:00.000Z',
+        'changed_at': '2026-12-04T14:00:00.000Z',
+        'seen_at': '2026-12-04T14:00:00.000Z',
+      };
+      expect(await fetchEmergency(), inactiveExpected);
+      expect(await fetchStatusEmergency(), inactiveExpected);
+
+      // 3. Active
+      currentNow = currentNow.add(const Duration(minutes: 2));
+      final t1 = currentNow.millisecondsSinceEpoch;
+      await emergencyService.observe(
+        EmergencyObservation(
+          true,
+          t1,
+          confirmed: true,
+          isPossible: false,
+          noticeText: 'У Києві застосовані екстрені відключення.',
+        ),
+        now: t1,
+      );
+      final activeExpected = {
+        'is_active': true,
+        'is_fresh': true,
+        'is_possible': false,
+        'state': 'active',
+        'notice_text': 'У Києві застосовані екстрені відключення.',
+        'observed_at': '2026-12-04T14:02:00.000Z',
+        'changed_at': '2026-12-04T14:02:00.000Z',
+        'seen_at': '2026-12-04T14:02:00.000Z',
+      };
+      expect(await fetchEmergency(), activeExpected);
+      expect(await fetchStatusEmergency(), activeExpected);
+
+      // 4. Possible
+      currentNow = currentNow.add(const Duration(minutes: 3));
+      final t2 = currentNow.millisecondsSinceEpoch;
+      await emergencyService.observe(
+        EmergencyObservation(
+          true,
+          t2,
+          confirmed: true,
+          isPossible: true,
+          noticeText: 'Можливі екстрені відключення в області.',
+        ),
+        now: t2,
+      );
+      final possibleExpected = {
+        'is_active': true,
+        'is_fresh': true,
+        'is_possible': true,
+        'state': 'possible',
+        'notice_text': 'Можливі екстрені відключення в області.',
+        'observed_at': '2026-12-04T14:05:00.000Z',
+        'changed_at': '2026-12-04T14:05:00.000Z',
+        'seen_at': '2026-12-04T14:05:00.000Z',
+      };
+      expect(await fetchEmergency(), possibleExpected);
+      expect(await fetchStatusEmergency(), possibleExpected);
+
+      // 5. Stale -> unknown (> 30 minutes since t2)
+      currentNow = currentNow.add(
+        EmergencyStatus.freshness + const Duration(milliseconds: 1),
+      );
+      final staleExpected = {
+        'is_active': false,
+        'is_fresh': false,
+        'is_possible': false,
+        'state': 'unknown',
+        'notice_text': 'Можливі екстрені відключення в області.',
+        'observed_at': '2026-12-04T14:05:00.000Z',
+        'changed_at': '2026-12-04T14:05:00.000Z',
+        'seen_at': '2026-12-04T14:05:00.000Z',
+      };
+      expect(await fetchEmergency(), staleExpected);
+      expect(await fetchStatusEmergency(), staleExpected);
+    });
+
+    test('POST /api/v1/emergency returns 405 Method Not Allowed', () async {
+      final res = await http.post(
+        Uri.parse('http://127.0.0.1:$emergencyPort/api/v1/emergency'),
+      );
+
+      expect(res.statusCode, HttpStatus.methodNotAllowed);
+      expect(res.headers['allow'], 'GET');
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      expect(body['success'], isFalse);
+      expect(body['error']['code'], 'METHOD_NOT_ALLOWED');
+    });
+
+    test(
+        'GET /api/v1/stream emits initial emergency_status after power_status and broadcasts live updates',
+        () async {
+      final t0 = currentNow.millisecondsSinceEpoch;
+      await emergencyService.observe(
+        EmergencyObservation(
+          true,
+          t0,
+          confirmed: true,
+          isPossible: true,
+          noticeText: 'Попередження про можливі екстрені відключення.',
+        ),
+        now: t0,
+      );
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      final req = await client.getUrl(
+        Uri.parse('http://127.0.0.1:$emergencyPort/api/v1/stream'),
+      );
+      final res = await req.close();
+      expect(res.statusCode, HttpStatus.ok);
+      expect(res.headers.contentType?.mimeType, 'text/event-stream');
+
+      final events = <({String event, Map<String, dynamic> data})>[];
+      final eventsReady = StreamController<void>.broadcast();
+      String? currentEvent;
+      String? currentData;
+
+      final sub = res
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((line) {
+        if (line.startsWith('event: ')) {
+          currentEvent = line.substring(7);
+        } else if (line.startsWith('data: ')) {
+          currentData = line.substring(6);
+        } else if (line.isEmpty && currentEvent != null && currentData != null) {
+          events.add((
+            event: currentEvent!,
+            data: jsonDecode(currentData!) as Map<String, dynamic>,
+          ));
+          currentEvent = null;
+          currentData = null;
+          eventsReady.add(null);
+        }
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        await eventsReady.close();
+      });
+
+      Future<void> waitForCount(int count) async {
+        while (events.length < count) {
+          await eventsReady.stream.first.timeout(const Duration(seconds: 5));
+        }
+      }
+
+      // Initial burst: connected -> power_status -> emergency_status
+      await waitForCount(3);
+      expect(events[0].event, 'connected');
+      expect(events[1].event, 'power_status');
+      expect(events[2].event, 'emergency_status');
+      expect(events[2].data, {
+        'is_active': true,
+        'is_fresh': true,
+        'is_possible': true,
+        'state': 'possible',
+        'notice_text': 'Попередження про можливі екстрені відключення.',
+        'observed_at': '2026-12-04T14:00:00.000Z',
+        'changed_at': '2026-12-04T14:00:00.000Z',
+        'seen_at': '2026-12-04T14:00:00.000Z',
+      });
+
+      // Live update via EmergencyStatusService.observe
+      currentNow = currentNow.add(const Duration(minutes: 1));
+      final t1 = currentNow.millisecondsSinceEpoch;
+      await emergencyService.observe(
+        EmergencyObservation(
+          false,
+          t1,
+          confirmed: true,
+          noticeText: '',
+        ),
+        now: t1,
+      );
+
+      await waitForCount(4);
+      expect(events[3].event, 'emergency_status');
+      expect(events[3].data, {
+        'is_active': false,
+        'is_fresh': true,
+        'is_possible': false,
+        'state': 'inactive',
+        'notice_text': '',
+        'observed_at': '2026-12-04T14:01:00.000Z',
+        'changed_at': '2026-12-04T14:01:00.000Z',
+        'seen_at': '2026-12-04T14:01:00.000Z',
+      });
+    });
+
+    test('SseStreamController dispose cancels emergency subscription cleanly',
+        () async {
+      final controller = SseStreamController(
+        emergencyStatusService: emergencyService,
+        nowProvider: () => currentNow,
+      );
+      controller.dispose();
+
+      final t0 = currentNow.millisecondsSinceEpoch;
+      await expectLater(
+        emergencyService.observe(
+          EmergencyObservation(true, t0, confirmed: true),
+          now: t0,
+        ),
+        completes,
+      );
     });
   });
 }

@@ -1,6 +1,7 @@
 import '../services/dtek_snapshot.dart';
 import '../services/parser_service.dart';
 import '../services/schedule_clock.dart';
+import '../services/schedule_diff_formatter.dart';
 import '../utils/app_formatters.dart';
 import 'schedule_status.dart';
 
@@ -92,18 +93,51 @@ class ScheduleChangeEvent {
   String get _calendarLabel =>
       AppFormatters.formatDate(DateTime.parse(targetDate));
 
-  String title({
+  ScheduleNotificationContent formatNotification({
+    String? previousHash,
     bool published = false,
     bool absoluteDate = false,
     bool includeGroup = true,
+    DateTime? now,
+    String? reminderCorrection,
+  }) =>
+      ScheduleDiffFormatter.format(
+        currentSchedule: schedule,
+        previousHash: previousHash,
+        group: group,
+        dayType: dayType,
+        targetDate: targetDate,
+        published: published,
+        absoluteDate: absoluteDate,
+        includeGroup: includeGroup,
+        sourceVersion: sourceVersion,
+        now: now,
+        reminderCorrection: reminderCorrection,
+      );
+
+  String title({
+    String? previousHash,
+    bool published = false,
+    bool absoluteDate = false,
+    bool includeGroup = true,
+    DateTime? now,
   }) {
-    final base = switch ((published, dayType == 'tomorrow', absoluteDate)) {
-      (true, true, true) => 'Опубліковано графік на $_calendarLabel!',
-      (false, true, true) => 'Графік на $_calendarLabel змінено!',
-      (true, true, false) => 'Опубліковано графік на ЗАВТРА!',
-      (true, false, _) => 'Опубліковано графік на СЬОГОДНІ!',
-      (false, true, false) => 'Графік на ЗАВТРА змінено!',
-      (false, false, _) => 'Графік змінено!',
+    if (published ||
+        (previousHash != null &&
+            previousHash != DailySchedule.emptyCode &&
+            DailySchedule.isValidCode(previousHash))) {
+      return formatNotification(
+        previousHash: previousHash,
+        published: published,
+        absoluteDate: absoluteDate,
+        includeGroup: includeGroup,
+        now: now,
+      ).title;
+    }
+    final base = switch ((dayType == 'tomorrow', absoluteDate)) {
+      (true, true) => 'Графік на $_calendarLabel змінено',
+      (true, false) => 'Графік на завтра змінено',
+      (false, _) => 'Графік змінено',
     };
     if (!includeGroup) return base;
     final name = AppFormatters.formatGroupName(group);
@@ -151,20 +185,18 @@ class ScheduleChangeEvent {
     return '$name о ${clock(slot)} прибрано з графіка.';
   }
 
-  String body(String? previousHash, {bool absoluteDate = false}) {
-    if (previousHash == null || previousHash == '9' * 24) {
-      final minutes = schedule.totalOutageMinutes;
-      return minutes == 0
-          ? 'Відключень не заплановано 🎉'
-          : 'Заплановано відключень: ${AppFormatters.formatHours(minutes)} год. ⚡';
-    }
-    final message = AppFormatters.formatScheduleChangeMessage(
-        oldMinutes:
-            DailySchedule.fromEncodedString(previousHash).totalOutageMinutes,
-        newMinutes: schedule.totalOutageMinutes);
-    return dayType == 'tomorrow'
-        ? message.replaceAll(
-            'на сьогодні', absoluteDate ? 'на $_calendarLabel' : 'на завтра')
-        : message;
-  }
+  String body(
+    String? previousHash, {
+    bool absoluteDate = false,
+    DateTime? now,
+    String? reminderCorrection,
+  }) =>
+      formatNotification(
+        previousHash: previousHash,
+        published: previousHash == null || previousHash == DailySchedule.emptyCode,
+        absoluteDate: absoluteDate,
+        includeGroup: false,
+        now: now,
+        reminderCorrection: reminderCorrection,
+      ).expandedBody;
 }

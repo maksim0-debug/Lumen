@@ -51,11 +51,18 @@ final class OutageCards {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         Bundle extras = new Bundle();
         extras.putString(META, data.toString());
+        String body = data.getString("body");
+        String bigBody = data.optString("bigBody", "");
+        if (bigBody.isEmpty()) bigBody = body;
+        String subText = data.optString("subText", "");
         b.setSmallIcon(c.getApplicationInfo().icon).setAutoCancel(true)
-                .setContentTitle(data.getString("title")).setContentText(data.getString("body"))
-                .setStyle(new Notification.BigTextStyle().bigText(data.getString("body")))
+                .setContentTitle(data.getString("title")).setContentText(body)
+                .setStyle(new Notification.BigTextStyle().bigText(bigBody))
                 .setWhen(data.getLong("when")).setShowWhen(true).setOnlyAlertOnce(quiet)
                 .addExtras(extras);
+        if (!subText.isEmpty()) {
+            b.setSubText(subText);
+        }
         if (Build.VERSION.SDK_INT >= 26) {
             b.setTimeoutAfter(remaining);
             // A move posts a new identity: onlyAlertOnce cannot silence its first

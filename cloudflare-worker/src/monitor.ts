@@ -1,6 +1,7 @@
 import { acceptEmergency, EMERGENCY_MAX_AGE, EMERGENCY_TOPIC, readEmergencyObservation, retryDelay, type EmergencyState } from './emergency';
+import { formatScheduleNotification } from './diff';
 import { FcmMessageOptions, getServiceAccount, groupToTopic, sendFcmTopicNotification } from './fcm';
-import { ALL_GROUPS, calendarDate, formatDiffMessage, nextCalendarDate, parseSnapshot, parseUpdateTime,
+import { ALL_GROUPS, calendarDate, nextCalendarDate, parseSnapshot, parseUpdateTime,
   PayloadError, ScheduleDay, ScheduleSnapshot } from './schedule';
 import type { Env } from './index';
 import { compactSnapshot, JOURNAL_LIMIT, publicationKey, SNAPSHOT_TOPIC, validateCompactSnapshot, type CompactSnapshot } from './snapshot';
@@ -339,18 +340,21 @@ export class ScheduleMonitor {
         pending: sameDay && previous === direct && previous?.todayHash === hash ? previous.pending : undefined };
       if (changed) {
         const published = !sameDay;
-        const name = group.replace('GPV', 'Група ');
         const label = `${group} (${day.dayType}${published ? ' published' : ''})`;
         result.changesDetected.push(label);
         result.notificationsPlanned.push(label);
-        const outHours = outageMinutes / 60;
+        const formatted = formatScheduleNotification({
+          group,
+          dayType: day.dayType,
+          currentHash: hash,
+          previousHash: published ? undefined : previous?.todayHash,
+          published,
+          recoveryFallback: !published && Boolean(previous?.pending || previous?.deliveryFailed),
+        });
         const options: FcmMessageOptions = {
           topic: groupToTopic(group, day.dayType), group, dayType: day.dayType,
-          title: published ? `Опубліковано графік на ЗАВТРА! (${name})`
-            : `Графік${day.dayType === 'tomorrow' ? ' на ЗАВТРА' : ''} змінено! (${name})`,
-          body: published ? (outageMinutes > 0 ? `Заплановано відключень: ${outHours} год. ⚡` : 'Відключень не заплановано 🎉')
-            : previous!.pending || previous!.deliveryFailed ? `Оновлений графік${day.dayType === 'tomorrow' ? ' на завтра' : ''}: відключень ${outHours} год. ⚡`
-              : formatDiffMessage(outageMinutes - previous!.outageMinutes, day.dayType),
+          title: formatted.title,
+          body: formatted.body,
           changeType: published ? 'tomorrow_published' : day.dayType === 'tomorrow' ? 'tomorrow_schedule_updated' : 'schedule_updated',
           scheduleHash: hash, outageMinutes,
           eventId: `${group}:${day.calendarDate}:${snapshot.updateAt}:${hash}`,
