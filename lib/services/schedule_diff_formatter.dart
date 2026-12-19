@@ -607,46 +607,78 @@ class ScheduleDiffFormatter {
     final activeNew =
         newIntervals.where((iv) => iv.containsMinute(nowMinutes)).toList();
 
+    ScheduleIntervalChange buildActiveEndChange(
+      ScheduleInterval oldIv,
+      ScheduleInterval newIv,
+    ) {
+      final oldEnd = formatSlot(oldIv.endSlot);
+      final newEnd = formatSlot(newIv.endSlot);
+      final extended = newIv.endSlot > oldIv.endSlot;
+      return ScheduleIntervalChange(
+        kind: kind,
+        oldIntervals: oldIntervals,
+        newIntervals: newIntervals,
+        timing: ScheduleChangeTiming.active,
+        activeShortLabel: extended
+            ? 'Поточне продовжено до $newEnd (було до $oldEnd)'
+            : 'Світло раніше: о $newEnd (було о $oldEnd)',
+        activeDetailLabel: extended
+            ? 'Поточне відключення продовжено до $newEnd (було до $oldEnd).'
+            : 'Поточне відключення скорочено до $newEnd (було до $oldEnd).',
+      );
+    }
+
     if (activeOld.isNotEmpty || activeNew.isNotEmpty) {
       if (activeOld.length == 1 && activeNew.length == 1) {
         final oldIv = activeOld.single;
         final newIv = activeNew.single;
         if (oldIv.endSlot != newIv.endSlot) {
-          final oldEnd = formatSlot(oldIv.endSlot);
-          final newEnd = formatSlot(newIv.endSlot);
-          if (newIv.endSlot > oldIv.endSlot) {
-            return ScheduleIntervalChange(
-              kind: kind,
-              oldIntervals: oldIntervals,
-              newIntervals: newIntervals,
-              timing: ScheduleChangeTiming.active,
-              activeShortLabel:
-                  'Поточне продовжено до $newEnd (було до $oldEnd)',
-              activeDetailLabel:
-                  'Поточне відключення продовжено до $newEnd (було до $oldEnd)',
-            );
-          } else {
-            return ScheduleIntervalChange(
-              kind: kind,
-              oldIntervals: oldIntervals,
-              newIntervals: newIntervals,
-              timing: ScheduleChangeTiming.active,
-              activeShortLabel: 'Світло раніше: о $newEnd (було о $oldEnd)',
-              activeDetailLabel:
-                  'Поточне відключення скорочено до $newEnd (було до $oldEnd)',
-            );
-          }
+          return buildActiveEndChange(oldIv, newIv);
         }
       } else if (activeOld.length == 1 && activeNew.isEmpty) {
-        final oldEnd = formatSlot(activeOld.single.endSlot);
+        final oldIv = activeOld.single;
+        final oldEnd = formatSlot(oldIv.endSlot);
+        if (kind == ScheduleDiffChangeKind.removed) {
+          return ScheduleIntervalChange(
+            kind: kind,
+            oldIntervals: oldIntervals,
+            newIntervals: newIntervals,
+            timing: ScheduleChangeTiming.active,
+            activeShortLabel: 'Поточне відключення скасовано',
+            activeDetailLabel:
+                'Поточне відключення скасовано (мало тривати до $oldEnd).',
+          );
+        }
+        if (kind == ScheduleDiffChangeKind.modified &&
+            oldIntervals.length == 1 &&
+            newIntervals.length == 1) {
+          final newIv = newIntervals.single;
+          if (newIv.startMinutes > nowMinutes) {
+            final oldStart = formatSlot(oldIv.startSlot);
+            final newStart = formatSlot(newIv.startSlot);
+            return ScheduleIntervalChange(
+              kind: kind,
+              oldIntervals: oldIntervals,
+              newIntervals: newIntervals,
+              timing: ScheduleChangeTiming.active,
+              activeShortLabel: newIv.endSlot == oldIv.endSlot
+                  ? 'Початок перенесено на $newStart (було з $oldStart)'
+                  : 'Початок перенесено: ${oldIv.format()} → ${newIv.format()}',
+              activeDetailLabel:
+                  'Поточне відключення перенесено на ${newIv.format()} (було ${oldIv.format()}).',
+            );
+          }
+          if (newIv.endMinutes <= nowMinutes) {
+            return buildActiveEndChange(oldIv, newIv);
+          }
+        }
+        // Keep modified/shifted/split/merged/rewritten components prioritized
+        // as active using their semantic diff copy instead of claiming cancel.
         return ScheduleIntervalChange(
           kind: kind,
           oldIntervals: oldIntervals,
           newIntervals: newIntervals,
           timing: ScheduleChangeTiming.active,
-          activeShortLabel: 'Поточне відключення скасовано',
-          activeDetailLabel:
-              'Поточне відключення скасовано (мало тривати до $oldEnd)',
         );
       } else if (activeOld.isEmpty && activeNew.length == 1) {
         final newIv = activeNew.single;
@@ -657,7 +689,7 @@ class ScheduleDiffFormatter {
           newIntervals: newIntervals,
           timing: ScheduleChangeTiming.active,
           activeShortLabel: 'Відключення зараз: до $newEnd',
-          activeDetailLabel: 'Зараз відключення: ${newIv.format()}',
+          activeDetailLabel: 'Зараз відключення: ${newIv.format()}.',
         );
       }
     }
