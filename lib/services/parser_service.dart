@@ -21,12 +21,60 @@ import 'package:lumen_android_diagnostics/lumen_android_diagnostics.dart';
 
 part 'parser_transport.dart';
 
+/// Raised when DTEK requires a human to complete an interactive WAF/CAPTCHA check.
+class DtekVerificationRequiredException implements Exception {
+  final String message;
+  const DtekVerificationRequiredException([
+    this.message = 'Сайт ДТЕК вимагає ручної перевірки безпеки (CAPTCHA)',
+  ]);
+
+  @override
+  String toString() => 'DtekVerificationRequiredException: $message';
+}
+
+/// Tracks whether automated DTEK fetches are paused pending manual user verification.
+@immutable
+class DtekVerificationState {
+  final bool required;
+  final DateTime? detectedAt;
+  final DateTime? resumeAfter;
+  final String? reason;
+
+  const DtekVerificationState({
+    this.required = false,
+    this.detectedAt,
+    this.resumeAfter,
+    this.reason,
+  });
+
+  bool isPausedAt(DateTime now) =>
+      required && resumeAfter != null && now.isBefore(resumeAfter!);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DtekVerificationState &&
+          required == other.required &&
+          detectedAt == other.detectedAt &&
+          resumeAfter == other.resumeAfter &&
+          reason == other.reason;
+
+  @override
+  int get hashCode => Object.hash(required, detectedAt, resumeAfter, reason);
+}
+
 class ParserFetchResult {
   final Map<String, FullSchedule> schedules;
   final String? html;
   final EmergencyObservation? emergency;
+  final bool interactiveChallengeRequired;
   bool? get isEmergency => emergency?.active;
-  const ParserFetchResult(this.schedules, this.html, {this.emergency});
+  const ParserFetchResult(
+    this.schedules,
+    this.html, {
+    this.emergency,
+    this.interactiveChallengeRequired = false,
+  });
 
   /// Preserve a status-only response when a schedule fallback succeeds.
   ParserFetchResult retainEmergencyFrom(ParserFetchResult? earlier) {
@@ -47,7 +95,8 @@ class ParserFetchResult {
         schedules,
         '$payload<script id="lumen-emergency" type="application/json">'
         '${jsonEncode(observation.toTransport()).replaceAll('<', r'\u003c')}</script>',
-        emergency: observation);
+        emergency: observation,
+        interactiveChallengeRequired: interactiveChallengeRequired);
   }
 }
 
@@ -56,6 +105,17 @@ class ParserSession {
   String? httpUserAgent;
   String? csrfToken;
   String? lastUpdateFact;
+  DtekVerificationState verification = const DtekVerificationState();
+  final StreamController<DtekVerificationState> verificationController =
+      StreamController<DtekVerificationState>.broadcast();
+
+  void setVerification(DtekVerificationState next) {
+    if (verification == next) return;
+    verification = next;
+    if (!verificationController.isClosed) {
+      verificationController.add(next);
+    }
+  }
 }
 
 class ParserService {
@@ -118,10 +178,67 @@ class ParserService {
   String? get _httpUserAgent => _session.httpUserAgent;
   set _httpUserAgent(String? value) => _session.httpUserAgent = value;
 
+  static const Duration defaultInteractiveChallengeCooldown =
+      Duration(minutes: 30);
+
+  Uri get targetUri => _target;
   String? get httpUserAgent => _session.httpUserAgent;
   String? get csrfToken => _session.csrfToken;
   String? get lastUpdateFact => _session.lastUpdateFact;
   String get fallbackHttpUserAgent => _fallbackHttpUserAgent;
+  DtekVerificationState get verificationState => _session.verification;
+  bool get isVerificationRequired => _session.verification.required;
+  Stream<DtekVerificationState> get verificationChanges =>
+      _session.verificationController.stream;
+
+  bool isInteractiveChallengePaused([DateTime? now]) =>
+      _session.verification.isPausedAt(now ?? DateTime.now());
+
+  void markInteractiveChallengeRequired({
+    String? reason,
+    Duration cooldown = defaultInteractiveChallengeCooldown,
+    DateTime? now,
+  }) {
+    final timestamp = now ?? DateTime.now();
+    _session.setVerification(DtekVerificationState(
+      required: true,
+      detectedAt: timestamp,
+      resumeAfter: timestamp.add(cooldown),
+      reason: reason,
+    ));
+  }
+
+  void clearInteractiveChallenge() {
+    _session.setVerification(const DtekVerificationState());
+  }
+
+  /// Accepts a schedule page that a human manually verified in a visible WebView.
+  Future<ParserFetchResult> completeInteractiveVerification({
+    required String rawJson,
+    required String html,
+    required List<Cookie> cookies,
+    String? userAgent,
+    int? observedAt,
+    EmergencyStatusService? emergencyService,
+    Future<void> Function(DtekSnapshot)? persistSchedules,
+  }) async {
+    replaceSessionFromWebView(
+      cookies: cookies,
+      origin: _target,
+      userAgent: userAgent,
+    );
+    final result = await parseFetchedPage(
+      rawJson,
+      originalHtml: html,
+      observedAt: observedAt,
+      emergencyService: emergencyService,
+      persistSchedules: persistSchedules,
+    );
+    if (result.schedules.isNotEmpty || result.emergency != null) {
+      clearInteractiveChallenge();
+    }
+    return result;
+  }
 
   String cookieHeaderFor(Uri uri) => _cookies.header(uri, DateTime.now());
 
@@ -198,8 +315,15 @@ class ParserService {
 
   Future<ParserFetchResult>? _ongoingFetch;
   String? _ongoingDiagnosticId;
+  bool _ignoreNextVerificationHold = false;
 
   Future<void> init() async {}
+
+  /// Allows the next single fetch attempt to proceed even while the automatic
+  /// interactive-CAPTCHA backoff hold is active (for explicit manual refresh).
+  void allowNextFetchDuringVerificationHold() {
+    _ignoreNextVerificationHold = true;
+  }
 
   Future<Map<String, FullSchedule>> fetchAllSchedules() async {
     return (await fetchSnapshot()).schedules;
@@ -210,10 +334,42 @@ class ParserService {
       AndroidFetchDiagnostics.instance.run(
         source: 'parser_direct',
         execution: _policy.isBackground ? 'background_parser' : 'main_parser',
-        action: _fetchSnapshot,
+        action: () {
+          final ignoreHold = _ignoreNextVerificationHold;
+          _ignoreNextVerificationHold = false;
+          return _fetchSnapshot(ignoreVerificationHold: ignoreHold);
+        },
       );
 
-  Future<ParserFetchResult> _fetchSnapshot() async {
+  Future<ParserFetchResult> fetchSnapshotIgnoringVerificationHold() {
+    allowNextFetchDuringVerificationHold();
+    return fetchSnapshot();
+  }
+
+  Future<ParserFetchResult> _fetchSnapshot({
+    required bool ignoreVerificationHold,
+  }) async {
+    if (!ignoreVerificationHold && isInteractiveChallengePaused()) {
+      AndroidFetchDiagnostics.current?.event(
+        'fetch_skipped_verification_hold',
+        {
+          'reason': _session.verification.reason,
+          'resumeAfter':
+              _session.verification.resumeAfter?.toUtc().toIso8601String(),
+        },
+        level: AppLogLevel.warning,
+      );
+      AppLogger.w(
+        'Парсер: Автоматичний запит пропущено — очікується ручна перевірка ДТЕК',
+        tag: 'Parser',
+      );
+      return const ParserFetchResult(
+        {},
+        null,
+        interactiveChallengeRequired: true,
+      );
+    }
+
     if (_ongoingFetch != null) {
       AndroidFetchDiagnostics.current?.event('fetch_join', {
         'sharedOperationId': _ongoingDiagnosticId,
@@ -236,7 +392,9 @@ class ParserService {
             fetch: _executeFetchAllSchedules,
             encode: (result) => jsonEncode({
               'html': result.html,
-              'emergency': result.emergency?.toTransport()
+              'emergency': result.emergency?.toTransport(),
+              'interactiveChallengeRequired':
+                  result.interactiveChallengeRequired,
             }),
             decode: decodeSharedSnapshot,
             observe: (stage, fields) =>
@@ -278,7 +436,14 @@ class ParserService {
     try {
       final data = jsonDecode(payload) as Map;
       final html = data['html'] as String?;
-      if (html == null) return const ParserFetchResult({}, null);
+      final interactive = data['interactiveChallengeRequired'] == true;
+      if (html == null) {
+        return ParserFetchResult(
+          const {},
+          null,
+          interactiveChallengeRequired: interactive,
+        );
+      }
       final json = DtekSnapshot.extractJson(html);
       final schedules = json.isEmpty
           ? <String, FullSchedule>{}
@@ -303,7 +468,8 @@ class ParserService {
               emergency?.isValidAt(DateTime.now().millisecondsSinceEpoch) ==
                       true
                   ? emergency
-                  : null);
+                  : null,
+          interactiveChallengeRequired: interactive);
     } catch (error) {
       AppLogger.w('Cannot reuse overlapping snapshot (${error.runtimeType})',
           tag: 'Parser', persistToHistory: false);
@@ -329,6 +495,7 @@ class ParserService {
   static ({
     String json,
     String? html,
+    List<String> iframeHtmls,
     String? url,
     bool fromCache,
     bool htmlUnchanged
@@ -339,15 +506,21 @@ class ParserService {
     }
     if (decoded is! Map ||
         (decoded['html'] != null && decoded['html'] is! String) ||
+        (decoded['iframeHtmls'] != null && decoded['iframeHtmls'] is! List) ||
         (decoded['url'] != null && decoded['url'] is! String) ||
         (decoded['fromCache'] != null && decoded['fromCache'] is! bool) ||
         (decoded['htmlUnchanged'] != null &&
             decoded['htmlUnchanged'] is! bool)) {
       throw const FormatException('Invalid runtime page capture');
     }
+    final rawFrames = decoded['iframeHtmls'] as List?;
+    final iframeHtmls = rawFrames == null
+        ? const <String>[]
+        : rawFrames.whereType<String>().where((s) => s.isNotEmpty).toList();
     return (
       json: jsonEncode(decoded['fact']),
       html: decoded['html'] as String?,
+      iframeHtmls: iframeHtmls,
       url: decoded['url'] as String?,
       htmlUnchanged: decoded['htmlUnchanged'] == true,
       fromCache: decoded['fromCache'] == true
@@ -458,6 +631,9 @@ class ParserService {
     if (emergency != null) {
       canonical.write('<script id="lumen-emergency" type="application/json">'
           '${jsonEncode(emergency.toTransport()).replaceAll('<', r'\u003c')}</script>');
+    }
+    if (snapshot != null && snapshot.schedules.isNotEmpty) {
+      clearInteractiveChallenge();
     }
     return ParserFetchResult(snapshot?.schedules ?? {},
         canonical.isEmpty ? null : canonical.toString(),

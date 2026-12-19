@@ -48,6 +48,7 @@ class HomeState {
   final String? houseStatusError;
   final bool hideHouseStatusCard;
   final bool alwaysShowHouseStatusCard;
+  final bool isDtekVerificationRequired;
 
   const HomeState({
     this.allSchedules = const {},
@@ -86,6 +87,7 @@ class HomeState {
     this.houseStatusError,
     this.hideHouseStatusCard = false,
     this.alwaysShowHouseStatusCard = false,
+    this.isDtekVerificationRequired = false,
   });
 
   HouseOutageStatus? get activeHouseStatus =>
@@ -212,6 +214,7 @@ class HomeState {
     bool clearHouseStatusError = false,
     bool? hideHouseStatusCard,
     bool? alwaysShowHouseStatusCard,
+    bool? isDtekVerificationRequired,
   }) {
     return HomeState(
       allSchedules: allSchedules ?? this.allSchedules,
@@ -264,6 +267,8 @@ class HomeState {
       hideHouseStatusCard: hideHouseStatusCard ?? this.hideHouseStatusCard,
       alwaysShowHouseStatusCard:
           alwaysShowHouseStatusCard ?? this.alwaysShowHouseStatusCard,
+      isDtekVerificationRequired:
+          isDtekVerificationRequired ?? this.isDtekVerificationRequired,
     );
   }
 }

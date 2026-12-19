@@ -20,6 +20,7 @@ import '../../services/achievement_service.dart';
 import '../../services/app_logger.dart';
 import '../../services/android_fetch_diagnostics.dart';
 import '../../services/darkness_theme_service.dart';
+import '../../services/desktop_sync_service.dart';
 import '../../services/fcm_service.dart';
 import '../../services/fcm_test_notification_service.dart';
 import '../../services/history_service.dart';
@@ -52,6 +53,8 @@ class HomeNotifier extends Notifier<HomeState> {
   final AddressStorageService? _customAddressStorageService;
   final DtekAddressService? _customDtekAddressService;
   final AddressOutageNotificationService? _customAddressNotificationService;
+  final Future<bool> Function(ParserFetchResult)?
+      _customPublishVerifiedDesktopResult;
 
   final DateTime Function() _now;
 
@@ -67,6 +70,7 @@ class HomeNotifier extends Notifier<HomeState> {
     AddressStorageService? addressStorageService,
     DtekAddressService? dtekAddressService,
     AddressOutageNotificationService? addressNotificationService,
+    Future<bool> Function(ParserFetchResult)? publishVerifiedDesktopResult,
   })  : _now = now ?? ScheduleClock.now,
         _customNotifier = notifier,
         _customScheduleNotificationCoordinator =
@@ -78,7 +82,8 @@ class HomeNotifier extends Notifier<HomeState> {
         _customEmergencyStatusService = emergencyStatusService,
         _customAddressStorageService = addressStorageService,
         _customDtekAddressService = dtekAddressService,
-        _customAddressNotificationService = addressNotificationService;
+        _customAddressNotificationService = addressNotificationService,
+        _customPublishVerifiedDesktopResult = publishVerifiedDesktopResult;
 
   late final NotificationService _notifier;
   late final ScheduleNotificationCoordinator _scheduleNotificationCoordinator;
@@ -102,6 +107,7 @@ class HomeNotifier extends Notifier<HomeState> {
   StreamSubscription<EmergencyStatus>? _emergencySubscription;
   StreamSubscription<List<SavedAddress>>? _addressesSubscription;
   StreamSubscription<Map<String, HouseOutageStatus>>? _addressStatusesSubscription;
+  StreamSubscription<DtekVerificationState>? _verificationSubscription;
   EmergencyStatus _emergencyStatus = const EmergencyStatus();
 
   @override
@@ -202,6 +208,15 @@ class HomeNotifier extends Notifier<HomeState> {
       }));
     });
 
+    _verificationSubscription =
+        _scheduleSyncService.parser.verificationChanges.listen((verification) {
+      if (!ref.mounted) return;
+      if (state.isDtekVerificationRequired == verification.required) return;
+      state = state.copyWith(
+        isDtekVerificationRequired: verification.required,
+      );
+    });
+
     ref.onDispose(() {
       _powerMonitor.onStatusChanged = null;
       _fcmSubscription?.cancel();
@@ -209,11 +224,14 @@ class HomeNotifier extends Notifier<HomeState> {
       _emergencySubscription?.cancel();
       _addressesSubscription?.cancel();
       _addressStatusesSubscription?.cancel();
+      _verificationSubscription?.cancel();
     });
 
     return HomeState(
       hideUnchangedScheduleVersions:
           ref.read(scheduleVersionPreferencesProvider).hideUnchanged,
+      isDtekVerificationRequired:
+          _scheduleSyncService.parser.isVerificationRequired,
     );
   }
 
@@ -221,6 +239,34 @@ class HomeNotifier extends Notifier<HomeState> {
   NotificationService get notifier => _notifier;
   AchievementService get achievementService => _achievementService;
   EmergencyStatus get emergencyStatus => _emergencyStatus;
+  ParserService get parserService => _scheduleSyncService.parser;
+
+  /// Applies schedules captured from the user-completed visible verification
+  /// screen and forwards the verified HTML to the Cloudflare Worker on desktop.
+  Future<bool> applyInteractiveVerificationResult(
+      ParserFetchResult result) async {
+    if (!ref.mounted) return false;
+    state = state.copyWith(isDtekVerificationRequired: false);
+    if (result.schedules.isNotEmpty) {
+      _scheduleSyncService.applyVerifiedSchedules(result.schedules);
+      await _applySyncedSchedules(result.schedules);
+      if (!ref.mounted) return false;
+    }
+    await refreshEmergencyStatus();
+    if (!ref.mounted) return false;
+    if (state.activeAddress != null) {
+      unawaited(refreshActiveHouseStatus(forceRefresh: true));
+    }
+    final publishDesktop = _customPublishVerifiedDesktopResult ??
+        DesktopSyncService().publishVerifiedResult;
+    try {
+      return await publishDesktop(result);
+    } catch (error) {
+      AppLogger.w('Cannot publish verified schedule to Worker: $error',
+          tag: 'HomeNotifier');
+      return false;
+    }
+  }
 
   Future<bool> acknowledgeDisplayedEmergency(EmergencyStatus status) async {
     final accepted = await _emergencyService.acknowledge(status);
@@ -1258,13 +1304,24 @@ class HomeNotifier extends Notifier<HomeState> {
       onFetchError: (e) {
         if (!ref.mounted) return;
         if (!state.isHistoryMode) {
-          state = state.copyWith(
-            isLoading: false,
-            statusMessage: state.isCachedData
-                ? "Немає зв'язку (Архів)"
-                : "Помилка оновлення",
-            statusColor: Colors.red,
-          );
+          if (e is DtekVerificationRequiredException) {
+            state = state.copyWith(
+              isLoading: false,
+              isDtekVerificationRequired: true,
+              statusMessage: state.isCachedData
+                  ? "Потрібна перевірка ДТЕК (Архів)"
+                  : "Потрібна перевірка безпеки ДТЕК",
+              statusColor: Colors.orange,
+            );
+          } else {
+            state = state.copyWith(
+              isLoading: false,
+              statusMessage: state.isCachedData
+                  ? "Немає зв'язку (Архів)"
+                  : "Помилка оновлення",
+              statusColor: Colors.red,
+            );
+          }
         }
       },
     );

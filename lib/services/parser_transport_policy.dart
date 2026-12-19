@@ -79,7 +79,7 @@ class ParserFetchPolicy {
           target.path.replaceFirst(RegExp(r'/+$'), '');
 }
 
-enum ParserPageProtection { none, challenge, blocked }
+enum ParserPageProtection { none, challenge, interactiveChallenge, blocked }
 
 /// Identify a protection document, not a vendor name in normal site content.
 class ParserProtection {
@@ -90,6 +90,14 @@ class ParserProtection {
     if (html.isEmpty) return ParserPageProtection.none;
     final document = html_parser.parse(html);
     final title = (document.querySelector('title')?.text ?? '').trim();
+    final interactiveResource = document
+        .querySelectorAll('script[src], iframe[src]')
+        .any((node) => RegExp(
+                r'(?:^|//|[^a-z0-9-])(?:[a-z0-9-]+\.)?(?:hcaptcha\.com|recaptcha\.net)|'
+                r'google\.com/recaptcha|'
+                r'challenges\.cloudflare\.com/turnstile',
+                caseSensitive: false)
+            .hasMatch(node.attributes['src'] ?? ''));
     final challengeResource = document
         .querySelectorAll('script[src], iframe[src]')
         .any((node) => RegExp(r'_Incapsula_Resource|cdn-cgi/challenge-platform',
@@ -118,6 +126,31 @@ class ParserProtection {
             .hasMatch(text)) {
       return ParserPageProtection.blocked;
     }
+    final hasCaptchaWidget = document.querySelector(
+            '.h-captcha, #h-captcha, [data-hcaptcha-widget-id], '
+            '.g-recaptcha, .cf-turnstile') !=
+        null;
+    final hasCaptchaIframeTitle = document.querySelectorAll('iframe[title]').any(
+        (node) => RegExp(r'hcaptcha|recaptcha|turnstile', caseSensitive: false)
+            .hasMatch(node.attributes['title'] ?? ''));
+    final interactiveHeading = RegExp(
+        r'additional security check is required|додаткова перевірка безпеки',
+        caseSensitive: false);
+    final hasInteractiveHeading = document.querySelectorAll('h1, h2, h3').any(
+        (node) => interactiveHeading
+            .hasMatch(node.text.replaceAll(RegExp(r'\s+'), ' ').trim()));
+    final hasImpervaHumanPrompt = RegExp(
+            r'verify that an actual human|just click the checkbox above to pass the security check',
+            caseSensitive: false)
+        .hasMatch(text);
+    if (interactiveResource ||
+        hasCaptchaWidget ||
+        hasCaptchaIframeTitle ||
+        interactiveHeading.hasMatch(title) ||
+        hasInteractiveHeading ||
+        hasImpervaHumanPrompt) {
+      return ParserPageProtection.interactiveChallenge;
+    }
     // Only URL-bearing protection elements count. Ignore comments and scripts
     // merely mentioning the name of a WAF provider.
     if (challengeResource ||
@@ -145,7 +178,9 @@ class _SessionCookie {
 
 /// A bounded cookie jar for the one schedule origin. No cookie values are logged.
 class ParserCookieJar {
-  static const sessionLifetime = Duration(minutes: 10);
+  // Keep legitimately obtained browser session cookies alive across routine
+  // refreshes instead of evicting them after 10 minutes and triggering extra WAF hits.
+  static const sessionLifetime = Duration(hours: 6);
   final _cookies = <String, _SessionCookie>{};
   void clear() => _cookies.clear();
 

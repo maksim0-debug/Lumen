@@ -181,6 +181,13 @@ class DtekAddressService {
   }
 
   Future<Map<String, List<String>>> _loadCatalogFromNetwork() async {
+    if (_parser.isInteractiveChallengePaused(_now())) {
+      if (_memoryCatalog != null && _memoryCatalog!.isNotEmpty) {
+        return _memoryCatalog!;
+      }
+      throw const DtekVerificationRequiredException();
+    }
+
     // 1. Try fast HTTP GET of shutdowns page or POST getStreets if session exists.
     try {
       final direct = await _tryDirectFetchCatalog();
@@ -188,9 +195,21 @@ class DtekAddressService {
         await _persistCatalog(direct);
         return direct;
       }
+    } on DtekVerificationRequiredException {
+      if (_memoryCatalog != null && _memoryCatalog!.isNotEmpty) {
+        return _memoryCatalog!;
+      }
+      rethrow;
     } catch (error) {
       AppLogger.w('Direct DTEK catalog fetch failed; falling back to WebView',
           tag: 'AddressService', error: error.runtimeType);
+    }
+
+    if (_parser.isInteractiveChallengePaused(_now())) {
+      if (_memoryCatalog != null && _memoryCatalog!.isNotEmpty) {
+        return _memoryCatalog!;
+      }
+      throw const DtekVerificationRequiredException();
     }
 
     // 2. Fallback to HeadlessInAppWebView to pass Incapsula WAF and read DisconSchedule.streets.
@@ -215,6 +234,10 @@ class DtekAddressService {
     required String city,
     required String street,
   }) async {
+    if (_parser.isInteractiveChallengePaused(_now())) {
+      throw const DtekVerificationRequiredException();
+    }
+
     // 1. Fast path: direct HTTP POST /ua/ajax if we already have cookies & CSRF token.
     if (_parser.csrfToken != null &&
         _parser.cookieHeaderFor(ajaxUri).isNotEmpty) {
@@ -252,9 +275,15 @@ class DtekAddressService {
           );
         }
       }
+    } on DtekVerificationRequiredException {
+      rethrow;
     } catch (error) {
       AppLogger.d('Direct session bootstrap unavailable (${error.runtimeType})',
           tag: 'AddressService');
+    }
+
+    if (_parser.isInteractiveChallengePaused(_now())) {
+      throw const DtekVerificationRequiredException();
     }
 
     // 3. Full HeadlessInAppWebView fallback: passes Incapsula and executes AJAX in-page.
@@ -362,7 +391,15 @@ class DtekAddressService {
           bytes.addAll(chunk);
         }
         final html = utf8.decode(bytes, allowMalformed: true);
-        if (ParserProtection.classify(html) != ParserPageProtection.none) {
+        final protection = ParserProtection.classify(html);
+        if (protection == ParserPageProtection.interactiveChallenge) {
+          _parser.markInteractiveChallengeRequired(
+            reason: 'address_http_interactive_challenge',
+            now: _now(),
+          );
+          throw const DtekVerificationRequiredException();
+        }
+        if (protection != ParserPageProtection.none) {
           return null;
         }
         _parser.updateCookiesFromHttp(response.cookies, shutdownsUri);
@@ -521,11 +558,21 @@ class DtekAddressService {
   const cekText = (typeof DisconSchedule !== 'undefined' && typeof DisconSchedule.cekText === 'string')
     ? DisconSchedule.cekText : '';
   const isChallenge = !!document.querySelector('script[src*="_Incapsula_Resource"], iframe[src*="_Incapsula_Resource"]');
-  return JSON.stringify({ ready: hasSchedule && csrf.length > 0, csrf, updateFact, cekText, isChallenge });
+  const isInteractive = !!document.querySelector('.h-captcha, #h-captcha, [data-hcaptcha-widget-id], .g-recaptcha, .cf-turnstile, script[src*="hcaptcha.com"], iframe[src*="hcaptcha.com"], script[src*="recaptcha"], iframe[src*="recaptcha"], script[src*="turnstile"]')
+    || /additional security check is required|verify that an actual human|just click the checkbox above/i.test(document.body?.innerText || '');
+  return JSON.stringify({ ready: hasSchedule && csrf.length > 0, csrf, updateFact, cekText, isChallenge, isInteractive });
 })()
 ''').timeout(const Duration(seconds: 5));
           if (closed || token != generation) return;
           final state = _decodeJsJson(probe);
+          if (state != null && state['isInteractive'] == true) {
+            _parser.markInteractiveChallengeRequired(
+              reason: 'address_webview_interactive_challenge',
+              now: _now(),
+            );
+            fail(const DtekVerificationRequiredException());
+            return;
+          }
           if (state == null || state['ready'] != true) {
             await Future<void>.delayed(const Duration(milliseconds: 500));
             continue;

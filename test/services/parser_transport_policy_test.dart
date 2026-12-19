@@ -17,6 +17,9 @@ void main() {
       '<html><body><p>FAQ: what does Access Denied mean?</p></body></html>',
       '<header>DTEK</header><h2>FAQ: what does Access Denied mean?</h2>',
       '<header>DTEK</header><h3>How to resolve Error 15?</h3>',
+      '<html><body><p>FAQ: why does hCaptcha appear on some sites?</p></body></html>',
+      '<script>const hint = "Additional security check is required";</script><p>Графіки</p>',
+      '<template><div class="h-captcha"></div></template><p>Графіки</p>',
     ]) {
       test('Normal content is accepted: $html', () {
         expect(ParserProtection.classify(html), ParserPageProtection.none);
@@ -31,6 +34,25 @@ void main() {
     ]) {
       test('Challenge is recognized: $html', () {
         expect(ParserProtection.classify(html), ParserPageProtection.challenge);
+      });
+    }
+    for (final html in [
+      '<html><body><h1>www.dtek-krem.com.ua - Additional security check is required</h1>'
+          '<div class="h-captcha" data-sitekey="abc"></div>'
+          '<p>Imperva displays this page for you to verify that an actual human is the source of the traffic.</p>'
+          '<p>Just click the checkbox above to pass the security check.</p></body></html>',
+      '<html><body><iframe src="/_Incapsula_Resource?SWUDNSAI=31"></iframe>'
+          '<script src="https://js.hcaptcha.com/1/api.js"></script></body></html>',
+      '<html><body><iframe title="Widget containing checkbox for hCaptcha security challenge" '
+          'src="https://newassets.hcaptcha.com/captcha/v1/test/static/hcaptcha.html"></iframe></body></html>',
+      '<html><body><div class="g-recaptcha" data-sitekey="123"></div></body></html>',
+      '<html><body><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>'
+          '<div class="cf-turnstile"></div></body></html>',
+      '<html><head><title>Additional security check is required</title></head><body><p>Powered by Imperva</p></body></html>',
+    ]) {
+      test('Interactive CAPTCHA challenge is recognized: $html', () {
+        expect(ParserProtection.classify(html),
+            ParserPageProtection.interactiveChallenge);
       });
     }
     for (final html in [
@@ -113,12 +135,15 @@ void main() {
     late ParserCookieJar jar;
     setUp(() => jar = ParserCookieJar());
     test('WebView rotation replaces previous cookies and sessions expire', () {
+      expect(ParserCookieJar.sessionLifetime, const Duration(hours: 6));
       jar.replaceFromWebView(
           [Cookie(name: 'session', value: 'first')], origin, now);
       expect(jar.header(origin, now), 'session=first');
       jar.replaceFromWebView(
           [Cookie(name: 'session', value: 'second')], origin, now);
       expect(jar.header(origin, now), 'session=second');
+      expect(jar.header(origin, now.add(const Duration(minutes: 30))),
+          'session=second');
       expect(jar.header(origin, now.add(ParserCookieJar.sessionLifetime)),
           isEmpty);
     });

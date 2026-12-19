@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import 'address_outage_notification_service.dart';
@@ -76,13 +77,16 @@ class DesktopSyncService {
   factory DesktopSyncService() => _instance;
   DesktopSyncService._internal()
       : startDelay = const Duration(seconds: 20),
-        interval = const Duration(minutes: 5),
+        interval = const Duration(minutes: 8),
+        maxJitter = const Duration(seconds: 90),
         requestTimeout = const Duration(seconds: 75),
         _fetch = ScheduleSyncService().fetchSnapshotAndPublish,
         _notifyEmergency = EmergencyNotificationService().notifyLatest,
         _checkMonitoredAddresses =
             AddressOutageNotificationService().checkAllMonitoredAddresses,
-        _loadConfig = DesktopAdminConfig.loadFromFile;
+        _loadConfig = DesktopAdminConfig.loadFromFile,
+        _isVerificationPaused = ParserService().isInteractiveChallengePaused,
+        _random = Random();
 
   @visibleForTesting
   DesktopSyncService.forTesting({
@@ -90,20 +94,27 @@ class DesktopSyncService {
     required Future<DesktopAdminConfig?> Function() loadConfig,
     Future<void> Function()? notifyEmergency,
     Future<void> Function()? checkMonitoredAddresses,
+    bool Function()? isVerificationPaused,
     this.startDelay = const Duration(seconds: 20),
-    this.interval = const Duration(minutes: 5),
+    this.interval = const Duration(minutes: 8),
+    this.maxJitter = Duration.zero,
     this.requestTimeout = const Duration(seconds: 75),
   })  : _fetch = fetch,
         _notifyEmergency = notifyEmergency ?? (() async {}),
         _checkMonitoredAddresses = checkMonitoredAddresses ?? (() async {}),
-        _loadConfig = loadConfig;
+        _loadConfig = loadConfig,
+        _isVerificationPaused = isVerificationPaused ?? (() => false),
+        _random = Random(0);
 
   final Future<ParserFetchResult> Function() _fetch;
   final Future<void> Function() _notifyEmergency;
   final Future<void> Function() _checkMonitoredAddresses;
   final Future<DesktopAdminConfig?> Function() _loadConfig;
+  final bool Function() _isVerificationPaused;
+  final Random _random;
   final Duration startDelay;
   final Duration interval;
+  final Duration maxJitter;
   final Duration requestTimeout;
   Timer? _startTimer;
   Timer? _periodicTimer;
@@ -120,11 +131,31 @@ class DesktopSyncService {
     if (!isSupported || _initialized) return;
     _initialized = true;
     _startTimer = Timer(startDelay, () => unawaited(syncNow()));
-    _periodicTimer = Timer.periodic(interval, (_) => unawaited(syncNow()));
+    _scheduleNextSync();
+  }
+
+  void _scheduleNextSync() {
+    _periodicTimer?.cancel();
+    if (!_initialized) return;
+    final jitterMs =
+        maxJitter > Duration.zero ? _random.nextInt(maxJitter.inMilliseconds + 1) : 0;
+    final delay = interval + Duration(milliseconds: jitterMs);
+    _periodicTimer = Timer(delay, () {
+      if (!_initialized) return;
+      unawaited(syncNow());
+      _scheduleNextSync();
+    });
   }
 
   Future<void> syncNow() async {
     if (!isSupported || _isSyncing) return;
+    if (_isVerificationPaused()) {
+      AppLogger.w(
+        'Desktop synchronization paused pending manual DTEK security verification',
+        tag: 'DesktopSync',
+      );
+      return;
+    }
     _isSyncing = true;
     final generation = _generation;
     Future<void>? emergencyDelivery;
@@ -141,6 +172,11 @@ class DesktopSyncService {
       final addressCheck = _checkAddresses(generation);
       await publication;
       await addressCheck;
+    } on DtekVerificationRequiredException {
+      AppLogger.w(
+        'Desktop synchronization paused: DTEK requires manual security verification',
+        tag: 'DesktopSync',
+      );
     } catch (error) {
       AppLogger.w('Desktop synchronization failed: $error', tag: 'DesktopSync');
     } finally {
@@ -155,13 +191,34 @@ class DesktopSyncService {
     }
   }
 
-  Future<void> _publishFetchedResult(
+  /// Publishes a schedule snapshot captured after the user manually completed
+  /// DTEK's visible security verification screen.
+  Future<bool> publishVerifiedResult(ParserFetchResult result) async {
+    if (!isSupported ||
+        (result.schedules.isEmpty && result.emergency == null)) {
+      return false;
+    }
+    final generation = _generation;
+    var publishedToWorker = false;
+    try {
+      publishedToWorker = await _publishFetchedResult(result, generation);
+    } catch (error) {
+      AppLogger.w('Desktop verified snapshot publication failed: $error',
+          tag: 'DesktopSync');
+    }
+    unawaited(_deliverEmergency(generation));
+    unawaited(_checkAddresses(generation));
+    return publishedToWorker;
+  }
+
+  Future<bool> _publishFetchedResult(
       ParserFetchResult result, int generation) async {
     final config = await _loadConfig().timeout(const Duration(seconds: 10));
     if (generation != _generation || config == null || result.html == null) {
-      return;
+      return false;
     }
     await pushToWorker(config, result.html!);
+    return true;
   }
 
   Future<void> _deliverEmergency(int generation) async {

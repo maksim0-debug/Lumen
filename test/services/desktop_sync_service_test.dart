@@ -270,4 +270,74 @@ void main() {
     expect(client.isSyncing, false);
     client.dispose();
   });
+
+  test('syncNow pauses without fetching while manual DTEK verification is pending',
+      () async {
+    var fetches = 0;
+    final client = DesktopSyncService.forTesting(
+      fetch: () async {
+        fetches++;
+        return const ParserFetchResult({}, null);
+      },
+      loadConfig: () async => null,
+      isVerificationPaused: () => true,
+    );
+    await client.syncNow();
+    expect(fetches, 0);
+    expect(client.isSyncing, false);
+    client.dispose();
+  });
+
+  test('syncNow handles DtekVerificationRequiredException cleanly', () async {
+    var fetches = 0;
+    final client = DesktopSyncService.forTesting(
+      fetch: () async {
+        fetches++;
+        throw const DtekVerificationRequiredException();
+      },
+      loadConfig: () async => null,
+    );
+    await client.syncNow();
+    expect(fetches, 1);
+    expect(client.isSyncing, false);
+    client.dispose();
+  });
+
+  test('publishVerifiedResult pushes verified HTML to Worker and returns true',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final received = <String>[];
+    final subscription = server.listen((request) async {
+      received.add(await utf8.decoder.bind(request).join());
+      request.response.write(jsonEncode({
+        'status': 'success',
+        'checkedGroups': 12,
+        'errors': [],
+      }));
+      await request.response.close();
+    });
+    final client = DesktopSyncService.forTesting(
+      fetch: () async => const ParserFetchResult({}, null),
+      loadConfig: () async => DesktopAdminConfig(
+        adminKey: 'test-key',
+        workerUrl: 'http://127.0.0.1:${server.port}',
+      ),
+    );
+    try {
+      final published = await client.publishVerifiedResult(
+        ParserFetchResult(
+          const {},
+          'verified-canonical-html',
+          emergency: EmergencyObservation(
+              false, DateTime.now().millisecondsSinceEpoch),
+        ),
+      );
+      expect(published, isTrue);
+      expect(received, ['verified-canonical-html']);
+    } finally {
+      client.dispose();
+      await server.close(force: true);
+      await subscription.cancel();
+    }
+  });
 }

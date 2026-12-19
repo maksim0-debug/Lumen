@@ -22,6 +22,7 @@ import '../services/schedule_calculation_service.dart';
 import '../utils/app_formatters.dart';
 import 'achievements_screen.dart';
 import 'analytics_screen.dart';
+import 'dtek_verification_screen.dart';
 import 'dialogs/address_manager_sheet.dart';
 import 'dialogs/app_update_dialog.dart';
 import 'dialogs/house_notice_dialog.dart';
@@ -43,6 +44,7 @@ import 'widgets/home/darkness_stage_banner.dart';
 import 'widgets/home/data_source_toggle.dart';
 import 'widgets/home/displayed_schedule_acknowledgment.dart';
 import 'widgets/home/displayed_emergency_acknowledgment.dart';
+import 'widgets/home/dtek_verification_banner.dart';
 import 'widgets/home/emergency_alert_banner.dart';
 import 'widgets/home/house_status_card.dart';
 import 'widgets/home/predicted_mode_grid_cell.dart';
@@ -484,6 +486,35 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     ).whenComplete(() {
       _isNavigating = false;
     });
+  }
+
+  Future<void> _openDtekVerification(HomeNotifier notifier) async {
+    if (_isNavigating) return;
+    _isNavigating = true;
+    ParserFetchResult? result;
+    try {
+      result = await DtekVerificationScreen.open(
+        context,
+        parser: notifier.parserService,
+      );
+    } finally {
+      _isNavigating = false;
+    }
+    if (!mounted || result == null) return;
+    final publishedToWorker =
+        await notifier.applyInteractiveVerificationResult(result);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          publishedToWorker
+              ? 'Перевірку пройдено — графік оновлено та надіслано на сервер'
+              : 'Перевірку пройдено — графік оновлено',
+        ),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   Widget _buildAppBarTitle(
@@ -1118,6 +1149,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                       ],
                     ),
                   ),
+                  if (state.isDtekVerificationRequired && !state.isHistoryMode)
+                    DtekVerificationBanner(
+                      isBusy: state.isRefreshing,
+                      onVerify: () => _openDtekVerification(notifier),
+                    )
+                  else if (!state.isHistoryMode &&
+                      !state.isLoading &&
+                      state.statusColor == Colors.red)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: TextButton.icon(
+                        key: const ValueKey('dtek_manual_verify_link'),
+                        onPressed: state.isRefreshing
+                            ? null
+                            : () => _openDtekVerification(notifier),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 4),
+                        ),
+                        icon: const Icon(Icons.verified_user_outlined, size: 15),
+                        label: const Text(
+                          'Пройти перевірку ДТЕК',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ),
                   if (isMobile && state.isEmergencyActive)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),

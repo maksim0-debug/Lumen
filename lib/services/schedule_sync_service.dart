@@ -118,14 +118,27 @@ class ScheduleSyncService {
   }
 
   /// Завантаження свіжих даних з мережі через ParserService.
-  Future<Map<String, FullSchedule>> fetchAllSchedules() async {
-    final allData = await _fetchSchedules();
+  Future<Map<String, FullSchedule>> fetchAllSchedules({
+    bool ignoreVerificationHold = false,
+  }) async {
+    final allData = await _fetchSchedules(
+      ignoreVerificationHold: ignoreVerificationHold,
+    );
     if (allData.isEmpty) throw Exception("Пустий список");
     lastFetchTime = DateTime.now();
     return allData;
   }
 
-  Future<Map<String, FullSchedule>> _fetchSchedules() async {
+  /// Publishes schedules captured from a user-completed visible verification flow.
+  void applyVerifiedSchedules(Map<String, FullSchedule> schedules) {
+    if (schedules.isEmpty) return;
+    lastFetchTime = DateTime.now();
+    _publish(schedules);
+  }
+
+  Future<Map<String, FullSchedule>> _fetchSchedules({
+    bool ignoreVerificationHold = false,
+  }) async {
     if (Platform.isAndroid) {
       try {
         final schedules = await WorkerScheduleService().fetch();
@@ -140,7 +153,14 @@ class ScheduleSyncService {
             tag: 'ScheduleSync', error: error.runtimeType);
       }
     }
-    return _parser.fetchAllSchedules();
+    if (ignoreVerificationHold && _parser.isInteractiveChallengePaused()) {
+      _parser.allowNextFetchDuringVerificationHold();
+    }
+    final schedules = await _parser.fetchAllSchedules();
+    if (schedules.isEmpty && _parser.isVerificationRequired) {
+      throw const DtekVerificationRequiredException();
+    }
+    return schedules;
   }
 
   Future<void> _refreshStaleEmergencyDirectly() async {
@@ -165,6 +185,9 @@ class ScheduleSyncService {
     final result = await _parser.fetchSnapshot();
     if (result.schedules.isEmpty) {
       if (result.emergency != null) return result;
+      if (result.interactiveChallengeRequired) {
+        throw const DtekVerificationRequiredException();
+      }
       throw StateError('No schedules received');
     }
     lastFetchTime = DateTime.now();
@@ -213,7 +236,7 @@ class ScheduleSyncService {
     _fetchCompleted = Completer<void>();
 
     try {
-      final allData = await _fetchSchedules();
+      final allData = await _fetchSchedules(ignoreVerificationHold: force);
       if (allData.isEmpty) throw Exception("Пустий список");
 
       lastFetchTime = DateTime.now();
@@ -281,7 +304,7 @@ class ScheduleSyncService {
 
       onBeforeFetch();
 
-      final allData = await _fetchSchedules();
+      final allData = await _fetchSchedules(ignoreVerificationHold: force);
       if (allData.isEmpty) {
         AndroidFetchDiagnostics.current
             ?.event('sync_empty_schedule', {}, level: AppLogLevel.warning);

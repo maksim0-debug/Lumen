@@ -28,6 +28,18 @@ class _Parser extends Fake implements ParserService {
   };
 
   @override
+  bool get isVerificationRequired => false;
+
+  @override
+  Stream<DtekVerificationState> get verificationChanges => const Stream.empty();
+
+  @override
+  bool isInteractiveChallengePaused([DateTime? now]) => false;
+
+  @override
+  void allowNextFetchDuringVerificationHold() {}
+
+  @override
   Future<Map<String, FullSchedule>> fetchAllSchedules() async {
     calls++;
     if (fetch == null) return data;

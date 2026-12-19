@@ -13,6 +13,8 @@ class _ParserFetchContext {
   int httpAttempts = 0;
   int reloads = 0;
   bool webViewStarted = false;
+  bool sawWafChallenge = false;
+  bool interactiveChallengeRequired = false;
   _ParserFetchContext(this.budget);
   Duration get remaining => budget - elapsed.elapsed;
   bool get active => !closed && remaining > Duration.zero;
@@ -30,7 +32,13 @@ class _ParserFetchContext {
     latest = result.retainEmergencyFrom(latest);
   }
 
-  ParserFetchResult get fallback => latest ?? const ParserFetchResult({}, null);
+  ParserFetchResult get fallback =>
+      latest ??
+      ParserFetchResult(
+        const {},
+        null,
+        interactiveChallengeRequired: interactiveChallengeRequired,
+      );
 
   void event(String stage, Map<String, Object?> fields,
       {AppLogLevel level = AppLogLevel.info}) {
@@ -47,7 +55,14 @@ class _ParserFetchContext {
   }
 }
 
-enum _HttpDisposition { parsed, challenge, retry, unavailable, rateLimited }
+enum _HttpDisposition {
+  parsed,
+  challenge,
+  interactiveChallenge,
+  retry,
+  unavailable,
+  rateLimited
+}
 
 class _ParserHttpAttempt {
   final _HttpDisposition disposition;
@@ -202,6 +217,9 @@ extension _ParserTransport on ParserService {
         continue;
       }
       _retryNotBefore = null;
+      if (response.disposition == _HttpDisposition.interactiveChallenge) {
+        return false;
+      }
       if (response.disposition == _HttpDisposition.retry &&
           !await _hasNetwork(context)) {
         return false;
@@ -299,6 +317,7 @@ extension _ParserTransport on ParserService {
                 response.headers.value('retry-after'), DateTime.now()));
       }
       if (response.statusCode == 403) {
+        context.sawWafChallenge = true;
         context.reason = 'http_forbidden';
         _cookies.clear();
         return const _ParserHttpAttempt(_HttpDisposition.challenge);
@@ -337,7 +356,20 @@ extension _ParserTransport on ParserService {
         'protection': protection.name,
         'attemptElapsedMs': attemptElapsed.elapsedMilliseconds,
       });
+      if (protection == ParserPageProtection.interactiveChallenge) {
+        context.interactiveChallengeRequired = true;
+        context.reason = 'http_waf_interactive_challenge';
+        markInteractiveChallengeRequired(reason: context.reason);
+        await _parserLog(
+            'Парсер HTTP: Сайт ДТЕК вимагає ручної перевірки безпеки (CAPTCHA); '
+            'автоповтори зупинено',
+            level: 'WARN');
+        return const _ParserHttpAttempt(_HttpDisposition.interactiveChallenge);
+      }
       if (protection != ParserPageProtection.none) {
+        if (protection == ParserPageProtection.challenge) {
+          context.sawWafChallenge = true;
+        }
         context.reason = 'http_waf_${protection.name}';
         await _parserLog('Парсер HTTP: Отримано сторінку захисту WAF',
             level: 'WARN');
@@ -536,18 +568,27 @@ extension _ParserTransport on ParserService {
         context.reason = reloadCount >= _policy.maxReloads
             ? 'webview_reload_limit'
             : 'webview_retry_exceeds_budget';
+        if (context.sawWafChallenge &&
+            context.latest?.schedules.isEmpty != false) {
+          context.interactiveChallengeRequired = true;
+          markInteractiveChallengeRequired(reason: 'webview_waf_unresolved');
+        }
         context.event(
             'webview_recovery_skipped',
             {
               'reason': context.reason,
               'delayMs': delay.inMilliseconds,
               'reloads': reloadCount,
+              'interactiveChallengeRequired':
+                  context.interactiveChallengeRequired,
             },
             level: AppLogLevel.warning);
         _parserDiagnostic(
-            reloadCount >= _policy.maxReloads
-                ? 'WebView: Вичерпано ліміт перезавантажень ($reloadCount)'
-                : 'WebView: Час очікування повтору перевищує залишок бюджету',
+            context.interactiveChallengeRequired
+                ? 'WebView: Захист ДТЕК потребує ручної перевірки безпеки (ліміт перезавантажень $reloadCount)'
+                : reloadCount >= _policy.maxReloads
+                    ? 'WebView: Вичерпано ліміт перезавантажень ($reloadCount)'
+                    : 'WebView: Час очікування повтору перевищує залишок бюджету',
             level: AppLogLevel.warning);
         finish();
         return;
@@ -615,6 +656,15 @@ extension _ParserTransport on ParserService {
           final value = await controller.evaluateJavascript(source: '''
 (() => {
   const html = document.documentElement.outerHTML;
+  const iframeHtmls = [];
+  for (const frame of document.querySelectorAll('iframe')) {
+    try {
+      const doc = frame.contentDocument;
+      if (doc && doc.documentElement && doc.documentElement.outerHTML) {
+        iframeHtmls.push(doc.documentElement.outerHTML);
+      }
+    } catch (_) {}
+  }
   const key = '__lumenReadOnlyCapture';
   const generation = '$token';
   const previous = window[key];
@@ -623,6 +673,7 @@ extension _ParserTransport on ParserService {
   return JSON.stringify({
     fact: typeof DisconSchedule !== 'undefined' ? DisconSchedule.fact : null,
     html: unchanged ? null : html,
+    iframeHtmls,
     htmlUnchanged: unchanged,
     url: location.href,
     fromCache: (() => {
@@ -658,11 +709,22 @@ extension _ParserTransport on ParserService {
             throw const FormatException('Missing previous runtime HTML');
           }
           final html = capture.htmlUnchanged ? capturedHtml : capture.html;
-          final protection = capture.htmlUnchanged
+          var protection = capture.htmlUnchanged
               ? capturedProtection!
               : html == null
                   ? ParserPageProtection.none
                   : ParserProtection.classify(html);
+          for (final frameHtml in capture.iframeHtmls) {
+            final frameProtection = ParserProtection.classify(frameHtml);
+            if (frameProtection == ParserPageProtection.interactiveChallenge) {
+              protection = ParserPageProtection.interactiveChallenge;
+              break;
+            }
+            if (frameProtection == ParserPageProtection.blocked &&
+                protection != ParserPageProtection.interactiveChallenge) {
+              protection = ParserPageProtection.blocked;
+            }
+          }
           capturedHtml = html;
           capturedProtection = protection;
           if (attempt == 0 || (attempt + 1) % 6 == 0) {
@@ -685,12 +747,24 @@ extension _ParserTransport on ParserService {
             if (current(token)) finish();
             return;
           }
+          if (protection == ParserPageProtection.interactiveChallenge) {
+            context.interactiveChallengeRequired = true;
+            context.reason = 'webview_waf_interactive_challenge';
+            markInteractiveChallengeRequired(reason: context.reason);
+            await _parserLog(
+                'Парсер WebView: Сайт ДТЕК вимагає ручної перевірки безпеки (CAPTCHA); '
+                'перезавантаження зупинено',
+                level: 'WARN');
+            if (current(token)) finish();
+            return;
+          }
           if (httpError == 429) {
             recover(controller, rateLimitWait ?? _policy.rateLimitDelay);
             return;
           }
           if (protection == ParserPageProtection.challenge ||
               httpError == 403) {
+            context.sawWafChallenge = true;
             context.reason = 'webview_waf_challenge';
             if (httpError == 403 || elapsed.elapsed >= _policy.challengeGrace) {
               recover(controller, _policy.recoveryDelay);
@@ -757,11 +831,18 @@ extension _ParserTransport on ParserService {
         await Future<void>.delayed(_policy.pollInterval);
       }
       if (current(token)) {
+        if (context.sawWafChallenge &&
+            context.latest?.schedules.isEmpty != false) {
+          context.interactiveChallengeRequired = true;
+          markInteractiveChallengeRequired(reason: 'webview_waf_unresolved');
+        }
         context.event(
             'webview_poll_exhausted',
             {
               'pollAttempts': _policy.pollAttempts,
               'lastReason': context.reason,
+              'interactiveChallengeRequired':
+                  context.interactiveChallengeRequired,
             },
             level: AppLogLevel.warning);
         context.reason = 'webview_poll_exhausted';
@@ -858,6 +939,7 @@ extension _ParserTransport on ParserService {
         if (response.statusCode == 429) {
           recover(controller, rateLimitWait!);
         } else if (response.statusCode == 403) {
+          context.sawWafChallenge = true;
           recover(controller, _policy.recoveryDelay);
         } else {
           finish();

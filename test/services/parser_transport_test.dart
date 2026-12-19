@@ -96,6 +96,7 @@ class _Browser extends InAppWebViewPlatform {
   bool failCookies = false;
   bool failDevTools = false;
   String html = '<html><body>Runtime schedule</body></html>';
+  List<String> iframeHtmls = const [];
   String? captureUrl;
   dynamic fact;
   Completer<void>? startupGate;
@@ -114,6 +115,7 @@ class _Browser extends InAppWebViewPlatform {
     return jsonEncode({
       'fact': fact,
       'html': unchanged ? null : html,
+      'iframeHtmls': iframeHtmls,
       'htmlUnchanged': unchanged,
       'url': captureUrl ?? target.toString(),
       'fromCache': cached,
@@ -1284,6 +1286,132 @@ void main() {
       expect(messages, contains(contains('Знайдено JSON графіків')));
       expect(messages.join('\n'), isNot(contains('DisconSchedule.fact =')));
       expect(browser.views, 0);
+    });
+
+    test(
+        'HTTP interactive CAPTCHA stops retries immediately, skips headless WebView, and holds background fetches',
+        () async {
+      var httpRequests = 0;
+      respond = (request, _) async {
+        httpRequests++;
+        request.response.write(
+          '<html><body>'
+          '<h1>www.dtek-krem.com.ua - Additional security check is required</h1>'
+          '<div class="h-captcha" data-sitekey="test"></div>'
+          '<p>Just click the checkbox above to pass the security check.</p>'
+          '</body></html>',
+        );
+        await request.response.close();
+      };
+
+      final events = <DtekVerificationState>[];
+      final sub = parser.verificationChanges.listen(events.add);
+      try {
+        final first = await parser.fetchSnapshot();
+        expect(first.schedules, isEmpty);
+        expect(first.interactiveChallengeRequired, isTrue);
+        expect(httpRequests, 1);
+        expect(browser.views, 0);
+        expect(parser.isVerificationRequired, isTrue);
+        expect(parser.isInteractiveChallengePaused(), isTrue);
+
+        // Subsequent automatic fetch must not hit DTEK while hold is active.
+        final held = await parser.fetchSnapshot();
+        expect(held.schedules, isEmpty);
+        expect(held.interactiveChallengeRequired, isTrue);
+        expect(httpRequests, 1);
+        expect(browser.views, 0);
+
+        // Human-completed visible verification restores session and clears hold.
+        final verifiedHtml = _page(_fact(minute: 5));
+        final verified = await parser.completeInteractiveVerification(
+          rawJson: jsonEncode(_fact(minute: 5)),
+          html: verifiedHtml,
+          cookies: [Cookie(name: 'incap_ses_1', value: 'human-ok')],
+          userAgent: 'VerifiedBrowser/1.0',
+        );
+        expect(verified.schedules, hasLength(12));
+        expect(parser.isVerificationRequired, isFalse);
+        expect(parser.isInteractiveChallengePaused(), isFalse);
+        expect(parser.httpUserAgent, 'VerifiedBrowser/1.0');
+        expect(parser.cookieHeaderFor(target), contains('incap_ses_1=human-ok'));
+        await Future<void>.delayed(Duration.zero);
+        expect(events.map((e) => e.required), [true, false]);
+      } finally {
+        await sub.cancel();
+      }
+    });
+
+    test(
+        'WebView interactive CAPTCHA aborts immediately without reloading or polling',
+        () async {
+      respond = (request, _) async {
+        request.response
+            .write('<script src="/_Incapsula_Resource?id=1"></script>');
+        await request.response.close();
+      };
+      browser.html = '<html><body>'
+          '<h1>www.dtek-krem.com.ua - Additional security check is required</h1>'
+          '<iframe src="https://newassets.hcaptcha.com/captcha/v1/test"></iframe>'
+          '</body></html>';
+      browser.fact = null;
+
+      final result = await parser.fetchSnapshot();
+      expect(result.schedules, isEmpty);
+      expect(result.interactiveChallengeRequired, isTrue);
+      expect(browser.views, 1);
+      expect(browser.loads, 1);
+      expect(parser.isVerificationRequired, isTrue);
+      expect(parser.isInteractiveChallengePaused(), isTrue);
+    });
+
+    test(
+        'Imperva hCaptcha inside same-origin iframe aborts immediately with zero reloads',
+        () async {
+      respond = (request, _) async {
+        request.response.write(
+          '<html><body><iframe id="main-iframe" '
+          'src="/_Incapsula_Resource?SWUDNSAI=31">Request unsuccessful.</iframe></body></html>',
+        );
+        await request.response.close();
+      };
+      browser.html = '<html><body><iframe id="main-iframe" '
+          'src="/_Incapsula_Resource?SWUDNSAI=31">Request unsuccessful.</iframe></body></html>';
+      browser.iframeHtmls = [
+        '<html><body>'
+            '<h1>www.dtek-krem.com.ua - Additional security check is required</h1>'
+            '<div class="h-captcha" data-sitekey="abc"></div>'
+            '<p>Just click the checkbox above to pass the security check.</p>'
+            '</body></html>',
+      ];
+      browser.fact = null;
+
+      final result = await parser.fetchSnapshot();
+      expect(result.schedules, isEmpty);
+      expect(result.interactiveChallengeRequired, isTrue);
+      expect(browser.views, 1);
+      expect(browser.loads, 1);
+      expect(parser.isVerificationRequired, isTrue);
+      expect(parser.isInteractiveChallengePaused(), isTrue);
+    });
+
+    test(
+        'Unresolved WAF challenge reaching reload limit activates manual verification hold',
+        () async {
+      respond = (request, _) async {
+        request.response
+            .write('<script src="/_Incapsula_Resource?id=1"></script>');
+        await request.response.close();
+      };
+      browser.html = '<iframe src="/_Incapsula_Resource?SWUDNSAI=31"></iframe>';
+      browser.iframeHtmls = const [];
+      browser.fact = null;
+
+      final result = await parser.fetchSnapshot();
+      expect(result.schedules, isEmpty);
+      expect(result.interactiveChallengeRequired, isTrue);
+      expect(parser.isVerificationRequired, isTrue);
+      expect(parser.isInteractiveChallengePaused(), isTrue);
     });
   });
 
