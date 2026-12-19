@@ -319,6 +319,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           isStale: state.isEmergencyStatusStale,
           isPossible: state.isEmergencyPossible,
           noticeText: state.emergencyNoticeText,
+          onLongPress: () => _confirmHideEmergencyBanner(notifier),
         ),
       );
 
@@ -329,7 +330,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         currentMode: state.dataSourceMode,
         onModeChanged: notifier.switchMode,
         powerStatus: state.powerStatus,
-        leadingNotice: !isMobile && state.isEmergencyActive
+        leadingNotice: !isMobile && state.shouldShowEmergencyAlertBanner
             ? _buildEmergencyAlertBanner(state, notifier)
             : null,
       );
@@ -666,6 +667,46 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                     action: SnackBarAction(
                       label: 'Повернути',
                       onPressed: () => notifier.setHideHouseStatusCard(false),
+                    ),
+                  ),
+                );
+              }
+            },
+            child: const Text('Приховати'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _confirmHideEmergencyBanner(HomeNotifier notifier) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Приховати картку екстрених відключень?'),
+        content: const Text(
+          'Сповіщення про екстрені відключення в області буде приховано з головного екрана, навіть коли вони діють. Ви завжди зможете повернути його в Налаштуваннях → Оформлення та інтерфейс.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Скасувати'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              Navigator.of(dialogContext).pop();
+              await notifier.setHideEmergencyAlertBanner(true);
+              if (mounted) {
+                ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content:
+                        const Text('Картку екстрених відключень приховано'),
+                    behavior: SnackBarBehavior.floating,
+                    action: SnackBarAction(
+                      label: 'Повернути',
+                      onPressed: () =>
+                          notifier.setHideEmergencyAlertBanner(false),
                     ),
                   ),
                 );
@@ -1176,7 +1217,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                         ),
                       ),
                     ),
-                  if (isMobile && state.isEmergencyActive)
+                  if (isMobile && state.shouldShowEmergencyAlertBanner)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
                       child: Center(

@@ -5,13 +5,15 @@ class EmergencyAlertBanner extends StatelessWidget {
   final bool isStale;
   final bool isPossible;
   final String noticeText;
+  final VoidCallback? onLongPress;
 
   const EmergencyAlertBanner(
       {super.key,
       required this.isActive,
       this.isStale = false,
       this.isPossible = false,
-      this.noticeText = ''});
+      this.noticeText = '',
+      this.onLongPress});
 
   void _showNotice(BuildContext context) {
     showDialog<void>(
@@ -46,6 +48,7 @@ class EmergencyAlertBanner extends StatelessWidget {
           child: InkWell(
               borderRadius: BorderRadius.circular(8),
               onTap: noticeText.isEmpty ? null : () => _showNotice(context),
+              onLongPress: onLongPress,
               child: Container(
                 constraints: const BoxConstraints(maxWidth: 280),
                 padding:

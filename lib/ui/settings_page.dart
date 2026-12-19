@@ -78,6 +78,7 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _animationsEnabled = true;
   bool _hideHouseStatusCard = false;
   bool _alwaysShowHouseStatusCard = false;
+  bool _hideEmergencyAlertBanner = false;
   bool _isLoading = true;
   bool _enableLogging = true;
   bool _verboseAndroidDiagnostics = false;
@@ -157,6 +158,9 @@ class _SettingsPageState extends State<SettingsPage> {
           _alwaysShowHouseStatusCard = prefs.getBool(
                   PreferencesHelper.alwaysShowHouseStatusCardKey) ??
               false;
+          _hideEmergencyAlertBanner =
+              prefs.getBool(PreferencesHelper.hideEmergencyAlertBannerKey) ??
+                  false;
           _enableLogging = prefs.getBool('enable_logging') ?? true;
           _verboseAndroidDiagnostics = AndroidDiagnosticSettings.resolve(
                   loggingEnabled: _enableLogging,
@@ -464,6 +468,17 @@ class _SettingsPageState extends State<SettingsPage> {
             await _saveSetting(PreferencesHelper.hideHouseStatusCardKey, val);
           },
           switchKey: const ValueKey('hide_house_status_card_switch'),
+        ),
+        _buildSwitchTile(
+          "Приховати картку екстрених відключень",
+          "Повністю не показувати банер екстрених відключень в області на головному екрані",
+          _hideEmergencyAlertBanner,
+          (val) async {
+            setState(() => _hideEmergencyAlertBanner = val);
+            await _saveSetting(
+                PreferencesHelper.hideEmergencyAlertBannerKey, val);
+          },
+          switchKey: const ValueKey('hide_emergency_alert_banner_switch'),
         ),
       ],
     );

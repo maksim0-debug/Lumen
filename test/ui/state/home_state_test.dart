@@ -345,5 +345,40 @@ void main() {
         }
       });
     });
+
+    group('shouldShowEmergencyAlertBanner', () {
+      test('shows banner only when emergency is active and not hidden', () {
+        for (final isActive in [false, true]) {
+          for (final isHidden in [false, true]) {
+            final state = HomeState(
+              isEmergencyActive: isActive,
+              hideEmergencyAlertBanner: isHidden,
+            );
+            expect(
+              state.shouldShowEmergencyAlertBanner,
+              isActive && !isHidden,
+              reason:
+                  'Expected active=$isActive, hidden=$isHidden -> ${isActive && !isHidden}',
+            );
+          }
+        }
+      });
+
+      test('copyWith updates hideEmergencyAlertBanner independently', () {
+        const initial = HomeState(isEmergencyActive: true);
+        expect(initial.hideEmergencyAlertBanner, isFalse);
+        expect(initial.shouldShowEmergencyAlertBanner, isTrue);
+
+        final hidden = initial.copyWith(hideEmergencyAlertBanner: true);
+        expect(hidden.isEmergencyActive, isTrue);
+        expect(hidden.hideEmergencyAlertBanner, isTrue);
+        expect(hidden.shouldShowEmergencyAlertBanner, isFalse);
+
+        final restored = hidden.copyWith(hideEmergencyAlertBanner: false);
+        expect(restored.isEmergencyActive, isTrue);
+        expect(restored.hideEmergencyAlertBanner, isFalse);
+        expect(restored.shouldShowEmergencyAlertBanner, isTrue);
+      });
+    });
   });
 }

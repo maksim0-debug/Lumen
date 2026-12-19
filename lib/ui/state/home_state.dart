@@ -48,6 +48,7 @@ class HomeState {
   final String? houseStatusError;
   final bool hideHouseStatusCard;
   final bool alwaysShowHouseStatusCard;
+  final bool hideEmergencyAlertBanner;
   final bool isDtekVerificationRequired;
 
   const HomeState({
@@ -87,6 +88,7 @@ class HomeState {
     this.houseStatusError,
     this.hideHouseStatusCard = false,
     this.alwaysShowHouseStatusCard = false,
+    this.hideEmergencyAlertBanner = false,
     this.isDtekVerificationRequired = false,
   });
 
@@ -105,6 +107,10 @@ class HomeState {
     if (alwaysShowHouseStatusCard) return true;
     return activeHouseStatus?.kind.isAlertWorthy == true;
   }
+
+  /// Whether the regional emergency alert banner should be rendered.
+  bool get shouldShowEmergencyAlertBanner =>
+      isEmergencyActive && !hideEmergencyAlertBanner;
 
   bool get isHistoryMode =>
       viewMode == ScheduleViewMode.history ||
@@ -214,6 +220,7 @@ class HomeState {
     bool clearHouseStatusError = false,
     bool? hideHouseStatusCard,
     bool? alwaysShowHouseStatusCard,
+    bool? hideEmergencyAlertBanner,
     bool? isDtekVerificationRequired,
   }) {
     return HomeState(
@@ -267,6 +274,8 @@ class HomeState {
       hideHouseStatusCard: hideHouseStatusCard ?? this.hideHouseStatusCard,
       alwaysShowHouseStatusCard:
           alwaysShowHouseStatusCard ?? this.alwaysShowHouseStatusCard,
+      hideEmergencyAlertBanner:
+          hideEmergencyAlertBanner ?? this.hideEmergencyAlertBanner,
       isDtekVerificationRequired:
           isDtekVerificationRequired ?? this.isDtekVerificationRequired,
     );

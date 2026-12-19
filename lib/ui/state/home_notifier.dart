@@ -938,6 +938,17 @@ class HomeNotifier extends Notifier<HomeState> {
     }
   }
 
+  Future<void> setHideEmergencyAlertBanner(bool hide) async {
+    state = state.copyWith(hideEmergencyAlertBanner: hide);
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setBool(PreferencesHelper.hideEmergencyAlertBannerKey, hide);
+    } catch (e) {
+      AppLogger.e('Error saving hideEmergencyAlertBanner preference',
+          tag: 'Main', error: e);
+    }
+  }
+
   Future<void> refreshActiveHouseStatus({bool forceRefresh = false}) async {
     final active = state.activeAddress;
     if (active == null) return;
@@ -1047,6 +1058,8 @@ class HomeNotifier extends Notifier<HomeState> {
       final alwaysShowHouseCard =
           prefs.getBool(PreferencesHelper.alwaysShowHouseStatusCardKey) ??
               false;
+      final hideEmergencyBanner =
+          prefs.getBool(PreferencesHelper.hideEmergencyAlertBannerKey) ?? false;
       groupChanged = savedGroup != previousGroup;
 
       state = state.copyWith(
@@ -1054,6 +1067,7 @@ class HomeNotifier extends Notifier<HomeState> {
         notificationGroups: savedNotifGroups,
         hideHouseStatusCard: hideHouseCard,
         alwaysShowHouseStatusCard: alwaysShowHouseCard,
+        hideEmergencyAlertBanner: hideEmergencyBanner,
       );
     }
 

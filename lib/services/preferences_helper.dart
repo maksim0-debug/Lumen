@@ -9,6 +9,7 @@ class PreferencesHelper {
       'hide_unchanged_schedule_versions';
   static const hideHouseStatusCardKey = 'hide_house_status_card';
   static const alwaysShowHouseStatusCardKey = 'always_show_house_status_card';
+  static const hideEmergencyAlertBannerKey = 'hide_emergency_alert_banner';
 
   static Future<bool> readHideUnchangedScheduleVersions() async {
     final prefs = await getSafeInstance();

@@ -166,5 +166,28 @@ void main() {
         expect(decoration.boxShadow, null);
       });
     }
+
+    for (final noticeText in ['', 'Повний текст повідомлення ДТЕК']) {
+      testWidgets(
+          'invokes onLongPress when noticeText is ${noticeText.isEmpty ? "empty" : "non-empty"}',
+          (tester) async {
+        var longPressCount = 0;
+        await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+            body: EmergencyAlertBanner(
+              isActive: true,
+              noticeText: noticeText,
+              onLongPress: () => longPressCount++,
+            ),
+          ),
+        ));
+
+        await tester.longPress(find.byType(EmergencyAlertBanner));
+        await tester.pumpAndSettle();
+
+        expect(longPressCount, 1);
+        expect(find.byType(AlertDialog), findsNothing);
+      });
+    }
   });
 }
