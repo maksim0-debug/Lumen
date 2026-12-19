@@ -149,7 +149,17 @@ class AddressManagerSheet extends ConsumerWidget {
     BuildContext context,
     HomeNotifier notifier,
   ) async {
-    final result = await AddAddressDialog.show(context);
+    final defaults = await notifier.resolveAddAddressCityDefaults();
+    if (!context.mounted) return;
+    final recentLabel = defaults.hasSavedCities
+        ? (defaults.recentCities.length == 1 ? 'Ваше місто' : 'Ваші міста')
+        : 'Нещодавно обране';
+    final result = await AddAddressDialog.show(
+      context,
+      initialCity: defaults.initialCity,
+      recentCities: defaults.recentCities,
+      recentCitiesLabel: recentLabel,
+    );
     if (result == null) return;
     await notifier.addAndSelectAddress(
       address: result.address,

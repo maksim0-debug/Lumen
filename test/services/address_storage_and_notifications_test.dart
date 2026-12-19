@@ -75,6 +75,137 @@ void main() {
       expect(remaining.single.id, home.id);
       expect(remaining.single.isFavorite, isTrue);
     });
+
+    test('persists lastSelectedCity on save, ignores blank cities, and keeps it on delete', () async {
+      expect(await storage.getLastSelectedCity(), isNull);
+
+      final first = await storage.saveAddress(const SavedAddress(
+        id: 'addr_bc_1',
+        city: '  м. Біла Церква  ',
+        street: 'вул. Ярослава Мудрого',
+        house: '10',
+        groups: ['GPV2.1'],
+        preferredGroup: 'GPV2.1',
+      ));
+      expect(await storage.getLastSelectedCity(), 'м. Біла Церква');
+
+      // Saving an address with a blank city does not wipe the remembered city.
+      await storage.saveAddress(const SavedAddress(
+        id: 'addr_blank',
+        city: '   ',
+        street: 'вул. Тестова',
+        house: '1',
+        groups: ['GPV2.1'],
+        preferredGroup: 'GPV2.1',
+      ));
+      expect(await storage.getLastSelectedCity(), 'м. Біла Церква');
+
+      // Deleting the saved address preserves lastSelectedCity for re-adding.
+      await storage.deleteAddress(first.id);
+      expect(await storage.getLastSelectedCity(), 'м. Біла Церква');
+
+      await storage.setLastSelectedCity('   ');
+      expect(await storage.getLastSelectedCity(), isNull);
+    });
+
+    test('resolveCityDefaults handles empty, single-city, multi-city, and stale-pref scenarios', () {
+      const bilaTserkvaHome = SavedAddress(
+        id: 'a1',
+        city: 'м. Біла Церква',
+        street: 'вул. Ярослава Мудрого',
+        house: '10',
+        groups: ['GPV2.1'],
+        preferredGroup: 'GPV2.1',
+      );
+      const bilaTserkvaWork = SavedAddress(
+        id: 'a2',
+        city: '  м. біла церква  ',
+        street: 'вул. Леваневського',
+        house: '5',
+        groups: ['GPV3.1'],
+        preferredGroup: 'GPV3.1',
+      );
+      const brovaryParents = SavedAddress(
+        id: 'a3',
+        city: 'м. Бровари',
+        street: 'вул. Київська',
+        house: '20',
+        groups: ['GPV1.1'],
+        preferredGroup: 'GPV1.1',
+      );
+      const blankCity = SavedAddress(
+        id: 'a4',
+        city: '   ',
+        street: 'вул. Невідома',
+        house: '1',
+        groups: ['GPV1.1'],
+        preferredGroup: 'GPV1.1',
+      );
+
+      // Given no saved addresses and no remembered city
+      final empty = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [],
+        lastSelectedCity: null,
+      );
+      expect(empty.initialCity, isNull);
+      expect(empty.recentCities, isEmpty);
+      expect(empty.hasSavedCities, isFalse);
+
+      // Given no saved addresses but a remembered city (whitespace-padded)
+      final rememberedOnly = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [],
+        lastSelectedCity: '  м. Біла Церква  ',
+      );
+      expect(rememberedOnly.initialCity, 'м. Біла Церква');
+      expect(rememberedOnly.recentCities, ['м. Біла Церква']);
+      expect(rememberedOnly.hasSavedCities, isFalse);
+
+      // Given whitespace-only remembered city
+      final blankPref = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [],
+        lastSelectedCity: '   ',
+      );
+      expect(blankPref.initialCity, isNull);
+      expect(blankPref.recentCities, isEmpty);
+
+      // Given one saved address and no pref (existing user upgrading)
+      final singleUpgrade = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [bilaTserkvaHome],
+        lastSelectedCity: null,
+      );
+      expect(singleUpgrade.initialCity, 'м. Біла Церква');
+      expect(singleUpgrade.recentCities, ['м. Біла Церква']);
+      expect(singleUpgrade.hasSavedCities, isTrue);
+
+      // Given multiple addresses in the same city (case/whitespace duplicate) + blank row
+      final sameCity = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [bilaTserkvaHome, bilaTserkvaWork, blankCity],
+        lastSelectedCity: 'м. Київ', // deleted ghost city must not win
+      );
+      expect(sameCity.initialCity, 'м. Біла Церква');
+      expect(sameCity.recentCities, ['м. Біла Церква']);
+      expect(sameCity.hasSavedCities, isTrue);
+
+      // Given saved addresses in two different cities -> open city list with recent first
+      final multiCity = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [bilaTserkvaHome, brovaryParents],
+        activeAddress: bilaTserkvaHome,
+        lastSelectedCity: 'м. Бровари',
+      );
+      expect(multiCity.initialCity, isNull);
+      expect(multiCity.recentCities, ['м. Бровари', 'м. Біла Церква']);
+      expect(multiCity.hasSavedCities, isTrue);
+
+      // Given saved addresses in two different cities without lastSelectedCity -> active city first
+      final multiCityNoPref = AddressStorageService.resolveCityDefaults(
+        savedAddresses: const [bilaTserkvaHome, brovaryParents],
+        activeAddress: brovaryParents,
+        lastSelectedCity: null,
+      );
+      expect(multiCityNoPref.initialCity, isNull);
+      expect(multiCityNoPref.recentCities, ['м. Бровари', 'м. Біла Церква']);
+      expect(multiCityNoPref.hasSavedCities, isTrue);
+    });
   });
 
   group('AddressOutageNotificationService', () {

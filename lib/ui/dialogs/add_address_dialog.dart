@@ -21,16 +21,33 @@ class AddedAddressResult {
 /// (City -> Street -> House -> Optional Label & Notifications).
 class AddAddressDialog extends StatefulWidget {
   final DtekAddressService? addressService;
+  final String? initialCity;
+  final List<String> recentCities;
+  final String? recentCitiesLabel;
 
-  const AddAddressDialog({super.key, this.addressService});
+  const AddAddressDialog({
+    super.key,
+    this.addressService,
+    this.initialCity,
+    this.recentCities = const [],
+    this.recentCitiesLabel,
+  });
 
   static Future<AddedAddressResult?> show(
     BuildContext context, {
     DtekAddressService? addressService,
+    String? initialCity,
+    List<String> recentCities = const [],
+    String? recentCitiesLabel,
   }) {
     return showDialog<AddedAddressResult>(
       context: context,
-      builder: (_) => AddAddressDialog(addressService: addressService),
+      builder: (_) => AddAddressDialog(
+        addressService: addressService,
+        initialCity: initialCity,
+        recentCities: recentCities,
+        recentCitiesLabel: recentCitiesLabel,
+      ),
     );
   }
 
@@ -66,7 +83,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
   void initState() {
     super.initState();
     _service = widget.addressService ?? DtekAddressService();
-    _loadCatalog();
+    _loadCatalog(autoSelectInitialCity: true);
   }
 
   @override
@@ -76,7 +93,53 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     super.dispose();
   }
 
-  Future<void> _loadCatalog({bool forceRefresh = false}) async {
+  static String? _matchCityInCatalog(
+    String? candidate,
+    Map<String, List<String>> catalog,
+  ) {
+    final trimmed = candidate?.trim();
+    if (trimmed == null || trimmed.isEmpty) return null;
+    if (catalog.containsKey(trimmed)) return trimmed;
+    final lower = trimmed.toLowerCase();
+    for (final key in catalog.keys) {
+      if (key.trim().toLowerCase() == lower) return key;
+    }
+    return null;
+  }
+
+  static bool _isSinglePlaceholderInCatalog(
+    Map<String, List<String>> catalog,
+    String? city,
+  ) {
+    if (city == null) return false;
+    final streets = catalog[city] ?? const [];
+    return streets.isEmpty ||
+        (streets.length == 1 &&
+            (streets.first.trim().isEmpty || streets.first.trim() == '.'));
+  }
+
+  List<String> _resolvedRecentCities() {
+    if (widget.recentCities.isEmpty || _catalog.isEmpty) return const [];
+    final seen = <String>{};
+    final result = <String>[];
+    for (final candidate in widget.recentCities) {
+      final matched = _matchCityInCatalog(candidate, _catalog);
+      if (matched != null && seen.add(matched)) {
+        result.add(matched);
+      }
+    }
+    return result;
+  }
+
+  bool get _canSwitchCityFromBreadcrumb =>
+      _step == _AddressStep.street ||
+      (_step == _AddressStep.house &&
+          _isSinglePlaceholderInCatalog(_catalog, _selectedCity));
+
+  Future<void> _loadCatalog({
+    bool forceRefresh = false,
+    bool autoSelectInitialCity = false,
+  }) async {
     setState(() {
       _loadingCatalog = true;
       _error = null;
@@ -86,6 +149,37 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
           await _service.fetchStreetsCatalog(forceRefresh: forceRefresh);
       if (!mounted) return;
       final cities = catalog.keys.toList()..sort();
+      final matchedInitial = autoSelectInitialCity
+          ? _matchCityInCatalog(widget.initialCity, catalog)
+          : null;
+
+      if (matchedInitial != null) {
+        final isPlaceholder =
+            _isSinglePlaceholderInCatalog(catalog, matchedInitial);
+        if (!isPlaceholder) {
+          setState(() {
+            _catalog = catalog;
+            _cities = cities;
+            _selectedCity = matchedInitial;
+            _selectedStreet = null;
+            _selectedHouse = null;
+            _housesMap = const {};
+            _sortedHouses = const [];
+            _step = _AddressStep.street;
+            _loadingCatalog = false;
+          });
+          return;
+        }
+        setState(() {
+          _catalog = catalog;
+          _cities = cities;
+          _selectedCity = matchedInitial;
+          _loadingCatalog = false;
+        });
+        await _pickCity(matchedInitial);
+        return;
+      }
+
       setState(() {
         _catalog = catalog;
         _cities = cities;
@@ -113,10 +207,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     });
 
     // Some small villages on DTEK have streets == [""] or ["."].
-    final singlePlaceholder = streets.isEmpty ||
-        (streets.length == 1 &&
-            (streets.first.trim().isEmpty || streets.first.trim() == '.'));
-    if (singlePlaceholder) {
+    if (_isSinglePlaceholderInCatalog(_catalog, city)) {
       await _pickStreet(streets.isEmpty ? '' : streets.first);
     } else {
       setState(() => _step = _AddressStep.street);
@@ -139,7 +230,12 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
         city: city,
         street: street,
       );
-      if (!mounted) return;
+      if (!mounted ||
+          _step != _AddressStep.house ||
+          _selectedCity != city ||
+          _selectedStreet != street) {
+        return;
+      }
       final sorted = DtekHouseParser.sortHouseNumbers(map.keys);
       setState(() {
         _housesMap = map;
@@ -150,7 +246,12 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
         _pickHouse('-');
       }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted ||
+          _step != _AddressStep.house ||
+          _selectedCity != city ||
+          _selectedStreet != street) {
+        return;
+      }
       setState(() {
         _loadingHouses = false;
         _error = 'Не вдалося отримати перелік будинків від ДТЕК.';
@@ -175,15 +276,23 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
           Navigator.of(context).pop();
           break;
         case _AddressStep.street:
+          _selectedCity = null;
+          _selectedStreet = null;
+          _selectedHouse = null;
           _step = _AddressStep.city;
           break;
         case _AddressStep.house:
-          final streets = _catalog[_selectedCity] ?? const [];
-          final singlePlaceholder = streets.isEmpty ||
-              (streets.length == 1 &&
-                  (streets.first.trim().isEmpty ||
-                      streets.first.trim() == '.'));
-          _step = singlePlaceholder ? _AddressStep.city : _AddressStep.street;
+          _loadingHouses = false;
+          final backToCity =
+              _isSinglePlaceholderInCatalog(_catalog, _selectedCity);
+          if (backToCity) {
+            _selectedCity = null;
+            _selectedStreet = null;
+            _selectedHouse = null;
+            _step = _AddressStep.city;
+          } else {
+            _step = _AddressStep.street;
+          }
           break;
         case _AddressStep.confirm:
           _step = _AddressStep.house;
@@ -247,17 +356,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
                   style: const TextStyle(
                       fontSize: 17, fontWeight: FontWeight.bold),
                 ),
-                if (_stepBreadcrumb().isNotEmpty)
-                  Text(
-                    _stepBreadcrumb(),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.normal,
-                      color: colors.onSurfaceVariant,
-                    ),
-                  ),
+                if (_stepBreadcrumb().isNotEmpty) _buildBreadcrumb(colors),
               ],
             ),
           ),
@@ -322,6 +421,52 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     return parts.join(' · ');
   }
 
+  Widget _buildBreadcrumb(ColorScheme colors) {
+    final text = _stepBreadcrumb();
+    final textStyle = TextStyle(
+      fontSize: 11.5,
+      fontWeight: FontWeight.normal,
+      color: colors.onSurfaceVariant,
+    );
+    if (!_canSwitchCityFromBreadcrumb) {
+      return Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: textStyle,
+      );
+    }
+    return Semantics(
+      button: true,
+      label: 'Змінити населений пункт',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(4),
+        onTap: _goBack,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textStyle,
+              ),
+            ),
+            Text(' · ', style: textStyle),
+            Text(
+              'Змінити',
+              style: textStyle.copyWith(
+                color: colors.primary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildStepBody(BuildContext context) {
     switch (_step) {
       case _AddressStep.city:
@@ -340,6 +485,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
           ),
           icon: Icons.location_city_rounded,
           onSelect: _pickCity,
+          recentCities: _resolvedRecentCities(),
         );
 
       case _AddressStep.street:
@@ -413,8 +559,13 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     required List<String> items,
     required IconData icon,
     required ValueChanged<String> onSelect,
+    List<String> recentCities = const [],
   }) {
+    final showRecentStrip =
+        recentCities.isNotEmpty && _searchController.text.trim().isEmpty;
+
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         TextField(
           controller: _searchController,
@@ -436,7 +587,8 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
           ),
           onChanged: (_) => setState(() {}),
         ),
-        const SizedBox(height: 8),
+        if (showRecentStrip) _buildRecentCitiesStrip(context, recentCities),
+        SizedBox(height: showRecentStrip ? 4 : 8),
         Expanded(
           child: items.isEmpty
               ? const Center(
@@ -461,6 +613,69 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
                 ),
         ),
       ],
+    );
+  }
+
+  Widget _buildRecentCitiesStrip(
+    BuildContext context,
+    List<String> recentCities,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    final label = widget.recentCitiesLabel ??
+        (recentCities.length == 1 ? 'Нещодавно обране' : 'Ваші міста');
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, bottom: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: recentCities.map((city) {
+              return ActionChip(
+                avatar: Icon(
+                  Icons.location_on_outlined,
+                  size: 15,
+                  color: colors.onSurfaceVariant,
+                ),
+                label: Text(
+                  city,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _pickCity(city),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
+          Divider(
+            height: 1,
+            color: colors.outlineVariant.withValues(alpha: 0.45),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Усі населені пункти',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
     );
   }
 

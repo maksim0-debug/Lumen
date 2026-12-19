@@ -10,6 +10,20 @@ import 'app_logger.dart';
 import 'history_service.dart';
 import 'preferences_helper.dart';
 
+/// Resolved city pre-selection and quick-access list for the Add Address wizard.
+@immutable
+class AddressCityDefaults {
+  final String? initialCity;
+  final List<String> recentCities;
+  final bool hasSavedCities;
+
+  const AddressCityDefaults({
+    this.initialCity,
+    this.recentCities = const [],
+    this.hasSavedCities = false,
+  });
+}
+
 /// Persists user-saved addresses and their latest observed DTEK house outage state in SQLite.
 class AddressStorageService {
   static final AddressStorageService _instance = AddressStorageService._();
@@ -27,6 +41,7 @@ class AddressStorageService {
         _now = now ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   static const String activeAddressPrefKey = 'active_address_id';
+  static const String lastSelectedCityPrefKey = 'last_selected_city';
   static const String notifyHouseOutagesPrefKey = 'notify_house_outages';
 
   final Future<Database> Function() _database;
@@ -167,6 +182,9 @@ class AddressStorageService {
       return effective;
     });
 
+    if (saved.city.trim().isNotEmpty) {
+      await setLastSelectedCity(saved.city);
+    }
     await _emitAddresses();
     return saved;
   }
@@ -319,6 +337,92 @@ class AddressStorageService {
     final id = await getActiveAddressId();
     if (id == null) return null;
     return getAddressById(id);
+  }
+
+  Future<String?> getLastSelectedCity() async {
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      final value = prefs.getString(lastSelectedCityPrefKey)?.trim();
+      if (value == null || value.isEmpty) return null;
+      return value;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setLastSelectedCity(String? city) async {
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      final trimmed = city?.trim();
+      if (trimmed == null || trimmed.isEmpty) {
+        await prefs.remove(lastSelectedCityPrefKey);
+      } else {
+        await prefs.setString(lastSelectedCityPrefKey, trimmed);
+      }
+    } catch (error) {
+      AppLogger.w('Cannot save last_selected_city',
+          tag: 'AddressStorage', error: error);
+    }
+  }
+
+  /// Computes the default initial city and quick-access city chips from
+  /// [savedAddresses], optional [activeAddress], and persisted [lastSelectedCity].
+  ///
+  /// - Exactly one unique saved city: auto-selects that city directly.
+  /// - Two or more unique saved cities: opens the city picker with saved cities
+  ///   pinned at the top (last-selected / active first).
+  /// - No saved cities: falls back to [lastSelectedCity] when present.
+  static AddressCityDefaults resolveCityDefaults({
+    required Iterable<SavedAddress> savedAddresses,
+    SavedAddress? activeAddress,
+    String? lastSelectedCity,
+  }) {
+    final seen = <String>{};
+    final savedCities = <String>[];
+
+    void addCandidate(String? raw) {
+      final trimmed = raw?.trim();
+      if (trimmed == null || trimmed.isEmpty) return;
+      if (seen.add(trimmed.toLowerCase())) {
+        savedCities.add(trimmed);
+      }
+    }
+
+    addCandidate(activeAddress?.city);
+    for (final address in savedAddresses) {
+      addCandidate(address.city);
+    }
+
+    final normalizedLast = lastSelectedCity?.trim();
+    final hasLast = normalizedLast != null && normalizedLast.isNotEmpty;
+
+    if (savedCities.isNotEmpty) {
+      final ordered = List<String>.from(savedCities);
+      if (hasLast) {
+        final targetKey = normalizedLast.toLowerCase();
+        final matchIndex =
+            ordered.indexWhere((c) => c.toLowerCase() == targetKey);
+        if (matchIndex > 0) {
+          final match = ordered.removeAt(matchIndex);
+          ordered.insert(0, match);
+        }
+      }
+      return AddressCityDefaults(
+        initialCity: ordered.length == 1 ? ordered.single : null,
+        recentCities: List.unmodifiable(ordered),
+        hasSavedCities: true,
+      );
+    }
+
+    if (hasLast) {
+      return AddressCityDefaults(
+        initialCity: normalizedLast,
+        recentCities: List.unmodifiable([normalizedLast]),
+        hasSavedCities: false,
+      );
+    }
+
+    return const AddressCityDefaults();
   }
 
   /// Persists the latest observed [HouseOutageStatus] for [addressId] and returns

@@ -863,6 +863,16 @@ class HomeNotifier extends Notifier<HomeState> {
     return saved;
   }
 
+  /// Resolves the pre-selected city and quick-access chips for [AddAddressDialog].
+  Future<AddressCityDefaults> resolveAddAddressCityDefaults() async {
+    final lastSelectedCity = await _addressStorage.getLastSelectedCity();
+    return AddressStorageService.resolveCityDefaults(
+      savedAddresses: state.savedAddresses,
+      activeAddress: state.activeAddress,
+      lastSelectedCity: lastSelectedCity,
+    );
+  }
+
   Future<void> deleteSavedAddress(String id) async {
     final wasActive = state.activeAddress?.id == id;
     await _addressStorage.deleteAddress(id);

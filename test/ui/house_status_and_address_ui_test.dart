@@ -343,5 +343,257 @@ void main() {
       expect(result!.address.groups, ['GPV2.1']);
       expect(result!.initialStatus?.kind, HouseOutageKind.emergencyRepair);
     });
+
+    DtekAddressService buildCatalogService({
+      Map<String, List<String>>? streets,
+      Map<String, dynamic>? homeNumData,
+      VoidCallback? onCatalogFetch,
+    }) {
+      return DtekAddressService.forTesting(
+        webViewExecutor: ({city, street, includeStreets = false}) async {
+          if (city == null) {
+            onCatalogFetch?.call();
+            return DtekWebViewAddressResponse(
+              streets: streets ??
+                  const {
+                    'м. Біла Церква': [
+                      'вул. Ярослава Мудрого',
+                      'вул. Леваневського',
+                    ],
+                    'м. Бровари': ['вул. Київська'],
+                    'м. Ірпінь': ['вул. Соборна'],
+                    'с. Мале': [''],
+                  },
+            );
+          }
+          return DtekWebViewAddressResponse(
+            homeNumJson: {
+              'result': true,
+              'updateTimestamp': '22:19 27.11.2026',
+              'data': homeNumData ??
+                  const {
+                    '10': {
+                      'sub_type': '',
+                      'start_date': '',
+                      'end_date': '',
+                      'type': '',
+                      'sub_type_reason': ['GPV2.1'],
+                    },
+                  },
+            },
+          );
+        },
+      );
+    }
+
+    testWidgets('skips city picker when initialCity matches catalog and allows Back and Change link', (tester) async {
+      var catalogFetches = 0;
+      final mockService = buildCatalogService(
+        onCatalogFetch: () => catalogFetches++,
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => AddAddressDialog.show(
+                context,
+                addressService: mockService,
+                initialCity: 'м. біла церква',
+                recentCities: const ['м. Біла Церква'],
+                recentCitiesLabel: 'Ваше місто',
+              ),
+              child: const Text('Add'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      // Opens directly on the street picker with breadcrumb and active Back button.
+      expect(find.text('Оберіть вулицю'), findsOneWidget);
+      expect(find.text('м. Біла Церква'), findsOneWidget);
+      expect(find.text('Змінити'), findsOneWidget);
+      expect(find.text('вул. Ярослава Мудрого'), findsOneWidget);
+
+      // Back button returns to full city list with a neutral shortcut chip (no selected checkmark).
+      await tester.tap(find.byTooltip('Назад'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+      expect(find.text('Ваше місто'), findsOneWidget);
+      expect(find.text('Усі населені пункти'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'м. Біла Церква'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsNothing);
+      final chip = tester.widget<ActionChip>(
+        find.widgetWithText(ActionChip, 'м. Біла Церква'),
+      );
+      expect(chip.backgroundColor, isNull);
+      expect(chip.side, isNull);
+
+      // Manual refresh on city step must NOT auto-jump back into streets.
+      await tester.tap(find.byTooltip('Оновити довідник ДТЕК'));
+      await tester.pumpAndSettle();
+      expect(catalogFetches, 2);
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+
+      // Picking city again and clicking inline "Змінити" link also returns to city step.
+      await tester.tap(find.widgetWithText(ActionChip, 'м. Біла Церква'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть вулицю'), findsOneWidget);
+      await tester.tap(find.text('Змінити'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+    });
+
+    testWidgets('shows pinned recent city chips on multi-city start and hides them while searching', (tester) async {
+      final mockService = buildCatalogService();
+
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => AddAddressDialog.show(
+                context,
+                addressService: mockService,
+                initialCity: null,
+                recentCities: const ['м. Бровари', 'м. Біла Церква', 'м. Неіснуюче'],
+                recentCitiesLabel: 'Ваші міста',
+              ),
+              child: const Text('Add'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+      expect(find.text('Ваші міста'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'м. Бровари'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'м. Біла Церква'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'м. Неіснуюче'), findsNothing);
+
+      // Searching hides pinned chips and section divider header so results have full vertical space.
+      await tester.enterText(find.byType(TextField), 'Ірпінь');
+      await tester.pumpAndSettle();
+      expect(find.text('Ваші міста'), findsNothing);
+      expect(find.text('Усі населені пункти'), findsNothing);
+      expect(find.text('м. Ірпінь'), findsOneWidget);
+
+      // Clearing search restores chips, and tapping a chip opens its street step.
+      await tester.tap(find.byIcon(Icons.clear_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('Ваші міста'), findsOneWidget);
+      expect(find.text('Усі населені пункти'), findsOneWidget);
+      await tester.tap(find.widgetWithText(ActionChip, 'м. Бровари'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть вулицю'), findsOneWidget);
+      expect(find.text('вул. Київська'), findsOneWidget);
+
+      // Returning back to city list keeps all shortcut chips neutral with no lingering selection mark.
+      await tester.tap(find.byTooltip('Назад'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsNothing);
+    });
+
+    testWidgets('falls back to city picker when initialCity is missing from catalog', (tester) async {
+      final mockService = buildCatalogService();
+
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => AddAddressDialog.show(
+                context,
+                addressService: mockService,
+                initialCity: 'м. Стара Назва',
+                recentCities: const ['м. Стара Назва'],
+              ),
+              child: const Text('Add'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+      expect(find.byType(ActionChip), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('skips straight to house step for single-placeholder village and Back returns to city step', (tester) async {
+      final mockService = buildCatalogService();
+
+      await tester.pumpWidget(MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => AddAddressDialog.show(
+                context,
+                addressService: mockService,
+                initialCity: 'с. Мале',
+                recentCities: const ['с. Мале'],
+              ),
+              child: const Text('Add'),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Оберіть будинок'), findsOneWidget);
+      expect(find.text('с. Мале'), findsOneWidget);
+      expect(find.text('Змінити'), findsOneWidget);
+      await tester.tap(find.byTooltip('Назад'));
+      await tester.pumpAndSettle();
+      expect(find.text('Оберіть населений пункт'), findsOneWidget);
+    });
+
+    testWidgets('auto-selected street header fits narrow 320dp screen with 1.5x text scale', (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final mockService = buildCatalogService(
+        streets: const {
+          'с. Петропавлівська Борщагівка': ['вул. Соборна'],
+        },
+      );
+
+      await tester.pumpWidget(MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(1.5)),
+          child: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () => AddAddressDialog.show(
+                  context,
+                  addressService: mockService,
+                  initialCity: 'с. Петропавлівська Борщагівка',
+                  recentCities: const ['с. Петропавлівська Борщагівка'],
+                ),
+                child: const Text('Add'),
+              ),
+            ),
+          ),
+        ),
+      ));
+
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Оберіть вулицю'), findsOneWidget);
+      expect(find.text('Змінити'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 }
