@@ -102,6 +102,56 @@ class HomeNotifier extends Notifier<HomeState> {
   int _realOutageLoadRequestId = 0;
   int _historyLoadRequestId = 0;
   int _houseStatusRequestId = 0;
+  bool _pendingRegionReload = false;
+
+  void _ensureScheduleLoadedForActiveRegion({required String source}) {
+    if (!ref.mounted ||
+        state.isHistoryMode ||
+        state.currentGroup.isEmpty ||
+        state.currentFullSchedule != null) {
+      return;
+    }
+    if (state.isRefreshing || _scheduleSyncService.isFetching) {
+      if (!state.isLoading) {
+        state = state.copyWith(
+          isLoading: true,
+          statusMessage: 'Завантаження графіка...',
+          statusColor: Colors.orange,
+        );
+      }
+      if (_pendingRegionReload) return;
+      _pendingRegionReload = true;
+      unawaited(() async {
+        try {
+          await _scheduleSyncService.waitForIdle();
+        } finally {
+          _pendingRegionReload = false;
+        }
+        if (!ref.mounted ||
+            state.isHistoryMode ||
+            state.currentGroup.isEmpty ||
+            state.currentFullSchedule != null) {
+          return;
+        }
+        await loadData(
+          silent: false,
+          force: true,
+          diagnosticSource: source,
+        );
+      }());
+      return;
+    }
+    state = state.copyWith(
+      isLoading: true,
+      statusMessage: 'Завантаження графіка...',
+      statusColor: Colors.orange,
+    );
+    unawaited(loadData(
+      silent: false,
+      force: true,
+      diagnosticSource: source,
+    ));
+  }
 
   StreamSubscription? _fcmSubscription;
   StreamSubscription<Map<String, FullSchedule>>? _scheduleSubscription;
@@ -488,6 +538,7 @@ class HomeNotifier extends Notifier<HomeState> {
     final targetRegion = region ??
         (newGroup.contains(':') ? parsed.region : state.currentRegion);
     final bareGroup = parsed.group.trim();
+    final previousRegion = state.currentRegion;
     if (targetRegion == state.currentRegion &&
         bareGroup == state.currentGroup) {
       return;
@@ -557,6 +608,12 @@ class HomeNotifier extends Notifier<HomeState> {
     await updateStatusDate();
     if (!ref.mounted) return;
     recalculateDisplayData();
+
+    if (bareGroup.isNotEmpty &&
+        state.currentFullSchedule == null &&
+        (previousRegion != targetRegion || targetRegion == DtekRegion.kem)) {
+      _ensureScheduleLoadedForActiveRegion(source: 'group_selected');
+    }
   }
 
   // --- 2. SWITCH MODE ---
@@ -974,11 +1031,8 @@ class HomeNotifier extends Notifier<HomeState> {
     }
     if (ref.mounted &&
         nextGroup.isNotEmpty &&
-        state.currentFullSchedule == null &&
-        !state.isLoading &&
-        !state.isRefreshing) {
-      unawaited(loadData(
-          silent: true, force: true, diagnosticSource: 'address_added'));
+        state.currentFullSchedule == null) {
+      _ensureScheduleLoadedForActiveRegion(source: 'address_added');
     }
     if (initialStatus == null && ref.mounted) {
       unawaited(refreshActiveHouseStatus(forceRefresh: true));
@@ -1479,7 +1533,10 @@ class HomeNotifier extends Notifier<HomeState> {
         if (!ref.mounted) return;
         if (!state.isHistoryMode) {
           state = state.copyWith(
-            isLoading: state.allSchedules.isEmpty ? true : state.isLoading,
+            isLoading: (state.allSchedules.isEmpty ||
+                    state.currentFullSchedule == null)
+                ? true
+                : state.isLoading,
             statusMessage: state.isCachedData
                 ? "Оновлення... (показано архів)"
                 : "Оновлення...",

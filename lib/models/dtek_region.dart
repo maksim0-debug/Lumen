@@ -100,6 +100,13 @@ class DtekRegionConfig {
     'GPV6.2',
   ];
 
+  /// Standard Kyiv city queue list (`GPV1.1..GPV60.1`) used only as an instant
+  /// UI picker fallback before live `fact.data` has been fetched. Parsers must
+  /// keep using [kem.staticGroups] (`null`) so queues are discovered dynamically.
+  static final List<String> kemDefaultPickerGroups = List.unmodifiable([
+    for (var major = 1; major <= 60; major++) 'GPV$major.1',
+  ]);
+
   static const DtekRegionConfig krem = DtekRegionConfig(
     region: DtekRegion.krem,
     id: 'krem',

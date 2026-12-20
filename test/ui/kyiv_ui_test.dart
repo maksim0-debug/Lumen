@@ -257,6 +257,48 @@ void main() {
 
       expect(result, containsAll(['GPV2.1', 'kem:GPV18.1']));
     });
+
+    testWidgets('shows standard 1.1..60.1 Kyiv grid immediately when live list is empty',
+        (tester) async {
+      QueuePickerSelection? selected;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () async {
+                  selected = await QueuePickerSheet.showSingle(
+                    context,
+                    initialRegion: DtekRegion.krem,
+                    kemGroups: const [],
+                  );
+                },
+                child: const Text('OpenDefault'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OpenDefault'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Київ'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('queue_item_kem_GPV1.1')), findsOneWidget);
+      expect(find.text('1.1'), findsOneWidget);
+      expect(find.text('Черги м. Києва ще не завантажено'), findsNothing);
+
+      await tester.enterText(
+          find.byKey(const ValueKey('queue_picker_kem_search')), '18.1');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('queue_item_kem_GPV18.1')));
+      await tester.pumpAndSettle();
+
+      expect(selected?.qualifiedGroup, 'kem:GPV18.1');
+    });
   });
 
   group('HomeState, HouseStatusCard & Banners region awareness', () {

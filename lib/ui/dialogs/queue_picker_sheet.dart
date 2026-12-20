@@ -129,8 +129,11 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
     final set = <String>{};
     if (region == DtekRegion.krem) {
       set.addAll(widget.kremGroups.map((g) => parseQualifiedGroup(g).group));
-    } else {
+    } else if (widget.kemGroups.isNotEmpty) {
       set.addAll(widget.kemGroups.map((g) => parseQualifiedGroup(g).group));
+    } else {
+      // Show standard Kyiv queues immediately without background network fetches.
+      set.addAll(DtekRegionConfig.kemDefaultPickerGroups);
     }
     for (final q in _selectedQualified) {
       final parsed = parseQualifiedGroup(q);
@@ -358,6 +361,7 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
     ColorScheme colors,
     bool isDark,
   ) {
+    final usingDefaultList = widget.kemGroups.isEmpty;
     final filtered = _filteredKemGroups(allKem);
     final manualCandidate = widget.showManualAddForKem
         ? _parseManualKemCandidate(_searchController.text)
@@ -369,7 +373,7 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
       mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
           child: TextField(
             key: const ValueKey('queue_picker_kem_search'),
             controller: _searchController,
@@ -391,6 +395,18 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
               ),
             ),
             onChanged: (_) => setState(() {}),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              usingDefaultList
+                  ? '${DtekRegionConfig.kem.operatorName} · графік завантажиться після вибору'
+                  : DtekRegionConfig.kem.operatorName,
+              style: TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant),
+            ),
           ),
         ),
         if (showManualRow)
@@ -417,28 +433,22 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        allKem.isEmpty
-                            ? Icons.location_city_outlined
-                            : Icons.search_off_rounded,
+                        Icons.search_off_rounded,
                         size: 36,
                         color: colors.onSurfaceVariant.withValues(alpha: 0.7),
                       ),
                       const SizedBox(height: 10),
-                      Text(
-                        allKem.isEmpty
-                            ? 'Черги м. Києва ще не завантажено'
-                            : 'Чергу не знайдено',
+                      const Text(
+                        'Чергу не знайдено',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 14,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        allKem.isEmpty
-                            ? 'Додайте адресу в Києві або введіть номер черги вище (наприклад: 18.1).'
-                            : 'Спробуйте інший номер черги.',
+                        'Спробуйте інший номер черги.',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12.5,
@@ -448,51 +458,73 @@ class _QueuePickerSheetState extends State<QueuePickerSheet> {
                     ],
                   ),
                 )
-              : ListView.separated(
-                  itemCount: filtered.length,
-                  separatorBuilder: (_, __) => Divider(
-                    height: 1,
-                    color: isDark ? Colors.white10 : Colors.black12,
+              : GridView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 100,
+                    mainAxisExtent: 44,
+                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 8,
                   ),
+                  itemCount: filtered.length,
                   itemBuilder: (context, index) {
                     final group = filtered[index];
                     final qualified = qualifyGroup(DtekRegion.kem, group);
                     final selected = _selectedQualified.contains(qualified);
-                    return ListTile(
+                    final shortLabel =
+                        group.startsWith('GPV') ? group.substring(3) : group;
+                    return Material(
                       key: ValueKey('queue_item_kem_$group'),
-                      dense: true,
-                      selected: selected,
-                      leading: Icon(
-                        widget.multiSelect
-                            ? (selected
-                                ? Icons.check_box_rounded
-                                : Icons.check_box_outline_blank_rounded)
-                            : Icons.bolt_rounded,
-                        size: 20,
-                        color: selected
-                            ? colors.primary
-                            : colors.onSurfaceVariant,
-                      ),
-                      title: Text(
-                        AppFormatters.formatGroupName(group),
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected
+                          ? colors.primaryContainer
+                          : (isDark
+                              ? Colors.white.withValues(alpha: 0.05)
+                              : colors.surfaceContainerHighest
+                                  .withValues(alpha: 0.55)),
+                      borderRadius: BorderRadius.circular(10),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => _toggleOrSelect(DtekRegion.kem, group),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: selected
+                                  ? colors.primary
+                                  : (isDark
+                                      ? Colors.white12
+                                      : colors.outlineVariant),
+                              width: selected ? 1.4 : 1,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (selected) ...[
+                                Icon(
+                                  Icons.check_rounded,
+                                  size: 14,
+                                  color: colors.onPrimaryContainer,
+                                ),
+                                const SizedBox(width: 3),
+                              ],
+                              Text(
+                                shortLabel,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: selected
+                                      ? colors.onPrimaryContainer
+                                      : colors.onSurface,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                      subtitle: Text(
-                        DtekRegionConfig.kem.displayName,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                      trailing: !widget.multiSelect && selected
-                          ? Icon(Icons.check_rounded,
-                              color: colors.primary, size: 20)
-                          : null,
-                      onTap: () => _toggleOrSelect(DtekRegion.kem, group),
                     );
                   },
                 ),
