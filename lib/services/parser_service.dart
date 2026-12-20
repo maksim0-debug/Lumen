@@ -634,7 +634,8 @@ class ParserService {
               schedules: snapshot.schedules,
               todayDate: snapshot.todayDate,
               tomorrowDate: snapshot.tomorrowDate,
-              dtekUpdatedAt: snapshot.update);
+              dtekUpdatedAt: snapshot.update,
+              region: region);
         }
         AndroidFetchDiagnostics.current?.event('snapshot_persisted', {});
       } on FormatException catch (error) {

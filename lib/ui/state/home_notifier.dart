@@ -308,7 +308,7 @@ class HomeNotifier extends Notifier<HomeState> {
         qualifiedIncoming[key] = entry.value;
       }
       if (targetRegion == DtekRegion.krem) {
-        _scheduleSyncService.applyVerifiedSchedules(result.schedules);
+        _scheduleSyncService.applyVerifiedSchedules(qualifiedIncoming);
       }
       final merged = Map<String, FullSchedule>.from(state.allSchedules)
         ..addAll(qualifiedIncoming);
@@ -972,6 +972,14 @@ class HomeNotifier extends Notifier<HomeState> {
         nextGroup != state.currentGroup) {
       await changeGroup(nextGroup, region: saved.region);
     }
+    if (ref.mounted &&
+        nextGroup.isNotEmpty &&
+        state.currentFullSchedule == null &&
+        !state.isLoading &&
+        !state.isRefreshing) {
+      unawaited(loadData(
+          silent: true, force: true, diagnosticSource: 'address_added'));
+    }
     if (initialStatus == null && ref.mounted) {
       unawaited(refreshActiveHouseStatus(forceRefresh: true));
     }
@@ -1226,6 +1234,7 @@ class HomeNotifier extends Notifier<HomeState> {
       );
       if (savedRegion != previousRegion) {
         _syncEmergencyStateForActiveRegion();
+        unawaited(refreshEmergencyStatus(region: savedRegion));
       }
     }
 
@@ -1362,8 +1371,22 @@ class HomeNotifier extends Notifier<HomeState> {
         fromCache && (!sameDay || !_hasNewerPublication(allData));
     _displayedScheduleDay = day;
     final currentIsHistory = state.isHistoryMode;
+    final incomingRegions =
+        allData.keys.map((k) => parseQualifiedGroup(k).region).toSet();
+    final mergedSchedules = (!fromCache &&
+            incomingRegions.length == 1 &&
+            state.allSchedules.keys.any(
+                (k) => parseQualifiedGroup(k).region != incomingRegions.single))
+        ? <String, FullSchedule>{
+            for (final entry in state.allSchedules.entries)
+              if (parseQualifiedGroup(entry.key).region !=
+                  incomingRegions.single)
+                entry.key: entry.value,
+            ...allData,
+          }
+        : allData;
     state = state.copyWith(
-      allSchedules: allData,
+      allSchedules: mergedSchedules,
       isCachedData: isCachedData,
       wasUpdated: !isCachedData,
       isLoading: currentIsHistory ? state.isLoading : false,

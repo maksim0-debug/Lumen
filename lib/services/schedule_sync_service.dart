@@ -141,20 +141,21 @@ class ScheduleSyncService {
   Future<Map<String, FullSchedule>> _fetchSchedules({
     bool ignoreVerificationHold = false,
   }) async {
+    Set<DtekRegion> activeRegions = const {DtekRegion.krem};
+    try {
+      activeRegions = await PreferencesHelper.resolveActiveRegions();
+    } catch (e) {
+      AppLogger.w(
+        'Could not resolve active regions; defaulting to KREM',
+        tag: 'ScheduleSync',
+        error: e.runtimeType,
+      );
+    }
+    final regionsToPoll = activeRegions.isEmpty
+        ? const [DtekRegion.krem]
+        : (activeRegions.toList()..sort((a, b) => a.index.compareTo(b.index)));
+
     if (Platform.isAndroid) {
-      Set<DtekRegion> activeRegions = const {DtekRegion.krem};
-      try {
-        activeRegions = await PreferencesHelper.resolveActiveRegions();
-      } catch (e) {
-        AppLogger.w(
-          'Could not resolve active regions; defaulting to KREM',
-          tag: 'ScheduleSync',
-          error: e.runtimeType,
-        );
-      }
-      final regionsToPoll = activeRegions.isEmpty
-          ? const [DtekRegion.krem]
-          : (activeRegions.toList()..sort((a, b) => a.index.compareTo(b.index)));
       final merged = <String, FullSchedule>{};
       Object? lastError;
       for (final region in regionsToPoll) {
@@ -194,14 +195,49 @@ class ScheduleSyncService {
       if (lastError != null) throw lastError;
     }
 
-    if (ignoreVerificationHold && _parser.isInteractiveChallengePaused()) {
-      _parser.allowNextFetchDuringVerificationHold();
+    if (regionsToPoll.length == 1 && regionsToPoll.single == DtekRegion.krem) {
+      if (ignoreVerificationHold && _parser.isInteractiveChallengePaused()) {
+        _parser.allowNextFetchDuringVerificationHold();
+      }
+      final schedules = await _parser.fetchAllSchedules();
+      if (schedules.isEmpty && _parser.isVerificationRequired) {
+        throw const DtekVerificationRequiredException();
+      }
+      return schedules;
     }
-    final schedules = await _parser.fetchAllSchedules();
-    if (schedules.isEmpty && _parser.isVerificationRequired) {
-      throw const DtekVerificationRequiredException();
+
+    final merged = <String, FullSchedule>{};
+    Object? lastError;
+    DtekVerificationRequiredException? verificationError;
+    for (final region in regionsToPoll) {
+      final parser =
+          region == DtekRegion.krem ? _parser : ParserService.forRegion(region);
+      try {
+        if (ignoreVerificationHold && parser.isInteractiveChallengePaused()) {
+          parser.allowNextFetchDuringVerificationHold();
+        }
+        final regional = await parser.fetchAllSchedules();
+        for (final entry in regional.entries) {
+          merged[qualifyGroup(region, entry.key)] = entry.value;
+        }
+      } catch (error) {
+        lastError = error;
+        AppLogger.w(
+          'Direct schedule fetch failed for ${region.id}',
+          tag: 'ScheduleSync',
+          error: error.runtimeType,
+        );
+        if (parser.isVerificationRequired && verificationError == null) {
+          verificationError = const DtekVerificationRequiredException();
+        }
+      }
     }
-    return schedules;
+    if (merged.isNotEmpty) return merged;
+    if (verificationError != null || _parser.isVerificationRequired) {
+      throw verificationError ?? const DtekVerificationRequiredException();
+    }
+    if (lastError != null) throw lastError;
+    return merged;
   }
 
   Future<void> _refreshStaleEmergencyDirectly(
