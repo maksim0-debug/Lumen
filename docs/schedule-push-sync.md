@@ -107,6 +107,18 @@ Worker remains usable through the existing parser fallback.
 Rolling back Worker code leaves journal entries intact; preserve the monitor state
 and its journal together if restoring server storage.
 
+## Multi-region Kyiv city (`kem`) contract (schema `v: 2`)
+
+Kyiv Oblast (`krem`) keeps the existing `v: 1` publication contract, Durable Object (`dtek-krem`), and topics (`lumen_schedules_v1`, `group_gpvX_Y[_v2][_tomorrow]`, `emergency_alerts`) unchanged.
+
+Kyiv city (`kem`) uses a separate Durable Object (`dtek-kem`), isolated topics (`kem_lumen_schedules_v1`, `kem_emergency_alerts`, `kem_group_<clean>_v2[_tomorrow]`), and schema `v: 2`:
+
+- `v: 2`, `region: "kem"`
+- `alerts: string[]` (alerted bare group IDs, removing the 24-bit integer ceiling)
+- `groups: Record<string, [string, string | null]>` (dynamic 1..500 queues matching `^GPV[1-9]\d{0,2}\.[1-9]\d?$`, discovered from `fact.data` or Yasno API v2)
+- Pointer-only FCM delivery on `kem_lumen_schedules_v1` (`collapse_key: "schedule_snapshot_kem"`, `snapshotSequence`, `snapshotJournal`, `region: "kem"`, no inline `snapshot`) so 60+ queues stay under FCM's 2048-byte topic cap and Cloudflare Workers Free tier's 50-subrequest limit.
+- Read endpoints accept optional `?region=krem|kem` (default `krem`; invalid region returns HTTP `400`).
+
 ## Verification
 
 ```powershell

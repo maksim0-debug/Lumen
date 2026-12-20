@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../models/dtek_region.dart';
 import '../services/app_logger.dart';
 import '../services/emergency_status_parser.dart';
 import '../services/parser_service.dart';
@@ -150,17 +151,22 @@ class _DtekWindowsVerificationBrowser extends InAppBrowser {
 /// cookies, and returns the resulting [ParserFetchResult].
 class DtekVerificationScreen extends StatefulWidget {
   final ParserService? parser;
+  final DtekRegion? region;
 
-  const DtekVerificationScreen({super.key, this.parser});
+  const DtekVerificationScreen({super.key, this.parser, this.region});
 
   static Future<ParserFetchResult?> open(
     BuildContext context, {
     ParserService? parser,
+    DtekRegion? region,
   }) =>
       Navigator.of(context).push<ParserFetchResult?>(
         MaterialPageRoute(
           fullscreenDialog: true,
-          builder: (_) => DtekVerificationScreen(parser: parser),
+          builder: (_) => DtekVerificationScreen(
+            parser: parser,
+            region: region,
+          ),
         ),
       );
 
@@ -169,8 +175,14 @@ class DtekVerificationScreen extends StatefulWidget {
 }
 
 class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
+  late final DtekRegion _region;
   late final ParserService _parser;
   final bool _useNativeWindow = !kIsWeb && Platform.isWindows;
+
+  String get _regionShortLabel =>
+      _region == DtekRegion.kem ? 'Київ' : 'Київська обл.';
+
+  String get _screenTitle => 'Перевірка безпеки ДТЕК ($_regionShortLabel)';
 
   WebViewEnvironment? _environment;
   InAppWebViewController? _embeddedController;
@@ -188,7 +200,8 @@ class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
   @override
   void initState() {
     super.initState();
-    _parser = widget.parser ?? ParserService();
+    _region = widget.region ?? widget.parser?.region ?? DtekRegion.krem;
+    _parser = widget.parser ?? ParserService.forRegion(_region);
     unawaited(_initEnvironment());
   }
 
@@ -254,7 +267,7 @@ class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
         settings: InAppBrowserClassSettings(
           browserSettings: InAppBrowserSettings(
             windowType: WindowType.WINDOW,
-            toolbarTopFixedTitle: 'Lumen — Перевірка безпеки ДТЕК',
+            toolbarTopFixedTitle: 'Lumen — $_screenTitle',
             windowAlphaValue: 1.0,
           ),
           webViewSettings: InAppWebViewSettings(
@@ -399,7 +412,7 @@ class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('Перевірка безпеки ДТЕК'),
+          title: Text(_screenTitle),
           leading: IconButton(
             icon: const Icon(Icons.close_rounded),
             tooltip: 'Закрити',
@@ -436,8 +449,8 @@ class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
               const SizedBox(height: 16),
               Text(
                 _windowsBrowserReady
-                    ? 'Вікно перевірки ДТЕК відкрито'
-                    : 'Відкриваємо вікно перевірки ДТЕК...',
+                    ? 'Вікно перевірки ДТЕК ($_regionShortLabel) відкрито'
+                    : 'Відкриваємо вікно перевірки ДТЕК ($_regionShortLabel)...',
                 textAlign: TextAlign.center,
                 style: Theme.of(context).textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.bold,
@@ -521,7 +534,7 @@ class _DtekVerificationScreenState extends State<DtekVerificationScreen> {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Пройдіть перевірку «Я людина» на сторінці ДТЕК. '
+                  'Пройдіть перевірку «Я людина» на сторінці ${DtekRegionConfig.forRegion(_region).operatorName}. '
                   'Щойно графік завантажиться, Lumen автоматично збереже дані й закриє це вікно.',
                   style: TextStyle(
                     fontSize: 12.5,

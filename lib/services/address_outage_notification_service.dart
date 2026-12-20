@@ -5,6 +5,7 @@ import 'android_outage_notifications.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/address_models.dart';
+import '../models/dtek_region.dart';
 import 'address_storage_service.dart';
 import 'app_logger.dart';
 import 'dtek_address_service.dart';
@@ -22,7 +23,7 @@ class AddressOutageNotificationService {
 
   AddressOutageNotificationService._internal()
       : _storage = AddressStorageService(),
-        _addressService = DtekAddressService(),
+        _addressService = null,
         _show = null,
         _isGloballyEnabled = _defaultGlobalEnabled,
         _now = ScheduleClock.now;
@@ -47,9 +48,10 @@ class AddressOutageNotificationService {
   /// Dedicated notification ID range isolated from schedule reminders (0..1199999)
   /// and group immediate notifications (9000000..9000013).
   static const int houseNotificationBaseId = 9100000;
+  static const int kemHouseNotificationBaseId = 19200000;
 
   final AddressStorageService _storage;
-  final DtekAddressService _addressService;
+  final DtekAddressService? _addressService;
   final Future<void> Function({
     required int id,
     required String title,
@@ -81,13 +83,17 @@ class AddressOutageNotificationService {
         rethrowOnError: true,
       );
 
-  static int notificationIdForAddress(String addressId) {
+  static int notificationIdForAddress(String addressId,
+      {DtekRegion region = DtekRegion.krem}) {
     var hash = 0x811c9dc5;
     for (final unit in addressId.codeUnits) {
       hash ^= unit;
       hash = (hash * 0x01000193) & 0x7fffffff;
     }
-    return houseNotificationBaseId + (hash % 50000);
+    final base = region == DtekRegion.kem
+        ? kemHouseNotificationBaseId
+        : houseNotificationBaseId;
+    return base + (hash % 50000);
   }
 
   /// Checks all saved addresses with `notifyOutages == true` (deduplicating street
@@ -112,7 +118,7 @@ class AddressOutageNotificationService {
     final byStreet = <String, List<SavedAddress>>{};
     for (final address in addresses) {
       final key =
-          '${address.city.trim().toLowerCase()}|${address.street.trim().toLowerCase()}';
+          '${address.region.id}|${address.city.trim().toLowerCase()}|${address.street.trim().toLowerCase()}';
       byStreet.putIfAbsent(key, () => []).add(address);
     }
 
@@ -120,7 +126,9 @@ class AddressOutageNotificationService {
     for (final group in byStreet.values) {
       final sample = group.first;
       try {
-        final streetMap = await _addressService.fetchHousesForStreet(
+        final service =
+            _addressService ?? DtekAddressService.forRegion(sample.region);
+        final streetMap = await service.fetchHousesForStreet(
           city: sample.city,
           street: sample.street,
           forceRefresh: forceRefresh,
@@ -157,13 +165,19 @@ class AddressOutageNotificationService {
     if (Platform.isAndroid &&
         _show == null &&
         current.isFreshAt(_now().millisecondsSinceEpoch)) {
+      final qualifiedGroups = (current.groups.isEmpty
+              ? address.groups
+              : current.groups)
+          .map((g) => qualifyGroup(address.region, g))
+          .toList();
       await AndroidOutageNotifications.addressScope(address.id,
+          region: address.region,
           observed: current.fetchedAt,
           until: current.kind.suspendsSchedule && address.notifyOutages
               ? current.fetchedAt + HouseOutageStatus.freshness.inMilliseconds
               : null,
           label: address.displayTitle,
-          groups: current.groups.isEmpty ? address.groups : current.groups);
+          groups: qualifiedGroups);
     }
 
     if (!address.notifyOutages || !await _isGloballyEnabled()) {
@@ -191,8 +205,9 @@ class AddressOutageNotificationService {
           current.outageFingerprint == lastNotifiedFingerprint &&
           current.fetchedAt > 0) {
         await AndroidOutageNotifications.extendVisible(
-            notificationIdForAddress(address.id),
-            AndroidOutageNotifications.houseTag(address.id),
+            notificationIdForAddress(address.id, region: address.region),
+            AndroidOutageNotifications.houseTag(address.id,
+                region: address.region),
             current.fetchedAt + HouseOutageStatus.freshness.inMilliseconds,
             fingerprint: current.outageFingerprint);
       }
@@ -220,8 +235,10 @@ class AddressOutageNotificationService {
         }
         await AndroidOutageNotifications.info(
             kind: 'house',
-            id: notificationIdForAddress(address.id),
-            tag: AndroidOutageNotifications.houseTag(address.id),
+            id: notificationIdForAddress(address.id, region: address.region),
+            tag: AndroidOutageNotifications.houseTag(address.id,
+                region: address.region),
+            region: address.region.id,
             title: payload.title,
             body: payload.body,
             version: current.fetchedAt,
@@ -231,7 +248,7 @@ class AddressOutageNotificationService {
                 : null);
       } else {
         await (_show ?? _defaultShowNotification)(
-          id: notificationIdForAddress(address.id),
+          id: notificationIdForAddress(address.id, region: address.region),
           title: payload.title,
           body: payload.body,
         ).timeout(const Duration(seconds: 10));

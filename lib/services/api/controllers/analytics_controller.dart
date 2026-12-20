@@ -19,7 +19,8 @@ class AnalyticsController {
 
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
       final mode = ApiHelpers.resolveMode(request);
@@ -27,11 +28,12 @@ class AnalyticsController {
       final stats = await _analyticsService.getOutageStatsForPeriod(
         days,
         mode: mode,
-        groupKey: group,
+        groupKey: resolution.qualifiedGroup,
       );
 
       final data = {
         'period_days': days,
+        'region': resolution.region.id,
         'group': group,
         'mode': mode.name,
         'total_outage_minutes': stats.totalMinutes,
@@ -60,17 +62,19 @@ class AnalyticsController {
 
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
 
-      final score =
-          await _analyticsService.getAccuracyScoreForPeriod(days, group);
+      final score = await _analyticsService.getAccuracyScoreForPeriod(
+          days, resolution.qualifiedGroup);
 
       final hasValidScore = score >= 0;
 
       final data = {
         'period_days': days,
+        'region': resolution.region.id,
         'group': group,
         'has_data': hasValidScore,
         'accuracy_score': hasValidScore ? score : null,
@@ -96,20 +100,22 @@ class AnalyticsController {
 
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
 
       final lag = await _analyticsService.getSwitchLag(
         0,
         days - 1,
-        group,
+        resolution.qualifiedGroup,
       );
 
       final hasSamples = lag.sampleCount > 0;
 
       final data = {
         'period_days': days,
+        'region': resolution.region.id,
         'group': group,
         'sample_count': lag.sampleCount,
         'has_data': hasSamples,
@@ -148,17 +154,19 @@ class AnalyticsController {
     try {
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
       final mode = ApiHelpers.resolveMode(request);
 
       final records = await _analyticsService.getRecords(
         mode: mode,
-        groupKey: group,
+        groupKey: resolution.qualifiedGroup,
       );
 
       final data = {
+        'region': resolution.region.id,
         'group': group,
         'mode': mode.name,
         'longest_outage': records.longestOutage != null

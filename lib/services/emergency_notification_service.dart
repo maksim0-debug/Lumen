@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'android_outage_notifications.dart';
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import 'app_logger.dart';
 import 'emergency_status_service.dart';
@@ -8,11 +9,13 @@ import 'preferences_helper.dart';
 
 class EmergencyNotificationService {
   final EmergencyStatusService statusService;
+  final DtekRegion region;
   final Future<void> Function(bool active)? _show;
   final Future<bool> Function() _enabled;
 
   EmergencyNotificationService(
       {EmergencyStatusService? statusService,
+      this.region = DtekRegion.krem,
       Future<void> Function(bool)? show,
       Future<bool> Function()? enabled})
       : statusService = statusService ?? EmergencyStatusService(),
@@ -27,22 +30,29 @@ class EmergencyNotificationService {
   }
 
   static Future<void> _showNotification(EmergencyStatus status) async {
+    final targetRegion = status.region;
+    final scope = targetRegion == DtekRegion.kem ? ' у Києві' : '';
     final active = status.active!;
     final isPossible = status.isPossible;
     final title = active
-        ? (isPossible ? 'Можливі екстрені відключення' : 'Екстрені відключення')
-        : 'Екстрені відключення скасовано';
+        ? (isPossible
+            ? 'Можливі екстрені відключення$scope'
+            : 'Екстрені відключення$scope')
+        : 'Екстрені відключення скасовано$scope';
     final body = active
         ? (isPossible
-            ? 'ДТЕК повідомляє про можливі або локальні відключення. Перевірте повідомлення ДТЕК.'
-            : 'ДТЕК повідомляє про екстрені відключення. Можливі відхилення від графіків.')
-        : 'ДТЕК повідомляє про скасування екстрених відключень.';
+            ? 'ДТЕК повідомляє про можливі або локальні відключення$scope. Перевірте повідомлення ДТЕК.'
+            : 'ДТЕК повідомляє про екстрені відключення$scope. Можливі відхилення від графіків.')
+        : 'ДТЕК повідомляє про скасування екстрених відключень$scope.';
+    final notificationId =
+        NotificationService.emergencyNotificationIdFor(targetRegion);
     if (Platform.isAndroid) {
       await NotificationService().prepareAndroidCards();
       return AndroidOutageNotifications.info(
           kind: 'emergency',
-          id: NotificationService.emergencyNotificationId,
-          tag: AndroidOutageNotifications.emergencyTag,
+          id: notificationId,
+          tag: AndroidOutageNotifications.emergencyTagFor(targetRegion),
+          region: targetRegion.id,
           title: title,
           body: body,
           version: status.changedAt,
@@ -54,7 +64,7 @@ class EmergencyNotificationService {
     return NotificationService().showImmediate(
       title,
       body,
-      notificationId: NotificationService.emergencyNotificationId,
+      notificationId: notificationId,
       rethrowOnError: true,
     );
   }
@@ -77,8 +87,12 @@ class EmergencyNotificationService {
     return true;
   }
 
-  Future<void> notifyLatest({bool rethrowOnError = false}) async =>
-      notifyStatus(await statusService.read(), rethrowOnError: rethrowOnError);
+  Future<void> notifyLatest(
+          {bool rethrowOnError = false, DtekRegion? region}) async =>
+      notifyStatus(
+        await statusService.read(region: region ?? this.region),
+        rethrowOnError: rethrowOnError,
+      );
 
   Future<void> notifyStatus(EmergencyStatus status,
       {bool rethrowOnError = false}) async {
@@ -91,13 +105,14 @@ class EmergencyNotificationService {
       await statusService.deliverNotification(status,
           () => _show?.call(status.active!) ?? _showNotification(status));
       if (Platform.isAndroid && status.active == true) {
+        final targetRegion = status.region;
         await AndroidOutageNotifications.extendVisible(
-            NotificationService.emergencyNotificationId,
-            AndroidOutageNotifications.emergencyTag,
+            NotificationService.emergencyNotificationIdFor(targetRegion),
+            AndroidOutageNotifications.emergencyTagFor(targetRegion),
             status.observedAt + EmergencyStatus.freshness.inMilliseconds,
             version: status.changedAt);
       }
-      final latest = await statusService.read();
+      final latest = await statusService.read(region: status.region);
       if (latest.changedAt > status.changedAt) {
         await notifyStatus(latest, rethrowOnError: rethrowOnError);
       }

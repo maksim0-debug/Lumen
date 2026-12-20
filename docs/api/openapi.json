@@ -18,12 +18,22 @@
         "description": "Returns current real power state, today's schedule, and countdown timer in a single unified payload.",
         "parameters": [
           {
+            "name": "region",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["krem", "kem"],
+              "default": "krem"
+            },
+            "description": "DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)"
+          },
+          {
             "name": "group",
             "in": "query",
             "schema": {
               "type": "string"
             },
-            "description": "GPV group key (e.g. GPV2.1)"
+            "description": "GPV group key (e.g. GPV2.1 or kem:GPV18.1)"
           }
         ],
         "responses": {
@@ -32,6 +42,31 @@
           },
           "400": {
             "description": "Invalid group provided"
+          }
+        }
+      }
+    },
+    "/emergency": {
+      "get": {
+        "summary": "Current DTEK emergency outage status",
+        "description": "Returns current DTEK emergency status for the selected region plus per-region objects under regions.krem and regions.kem.",
+        "parameters": [
+          {
+            "name": "region",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["krem", "kem"],
+              "default": "krem"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid region provided"
           }
         }
       }
@@ -239,12 +274,22 @@
         "summary": "Today's outage schedule",
         "parameters": [
           {
+            "name": "region",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["krem", "kem"],
+              "default": "krem"
+            },
+            "description": "DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)"
+          },
+          {
             "name": "group",
             "in": "query",
             "schema": {
               "type": "string"
             },
-            "description": "GPV group key (e.g. GPV2.1)"
+            "description": "GPV group key (e.g. GPV2.1 or kem:GPV18.1)"
           }
         ],
         "responses": {
@@ -262,12 +307,22 @@
         "summary": "Tomorrow's outage schedule",
         "parameters": [
           {
+            "name": "region",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["krem", "kem"],
+              "default": "krem"
+            },
+            "description": "DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)"
+          },
+          {
             "name": "group",
             "in": "query",
             "schema": {
               "type": "string"
             },
-            "description": "GPV group key (e.g. GPV2.1)"
+            "description": "GPV group key (e.g. GPV2.1 or kem:GPV18.1)"
           }
         ],
         "responses": {
@@ -328,10 +383,24 @@
     },
     "/schedule/groups": {
       "get": {
-        "summary": "Overview of all 12 GPV groups",
+        "summary": "Overview of GPV groups for a region (12 for krem, dynamic cached set for kem)",
+        "parameters": [
+          {
+            "name": "region",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["krem", "kem"],
+              "default": "krem"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "400": {
+            "description": "Invalid region provided"
           }
         }
       }

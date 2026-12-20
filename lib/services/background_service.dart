@@ -14,6 +14,7 @@ import 'schedule_ingestion_service.dart';
 import 'worker_schedule_service.dart';
 import 'emergency_notification_service.dart';
 import 'emergency_status_service.dart';
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 
 const String taskUpdateSchedule = 'taskUpdateSchedule';
@@ -36,26 +37,59 @@ Future<void> enqueueScheduleRefresh() =>
         constraints: Constraints(networkType: NetworkType.connected));
 
 Future<Map<String, FullSchedule>> _fetchBackgroundSchedules() async {
-  try {
-    final schedules = await WorkerScheduleService().fetch();
-    AndroidFetchDiagnostics.current?.event('worker_source', {
-      'source': 'worker_schedule_service',
-    });
-    return schedules;
-  } catch (error) {
-    AppLogger.w('Worker unavailable; using direct schedule parser',
-        tag: 'Background', error: error.runtimeType);
-    AndroidFetchDiagnostics.current?.event('worker_source_fallback', {
-      'reason': error.runtimeType.toString(),
-    });
+  final activeRegions = await PreferencesHelper.resolveActiveRegions();
+  final orderedRegions = activeRegions.isEmpty
+      ? const [DtekRegion.krem]
+      : (activeRegions.toList()..sort((a, b) => a.index.compareTo(b.index)));
+  final merged = <String, FullSchedule>{};
+
+  for (final region in orderedRegions) {
     try {
-      return await ParserService.background().fetchAllSchedules();
-    } finally {
-      // A status-only page still deserves delivery after the parser has
-      // accepted its result and released its transport deadline/resources.
-      await EmergencyNotificationService().notifyLatest();
+      final regional = await WorkerScheduleService(region: region).fetch();
+      for (final entry in regional.entries) {
+        merged[qualifyGroup(region, entry.key)] = entry.value;
+      }
+      AndroidFetchDiagnostics.current?.event('worker_source', {
+        'source': 'worker_schedule_service',
+        'region': region.id,
+      });
+    } catch (error) {
+      AppLogger.w(
+          'Worker unavailable for ${region.id}; using direct schedule parser',
+          tag: 'Background',
+          error: error.runtimeType);
+      AndroidFetchDiagnostics.current?.event('worker_source_fallback', {
+        'reason': error.runtimeType.toString(),
+        'region': region.id,
+      });
+      try {
+        final regional =
+            await ParserService.backgroundForRegion(region).fetchAllSchedules();
+        for (final entry in regional.entries) {
+          merged[qualifyGroup(region, entry.key)] = entry.value;
+        }
+      } catch (parserError) {
+        AppLogger.w(
+            'Direct parser unavailable for ${region.id}: ${parserError.runtimeType}',
+            tag: 'Background');
+      } finally {
+        // A status-only page still deserves delivery after the parser has
+        // accepted its result and released its transport deadline/resources.
+        try {
+          final status = await EmergencyStatusService().read(region: region);
+          if (status.active != null &&
+              status.isFreshAt(DateTime.now().millisecondsSinceEpoch)) {
+            await EmergencyNotificationService().notifyStatus(status);
+          }
+        } catch (error) {
+          AppLogger.w(
+              'Emergency notification check deferred for ${region.id}: ${error.runtimeType}',
+              tag: 'Background');
+        }
+      }
     }
   }
+  return merged;
 }
 
 /// A successful source refresh completes the network job. Failed local effects
@@ -211,20 +245,32 @@ Future<void> applyBackgroundSchedules(
   }
 
   // Complete independent refreshes before reporting failure to Workmanager.
-  await attempt('widget refresh',
-      () => (widgets ?? WidgetService()).updateWidget(schedules));
+  await attempt('widget refresh', () async {
+    final prefs = await PreferencesHelper.getSafeInstance();
+    final prioritized = PreferencesHelper.getActiveNotificationGroups(prefs).toSet();
+    await (widgets ?? WidgetService())
+        .updateWidget(schedules, prioritizedGroups: prioritized);
+  });
   await attempt(
       'change notifications',
       () => (changes ?? ScheduleChangeNotificationService())
           .observeSchedules(schedules));
   await attempt('emergency notifications', () async {
     final statusService = emergencyStatus ?? EmergencyStatusService();
-    final status = await statusService.read();
-    if (status.active != null &&
-        status.isFreshAt(DateTime.now().millisecondsSinceEpoch)) {
-      final notifier = emergencyNotifications ??
-          EmergencyNotificationService(statusService: statusService);
-      await notifier.notifyStatus(status, rethrowOnError: true);
+    final notifier = emergencyNotifications ??
+        EmergencyNotificationService(statusService: statusService);
+    final scheduleRegions = <DtekRegion>{
+      for (final key in schedules.keys) parseQualifiedGroup(key).region,
+    };
+    if (scheduleRegions.isEmpty) {
+      scheduleRegions.add(DtekRegion.krem);
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    for (final region in scheduleRegions) {
+      final status = await statusService.read(region: region);
+      if (status.active != null && status.isFreshAt(nowMs)) {
+        await notifier.notifyStatus(status, rethrowOnError: true);
+      }
     }
   });
   await attempt('reminder initialization', () async {
@@ -232,14 +278,14 @@ Future<void> applyBackgroundSchedules(
     await prefs.reload();
     final notifier = notifications ?? NotificationService();
     await notifier.init(requestPermissions: false);
-    var first = true;
+    final clearedRegions = <DtekRegion>{};
     for (final group in PreferencesHelper.getActiveNotificationGroups(prefs)) {
       final schedule = schedules[group];
       if (schedule == null) continue;
-      final cancelExisting = first;
-      // A partially failed first group must not cause later groups to clear
-      // reminders a second time in the same pass.
-      first = false;
+      final region = parseQualifiedGroup(group).region;
+      // Clear each region independently so omitting/failing one region never
+      // wipes the other region's reminders, and clear each region at most once.
+      final cancelExisting = clearedRegions.add(region);
       await attempt(
           'reminders for $group',
           () => notifier.scheduleNotificationsForToday(schedule,

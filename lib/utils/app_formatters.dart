@@ -1,3 +1,5 @@
+import '../models/dtek_region.dart';
+
 /// Утилітарні функції форматування часу, тривалості, дат та тексту.
 class AppFormatters {
   /// Форматування хвилин від початку дня у рядок виду "HH:mm".
@@ -49,8 +51,27 @@ class AppFormatters {
     final trimmed = groupKey.trim();
     if (trimmed.isEmpty) return "";
     if (trimmed.startsWith("Група")) return trimmed;
-    final clean = trimmed.replaceFirst('GPV', '').trim();
+    final bare = parseQualifiedGroup(trimmed).group;
+    final clean = bare.replaceFirst('GPV', '').trim();
     return clean.isNotEmpty ? "Група $clean" : trimmed;
+  }
+
+  /// Formats a group identifier with its concise region badge (e.g. "Київ · 18.1" or "Обл. · Група 2.1").
+  static String formatGroupBadge(
+    String groupKey, {
+    DtekRegion? region,
+    bool short = false,
+  }) {
+    final trimmed = groupKey.trim();
+    if (trimmed.isEmpty) return '';
+    final parsed = parseQualifiedGroup(trimmed);
+    final effectiveRegion = region ?? parsed.region;
+    final config = DtekRegionConfig.forRegion(effectiveRegion);
+    final bare = parsed.group.replaceFirst('GPV', '').trim();
+    final label = short
+        ? (bare.isNotEmpty ? bare : parsed.group)
+        : formatGroupName(parsed.group);
+    return '${config.shortBadge} · $label';
   }
 
   /// Грамотне відмінювання українською: 1 версія, 2 версії, 5 версій.

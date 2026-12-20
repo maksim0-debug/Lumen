@@ -3,7 +3,8 @@
  * Does not require external npm dependencies or heavy libraries.
  */
 
-import { fitsTopicPayload, SNAPSHOT_TOPIC, validateCompactSnapshot } from './snapshot';
+import { getRegionConfig, isValidGroupId, type RegionId } from './region';
+import { fitsTopicPayload, validateAnyCompactSnapshot, type AnyCompactSnapshot } from './snapshot';
 
 export interface ServiceAccount {
   project_id: string;
@@ -15,13 +16,20 @@ export const DIAGNOSTIC_CLIENT_TOPIC = 'lumen_diagnostics_v1';
 
 /**
  * Normalizes outage group name into valid FCM topic name.
- * Example: ('GPV1.1', 'today') -> 'group_gpv1_1'
- * Example: ('GPV1.1', 'tomorrow') -> 'group_gpv1_1_tomorrow'
+ * Example (krem): ('GPV1.1', 'today') -> 'group_gpv1_1'
+ * Example (krem): ('GPV1.1', 'tomorrow') -> 'group_gpv1_1_tomorrow'
+ * Example (kem):  ('GPV18.1', 'today', true, 'kem') -> 'kem_group_gpv18_1_v2'
  */
-export function groupToTopic(group: string, dayType: 'today' | 'tomorrow' = 'today', versioned = false): string {
+export function groupToTopic(
+  group: string,
+  dayType: 'today' | 'tomorrow' = 'today',
+  versioned = false,
+  region: RegionId = 'krem',
+): string {
   const clean = group.replace(/\./g, '_').replace(/-/g, '_').toLowerCase();
   const suffix = dayType === 'tomorrow' ? '_tomorrow' : '';
-  return `group_${clean}${versioned ? '_v2' : ''}${suffix}`;
+  const prefix = getRegionConfig(region).topicPrefix;
+  return `${prefix}group_${clean}${versioned ? '_v2' : ''}${suffix}`;
 }
 
 /**
@@ -194,11 +202,18 @@ async function requestAccessToken(serviceAccount: ServiceAccount, account: strin
   return data.access_token;
 }
 
+export interface SnapshotReference {
+  journalId: string;
+  sequence: number;
+}
+
 export interface FcmMessageOptions {
   topic: string;
   title: string;
   body: string;
   group: string;
+  region?: RegionId;
+  collapseKey?: string;
   changeType?: string;
   scheduleHash?: string;
   outageMinutes?: number;
@@ -213,7 +228,8 @@ export interface FcmMessageOptions {
   observedAt?: number;
   expiresAt?: number;
   testAudience?: 'group' | 'emergency';
-  snapshot?: import('./snapshot').CompactSnapshot;
+  snapshot?: AnyCompactSnapshot;
+  snapshotRef?: SnapshotReference;
   snapshotTestTopic?: string;
 }
 
@@ -225,21 +241,29 @@ interface DeliveryResult {
   deliveredModes?: Array<'legacy' | 'client'>;
 }
 
+function isLegacyKremTopic(topic: string): boolean {
+  return topic === 'lumen_schedules_v1' || topic === 'emergency_alerts' || topic.startsWith('group_gpv');
+}
+
 /** Keep old clients working while new clients arbitrate display locally. */
 export async function sendFcmTopicNotification(
   serviceAccount: ServiceAccount, options: FcmMessageOptions,
 ): Promise<DeliveryResult> {
+  const region: RegionId = options.region ?? 'krem';
   const schedule = ['schedule_updated', 'tomorrow_schedule_updated', 'tomorrow_published'].includes(options.changeType ?? '');
   if (!schedule) return sendFcmMessage(serviceAccount, options);
-  const sourceVersion = options.sourceVersion ?? Number(options.eventId?.split(':')[2]);
+  const sourceVersion = options.sourceVersion ?? Number(options.eventId?.split(':')[region === 'kem' ? 3 : 2]);
+  const expectedPrefix = getRegionConfig(region).eventPrefix;
+  const expectedEventId = `${expectedPrefix}${options.group}:${options.targetDate}:${sourceVersion}:${options.scheduleHash}`;
+  const validGroup = region === 'kem' ? isValidGroupId(options.group) : /^GPV[1-6]\.[12]$/.test(options.group);
   if (!Number.isSafeInteger(sourceVersion) || sourceVersion <= 0 ||
-      !/^GPV[1-6]\.[12]$/.test(options.group) || !/^[0-4]{24}$/.test(options.scheduleHash ?? '') ||
+      !validGroup || !/^[0-4]{24}$/.test(options.scheduleHash ?? '') ||
       !/^\d{4}-\d{2}-\d{2}$/.test(options.targetDate ?? '') ||
-      options.eventId !== `${options.group}:${options.targetDate}:${sourceVersion}:${options.scheduleHash}`) {
+      options.eventId !== expectedEventId) {
     return { success: false, error: 'Invalid schedule event', retryable: false };
   }
   if (options.snapshot) {
-    try { validateCompactSnapshot(options.snapshot); }
+    try { validateAnyCompactSnapshot(options.snapshot); }
     catch { return { success: false, error: 'Invalid compact snapshot', retryable: false }; }
     if (options.snapshot.sourceVersion !== sourceVersion ||
         options.snapshot[options.dayType === 'tomorrow' ? 'tomorrowDate' : 'todayDate'] !== options.targetDate ||
@@ -248,9 +272,10 @@ export async function sendFcmTopicNotification(
     }
   }
   const deliveredModes = [...(options.deliveredModes ?? [])];
-  const missing = (['legacy', 'client'] as const).filter(mode => !deliveredModes.includes(mode));
+  const audiences: ReadonlyArray<'legacy' | 'client'> = region === 'kem' ? ['client'] : ['legacy', 'client'];
+  const missing = audiences.filter(mode => !deliveredModes.includes(mode));
   const results = await Promise.all(missing.map(async mode => ({ mode, result: await sendFcmMessage(
-    serviceAccount, { ...options, sourceVersion }, mode === 'client') })));
+    serviceAccount, { ...options, region, sourceVersion }, mode === 'client') })));
   for (const { mode, result } of results) if (result.success) deliveredModes.push(mode);
   const failed = results.filter(({ result }) => !result.success);
   return failed.length ? { success: false, deliveredModes,
@@ -265,6 +290,11 @@ async function sendFcmMessage(
   clientSchedule = false,
 ): Promise<DeliveryResult> {
   try {
+    const region: RegionId = options.region ?? 'krem';
+    const regionConfig = getRegionConfig(region);
+    if (region === 'kem' && isLegacyKremTopic(options.topic)) {
+      return { success: false, error: 'Refused to target legacy KREM topic for KEM event', retryable: false };
+    }
     const emergency = options.changeType === 'emergency_alert';
     const diagnostic = options.changeType === 'test';
     const snapshotSync = options.changeType === 'schedule_snapshot';
@@ -274,10 +304,17 @@ async function sendFcmMessage(
     }
     const dataOnly = emergency || diagnostic || clientSchedule || snapshotSync;
     if (options.snapshot) {
-      try { validateCompactSnapshot(options.snapshot); }
+      try { validateAnyCompactSnapshot(options.snapshot); }
       catch { return { success: false, error: 'Invalid compact snapshot', retryable: false }; }
     }
-    if (snapshotSync && (!options.snapshot || options.topic !== SNAPSHOT_TOPIC)) {
+    const hasSnapshotRef = Boolean(
+      options.snapshotRef &&
+      typeof options.snapshotRef.journalId === 'string' &&
+      /^[a-zA-Z0-9-]{1,64}$/.test(options.snapshotRef.journalId) &&
+      Number.isSafeInteger(options.snapshotRef.sequence) &&
+      options.snapshotRef.sequence >= 1,
+    );
+    if (snapshotSync && ((!options.snapshot && !hasSnapshotRef) || options.topic !== regionConfig.snapshotTopic)) {
       return { success: false, error: 'Invalid snapshot sync', retryable: false };
     }
     if (diagnostic && !['group', 'emergency'].includes(options.testAudience ?? '')) {
@@ -299,6 +336,14 @@ async function sendFcmMessage(
     if (ttl <= 0) return { success: false, error: 'Emergency event expired', retryable: false };
     const accessToken = await getGoogleAccessToken(serviceAccount);
     const url = `https://fcm.googleapis.com/v1/projects/${serviceAccount.project_id}/messages:send`;
+    const collapseKey = options.collapseKey ?? (
+      snapshotSync ? regionConfig.snapshotCollapseKey
+        : emergency ? regionConfig.emergencyCollapseKey
+        : undefined
+    );
+    const groupDiagnosticCondition = region === 'kem'
+      ? `'${groupToTopic(options.group, options.dayType, true, 'kem')}' in topics`
+      : `('${options.topic}' in topics || '${groupToTopic(options.group, options.dayType, true, 'krem')}' in topics)`;
 
     const payload = {
       message: {
@@ -306,9 +351,13 @@ async function sendFcmMessage(
         // effects. Retain the real channel subscription as part of the check.
         ...(diagnostic ? {
           condition: `${options.testAudience === 'group'
-            ? `('${options.topic}' in topics || '${groupToTopic(options.group, options.dayType, true)}' in topics)`
+            ? groupDiagnosticCondition
             : `'${options.topic}' in topics`} && '${DIAGNOSTIC_CLIENT_TOPIC}' in topics`,
-        } : { topic: options.snapshotTestTopic ?? (clientSchedule ? groupToTopic(options.group, options.dayType, true) : options.topic) }),
+        } : {
+          topic: options.snapshotTestTopic ?? (clientSchedule
+            ? groupToTopic(options.group, options.dayType, true, region)
+            : options.topic),
+        }),
         ...(!dataOnly ? { notification: {
           title: options.title,
           body: options.body,
@@ -319,6 +368,7 @@ async function sendFcmMessage(
           click_action: 'FLUTTER_NOTIFICATION_CLICK',
           timestamp: Date.now().toString(),
           eventId: options.eventId ?? '',
+          ...(region !== 'krem' ? { region } : {}),
           ...(!diagnostic ? {
             scheduleHash: options.scheduleHash ?? '',
             outageMinutes: options.outageMinutes !== undefined ? String(options.outageMinutes) : '',
@@ -343,7 +393,7 @@ async function sendFcmMessage(
         android: {
           priority: snapshotSync && !options.snapshotTestTopic ? 'NORMAL' : 'HIGH',
           ttl: `${ttl}s`,
-          ...(dataOnly ? (snapshotSync ? { collapse_key: 'schedule_snapshot' } : emergency ? { collapse_key: 'emergency_status' } : {}) : { notification: {
+          ...(dataOnly ? (collapseKey ? { collapse_key: collapseKey } : {}) : { notification: {
             // Re-delivery after an uncertain acknowledgement replaces the same system notification.
             ...(options.eventId ? { tag: options.eventId } : {}),
             channel_id: 'schedule_channel',
@@ -360,15 +410,27 @@ async function sendFcmMessage(
       },
     };
 
-    // Legacy clients keep their original payload. Updated clients can consume
-    // a frozen full publication without contacting DTEK.
-    if ((clientSchedule || snapshotSync) && options.snapshot) {
+    // Legacy KREM clients keep their original payload. KEM snapshot syncs are
+    // pointer-only so 60+ groups never exceed FCM's 2048-byte topic cap.
+    if ((clientSchedule || snapshotSync) && (options.snapshot || hasSnapshotRef)) {
       const data: Record<string, string> = payload.message.data;
-      data.snapshot = JSON.stringify(options.snapshot);
-      if (!fitsTopicPayload(data)) {
-        delete data.snapshot;
-        data.snapshotSequence = String(options.snapshot.sequence);
-        data.snapshotJournal = options.snapshot.journalId;
+      const pointerOnly = region === 'kem' && snapshotSync;
+      const ref = options.snapshotRef ?? (options.snapshot
+        ? { journalId: options.snapshot.journalId, sequence: options.snapshot.sequence }
+        : undefined);
+      if (pointerOnly && ref) {
+        data.snapshotSequence = String(ref.sequence);
+        data.snapshotJournal = ref.journalId;
+      } else if (options.snapshot) {
+        data.snapshot = JSON.stringify(options.snapshot);
+        if (!fitsTopicPayload(data) && ref) {
+          delete data.snapshot;
+          data.snapshotSequence = String(ref.sequence);
+          data.snapshotJournal = ref.journalId;
+        }
+      } else if (ref) {
+        data.snapshotSequence = String(ref.sequence);
+        data.snapshotJournal = ref.journalId;
       }
     }
     if (!fitsTopicPayload(payload.message.data) && emergency) {

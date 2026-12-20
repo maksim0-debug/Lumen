@@ -7,6 +7,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'parser_transport_policy.dart';
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import 'emergency_status_parser.dart';
 import 'emergency_status_service.dart';
@@ -119,25 +120,42 @@ class ParserSession {
 }
 
 class ParserService {
-  static final ParserSession _sharedSession = ParserSession();
+  static final Map<DtekRegion, ParserSession> _sessions = {};
+  static ParserSession _sessionFor(DtekRegion region) =>
+      _sessions.putIfAbsent(region, ParserSession.new);
 
-  static final ParserService _instance = ParserService._internal();
+  static final Map<DtekRegion, ParserService> _instances = {};
+  static final Map<DtekRegion, ParserService> _backgroundInstances = {};
 
-  factory ParserService() => _instance;
+  factory ParserService() => ParserService.forRegion(DtekRegion.krem);
 
-  static final ParserService _backgroundInstance =
-      ParserService._internal(policy: ParserFetchPolicy.background);
+  factory ParserService.background() =>
+      ParserService.backgroundForRegion(DtekRegion.krem);
 
-  factory ParserService.background() => _backgroundInstance;
+  factory ParserService.forRegion(DtekRegion region) =>
+      _instances.putIfAbsent(
+        region,
+        () => ParserService._internal(region: region),
+      );
 
-  ParserService._internal(
-      {ParserFetchPolicy policy = const ParserFetchPolicy()})
-      : _policy = policy,
-        _target = Uri.parse(_url),
+  factory ParserService.backgroundForRegion(DtekRegion region) =>
+      _backgroundInstances.putIfAbsent(
+        region,
+        () => ParserService._internal(
+          region: region,
+          policy: ParserFetchPolicy.background,
+        ),
+      );
+
+  ParserService._internal({
+    this.region = DtekRegion.krem,
+    ParserFetchPolicy policy = const ParserFetchPolicy(),
+  })  : _policy = policy,
+        _target = DtekRegionConfig.forRegion(region).shutdownsUri,
         _windows = Platform.isWindows,
         _httpClientFactory = HttpClient.new,
         _environmentFactory = null,
-        _session = _sharedSession,
+        _session = _sessionFor(region),
         _coordinator = Platform.isAndroid
             ? AndroidFetchCoordinator(() => HistoryService().database)
             : null,
@@ -146,6 +164,7 @@ class ParserService {
 
   @visibleForTesting
   ParserService.forTesting({
+    this.region = DtekRegion.krem,
     Uri? target,
     ParserFetchPolicy policy = const ParserFetchPolicy(),
     bool windows = false,
@@ -155,7 +174,7 @@ class ParserService {
     Future<bool?> Function()? networkAvailable,
     ParserSession? session,
   })  : _policy = policy,
-        _target = target ?? Uri.parse(_url),
+        _target = target ?? DtekRegionConfig.forRegion(region).shutdownsUri,
         _windows = windows,
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
         _environmentFactory = environmentFactory,
@@ -163,6 +182,7 @@ class ParserService {
         _coordinator = coordinator,
         _networkAvailable = networkAvailable;
 
+  final DtekRegion region;
   final AndroidFetchCoordinator? _coordinator;
   final Future<bool?> Function()? _networkAvailable;
   final ParserFetchPolicy _policy;
@@ -173,6 +193,8 @@ class ParserService {
   final ParserSession _session;
   Future<WebViewEnvironment?>? _environment;
   DateTime? _retryNotBefore;
+
+  DtekRegionConfig get regionConfig => DtekRegionConfig.forRegion(region);
 
   ParserCookieJar get _cookies => _session.cookies;
   String? get _httpUserAgent => _session.httpUserAgent;
@@ -265,7 +287,7 @@ class ParserService {
   }
 
   void clearSessionCookies() {
-    _cookies.clear();
+    _cookies.clearForOrigin(_target);
     _session.csrfToken = null;
   }
 
@@ -280,37 +302,36 @@ class ParserService {
   Future<WebViewEnvironment?> getSharedWebViewEnvironment() =>
       _getWebViewEnvironment();
 
-  static const String _url = "https://www.dtek-krem.com.ua/ua/shutdowns";
-
   // Preserve the pre-refactor HTTP identity before a native browser session is
   // available. A captured navigator.userAgent takes precedence for that session.
   static const String _fallbackHttpUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
-  static const List<String> allGroups = [
-    "GPV1.1",
-    "GPV1.2",
-    "GPV2.1",
-    "GPV2.2",
-    "GPV3.1",
-    "GPV3.2",
-    "GPV4.1",
-    "GPV4.2",
-    "GPV5.1",
-    "GPV5.2",
-    "GPV6.1",
-    "GPV6.2",
-  ];
+  static const List<String> allGroups = DtekRegionConfig.kremStaticGroups;
+
+  /// Returns a numerically sorted copy of [groups] (`GPV2.1 < GPV10.1 < GPV60.1`).
+  static List<String> sortGroupIds(Iterable<String> groups) {
+    final sorted = groups.toList()..sort(compareGroupIds);
+    return sorted;
+  }
 
   /// Returns the next or previous group in the cycle based on [direction] (+1 next, -1 previous).
-  static String cycleGroup(String currentGroup, int direction) {
-    if (direction == 0) return currentGroup;
-    final currentIndex = allGroups.indexOf(currentGroup);
+  static String cycleGroup(String currentGroup, int direction) =>
+      cycleGroupFor(allGroups, currentGroup, direction);
+
+  /// Region-safe cyclic group switcher operating on any ordered [groups] list.
+  static String cycleGroupFor(
+    List<String> groups,
+    String currentGroup,
+    int direction,
+  ) {
+    if (direction == 0 || groups.isEmpty) return currentGroup;
+    final currentIndex = groups.indexOf(currentGroup);
     final validIndex = currentIndex == -1 ? 0 : currentIndex;
-    final newIndex = (validIndex + direction) % allGroups.length;
-    final targetIndex = newIndex < 0 ? newIndex + allGroups.length : newIndex;
-    return allGroups[targetIndex];
+    final newIndex = (validIndex + direction) % groups.length;
+    final targetIndex = newIndex < 0 ? newIndex + groups.length : newIndex;
+    return groups[targetIndex];
   }
 
   Future<ParserFetchResult>? _ongoingFetch;
@@ -396,7 +417,7 @@ class ParserService {
               'interactiveChallengeRequired':
                   result.interactiveChallengeRequired,
             }),
-            decode: decodeSharedSnapshot,
+            decode: (payload) => decodeSharedSnapshot(payload, region: region),
             observe: (stage, fields) =>
                 AndroidFetchDiagnostics.current?.event(stage, fields),
           );
@@ -412,7 +433,7 @@ class ParserService {
       recentAndroidSnapshot() async => _coordinator?.recent<ParserFetchResult>(
           target: _target.toString(),
           maxAge: const Duration(seconds: 30),
-          decode: decodeSharedSnapshot);
+          decode: (payload) => decodeSharedSnapshot(payload, region: region));
 
   static Future<bool?> _androidNetworkAvailable() async {
     try {
@@ -432,7 +453,10 @@ class ParserService {
   }
 
   @visibleForTesting
-  static ParserFetchResult? decodeSharedSnapshot(String payload) {
+  static ParserFetchResult? decodeSharedSnapshot(
+    String payload, {
+    DtekRegion region = DtekRegion.krem,
+  }) {
     try {
       final data = jsonDecode(payload) as Map;
       final html = data['html'] as String?;
@@ -444,10 +468,12 @@ class ParserService {
           interactiveChallengeRequired: interactive,
         );
       }
+      final config = DtekRegionConfig.forRegion(region);
       final json = DtekSnapshot.extractJson(html);
       final schedules = json.isEmpty
           ? <String, FullSchedule>{}
-          : DtekSnapshot.parse(json, allGroups).schedules;
+          : DtekSnapshot.parse(json, config.staticGroups, region: region)
+              .schedules;
       final transported = data['emergency'];
       EmergencyObservation? emergency;
       if (transported is Map &&
@@ -457,8 +483,10 @@ class ParserService {
           transported['confirmed'] is bool &&
           transported['isPossible'] is bool &&
           transported['noticeText'] is String) {
+        final rawRegion = transported['region'];
         emergency = EmergencyObservation(
             transported['active'], transported['observedAt'],
+            region: rawRegion is String ? DtekRegion.fromId(rawRegion) : region,
             confirmed: transported['confirmed'],
             isPossible: transported['isPossible'],
             noticeText: transported['noticeText']);
@@ -558,7 +586,10 @@ class ParserService {
     final observation = originalHtml == null
         ? null
         : EmergencyStatusParser.parseObservation(
-            originalHtml, observedAt ?? now);
+            originalHtml,
+            observedAt ?? now,
+            region: region,
+          );
     final emergency =
         observation != null && observation.isValidAt(now) ? observation : null;
     if (emergency != null) {
@@ -575,7 +606,11 @@ class ParserService {
     }
     DtekSnapshot? snapshot;
     try {
-      snapshot = DtekSnapshot.parse(rawJson, allGroups);
+      snapshot = DtekSnapshot.parse(
+        rawJson,
+        regionConfig.staticGroups,
+        region: region,
+      );
     } catch (error) {
       AndroidFetchDiagnostics.current?.event(
           'snapshot_invalid', AndroidFetchDiagnostics.errorFields(error),

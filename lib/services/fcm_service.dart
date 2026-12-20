@@ -10,13 +10,15 @@ import 'preferences_helper.dart';
 import 'fcm_test_notification_service.dart';
 import 'schedule_change_notification_service.dart';
 import 'background_service.dart';
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import 'emergency_notification_service.dart';
 import '../models/schedule_snapshot.dart';
 import '../models/schedule_change_event.dart';
 import 'schedule_ingestion_service.dart';
 
-/// Full snapshots are applied locally. Legacy events retain network recovery.
+/// Full snapshots are applied locally. Legacy events and pointer-only KEM
+/// pushes retain network recovery.
 @visibleForTesting
 Future<bool> handleSnapshotPush(Map<String, dynamic> data,
     {ScheduleIngestionService? ingestion,
@@ -26,6 +28,11 @@ Future<bool> handleSnapshotPush(Map<String, dynamic> data,
     Future<void> Function()? recover}) async {
   if (data['snapshot'] == null && data['type'] != 'schedule_snapshot') {
     return false;
+  }
+  if (data['snapshot'] == null && data['type'] == 'schedule_snapshot') {
+    // Pointer-only snapshot sync (used by KEM so 60+ groups stay under 2048 B).
+    await (recover ?? enqueueScheduleRefresh)();
+    return true;
   }
   final service = ingestion ?? ScheduleIngestionService();
   try {
@@ -129,8 +136,10 @@ class FcmService {
       StreamController<RemoteMessage>.broadcast();
 
   static const String emergencyTopic = "emergency_alerts";
+  static const String kemEmergencyTopic = "kem_emergency_alerts";
   static const String diagnosticClientTopic = 'lumen_diagnostics_v1';
   static const String scheduleSyncTopic = 'lumen_schedules_v1';
+  static const String kemScheduleSyncTopic = 'kem_lumen_schedules_v1';
 
   /// Потік отриманих FCM-повідомлень для реактивного оновлення UI
   static Stream<RemoteMessage> get onMessageStream =>
@@ -139,33 +148,56 @@ class FcmService {
   bool get isSupportedPlatform =>
       !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
-  /// Конвертує назву групи у валідний FCM-топік (без крапок та спецсимволів)
-  /// Наприклад: ("GPV1.1", dayType: 'today') -> "group_gpv1_1"
-  /// Наприклад: ("GPV1.1", dayType: 'tomorrow') -> "group_gpv1_1_tomorrow"
+  /// Конвертує назву групи у валідний FCM-топік (без крапок та спецсимволів).
+  /// KREM: ("GPV1.1", dayType: 'today') -> "group_gpv1_1"
+  /// KEM:  ("kem:GPV18.1", dayType: 'tomorrow', versioned: true) -> "kem_group_gpv18_1_v2_tomorrow"
   static String groupToTopic(String group,
-          {String dayType = 'today', bool versioned = false}) =>
+          {String dayType = 'today',
+          bool versioned = false,
+          DtekRegion? region}) =>
       ScheduleChangeNotificationService.topicFor(group,
-          dayType: dayType, versioned: versioned);
+          dayType: dayType, versioned: versioned, region: region);
 
   @visibleForTesting
   static Set<String> topicsForPreferences(SharedPreferences prefs) {
     final notificationGroups =
         PreferencesHelper.getActiveNotificationGroups(prefs);
-    final topics = <String>{scheduleSyncTopic};
-    if (prefs.getBool('notify_schedule_change') ?? true) {
-      for (final group in notificationGroups) {
-        topics.add(groupToTopic(group, versioned: true));
+    final selectedRegion = DtekRegion.fromId(prefs.getString('selected_region'));
+    final hasKem = prefs.getBool('track_kem_region') == true ||
+        selectedRegion == DtekRegion.kem ||
+        notificationGroups
+            .any((g) => parseQualifiedGroup(g).region == DtekRegion.kem);
+    final hasKrem = prefs.getBool('track_krem_region') == true ||
+        selectedRegion == DtekRegion.krem ||
+        notificationGroups
+            .any((g) => parseQualifiedGroup(g).region == DtekRegion.krem) ||
+        !hasKem;
+
+    final topics = <String>{};
+    if (hasKrem) topics.add(scheduleSyncTopic);
+    if (hasKem) topics.add(kemScheduleSyncTopic);
+
+    final notifyToday = prefs.getBool('notify_schedule_change') ?? true;
+    final notifyTomorrow = prefs.getBool('notify_tomorrow_schedule') ?? true;
+    for (final rawGroup in notificationGroups) {
+      final parsed = parseQualifiedGroup(rawGroup);
+      if (parsed.region == DtekRegion.krem && !hasKrem) continue;
+      if (parsed.region == DtekRegion.kem && !hasKem) continue;
+      if (notifyToday) {
+        topics.add(groupToTopic(parsed.group,
+            versioned: true, region: parsed.region));
       }
-    }
-    if (prefs.getBool('notify_tomorrow_schedule') ?? true) {
-      for (final group in notificationGroups) {
-        topics.add(groupToTopic(group, dayType: 'tomorrow', versioned: true));
+      if (notifyTomorrow) {
+        topics.add(groupToTopic(parsed.group,
+            dayType: 'tomorrow', versioned: true, region: parsed.region));
       }
     }
     if (prefs.getBool('notify_emergency_outages') ?? true) {
-      topics.add(emergencyTopic);
+      if (hasKrem) topics.add(emergencyTopic);
+      if (hasKem) topics.add(kemEmergencyTopic);
     }
-    if (topics.any((topic) => topic != scheduleSyncTopic)) {
+    if (topics
+        .any((topic) => topic != scheduleSyncTopic && topic != kemScheduleSyncTopic)) {
       topics.add(diagnosticClientTopic);
     }
     return topics;
@@ -382,14 +414,18 @@ class FcmService {
           : targetTopics.difference(currentSubscribed);
 
       for (final topic in topicsToSubscribe) {
-        final legacyTopic =
-            topic.replaceFirst(RegExp(r'_v2(?=_tomorrow$|$)'), '');
-        if (legacyTopic != topic && activeSubscribed.contains(legacyTopic)) {
-          // Android auto-displays legacy pushes before Dart can deduplicate.
-          AppLogger.w(
-              'FCM: Waiting for legacy unsubscribe before subscribing to $topic',
-              tag: 'FCM');
-          continue;
+        // Legacy auto-display migration guard applies only to KREM topics; KEM
+        // has no legacy topics.
+        if (!topic.startsWith(DtekRegionConfig.kem.topicPrefix)) {
+          final legacyTopic =
+              topic.replaceFirst(RegExp(r'_v2(?=_tomorrow$|$)'), '');
+          if (legacyTopic != topic && activeSubscribed.contains(legacyTopic)) {
+            // Android auto-displays legacy pushes before Dart can deduplicate.
+            AppLogger.w(
+                'FCM: Waiting for legacy unsubscribe before subscribing to $topic',
+                tag: 'FCM');
+            continue;
+          }
         }
         try {
           await subscribe(topic);

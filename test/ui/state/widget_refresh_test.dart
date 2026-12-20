@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/models/data_source_mode.dart';
+import 'package:lumen/models/dtek_region.dart';
 import 'package:lumen/models/emergency_status.dart';
 import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/models/schedule_view_mode.dart';
@@ -50,10 +51,12 @@ class _Parser extends Fake implements ParserService {
 class _History extends Fake implements HistoryService {
   Completer<List<ScheduleVersion>>? archive;
   @override
-  Future<Map<String, FullSchedule>> getLastKnownSchedules() async => {};
+  Future<Map<String, FullSchedule>> getLastKnownSchedules(
+          {DtekRegion? region}) async =>
+      {};
   @override
   Future<List<ScheduleVersion>> getVersionsForDate(
-      DateTime date, String groupKey) async {
+      DateTime date, String groupKey, {DtekRegion? region}) async {
     if (date.isBefore(ScheduleClock.day(ScheduleClock.now())) &&
         archive != null) {
       return archive!.future;
@@ -63,7 +66,9 @@ class _History extends Fake implements HistoryService {
 
   @override
   Future<String?> getLatestUpdatedAt(
-          {required String groupKey, required String targetDate}) async =>
+          {required String groupKey,
+          required String targetDate,
+          DtekRegion? region}) async =>
       null;
   @override
   Future<void> logAction(String message, {String level = 'INFO'}) async {}
@@ -104,7 +109,8 @@ class _Emergency extends Fake implements EmergencyStatusService {
   @override
   Stream<EmergencyStatus> get changes => const Stream.empty();
   @override
-  Future<EmergencyStatus> read() async => const EmergencyStatus();
+  Future<EmergencyStatus> read({DtekRegion region = DtekRegion.krem}) async =>
+      const EmergencyStatus();
 }
 
 class _ControlledSync extends ScheduleSyncService {

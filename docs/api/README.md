@@ -87,10 +87,13 @@ All standard API endpoints return a unified JSON response envelope.
 
 ## 4. Domain Models & Enums
 
-### 4.1 GPV Groups (DTEK Kyiv Outage Groups)
-There are exactly 12 standard GPV groups:
-`GPV1.1`, `GPV1.2`, `GPV2.1`, `GPV2.2`, `GPV3.1`, `GPV3.2`, `GPV4.1`, `GPV4.2`, `GPV5.1`, `GPV5.2`, `GPV6.1`, `GPV6.2`.
-- If the `group` query parameter is omitted, the API defaults to the user's selected group from application preferences, or `GPV2.1` as a global default.
+### 4.1 Regions & GPV Groups (DTEK Kyiv Oblast & Kyiv City)
+- **Regions (`region` query param, default `krem`):**
+  - `krem` — Kyiv Oblast (DTEK Kyiv Regional Electric Networks): exactly 12 standard groups `GPV1.1`..`GPV6.2`.
+  - `kem` — Kyiv City (DTEK Kyiv Electric Networks): dynamic queue list (`GPV1.1`..`GPV60.1`).
+- You can pass either `?region=kem&group=GPV18.1` or a qualified key `?group=kem:GPV18.1`.
+- Missing `region` always defaults to `krem` for backward compatibility. Passing an unknown region returns HTTP `400` (`INVALID_REGION`).
+- If the `group` query parameter is omitted, the API defaults to the user's selected region & group from preferences (`krem` / `GPV2.1` fallback).
 - If an invalid group key is explicitly supplied (e.g. `?group=invalid`), the server rejects the request with HTTP `400` (`INVALID_GROUP`).
 
 ### 4.2 Power States (`effectiveState`)
@@ -860,7 +863,8 @@ Establishes a persistent, real-time HTTP stream using the standard Server-Sent E
 | HTTP Code | Error Code | Trigger Condition / Description |
 | :--- | :--- | :--- |
 | `400` | `INVALID_HOST` | Request `Host` header does not match `localhost`, `127.0.0.1`, or `::1` |
-| `400` | `INVALID_GROUP` | Specified GPV group is not one of the 12 valid groups (`GPV1.1` - `GPV6.2`) |
+| `400` | `INVALID_REGION` | Specified `region` parameter is not `krem` or `kem` |
+| `400` | `INVALID_GROUP` | Specified GPV group is invalid for the target region (`GPV1.1`–`GPV6.2` for `krem`, `GPV1.1`..`GPV60.1` for `kem`) |
 | `400` | `INVALID_DATE_FORMAT` | Date string cannot be parsed as `YYYY-MM-DD` |
 | `400` | `INVALID_DATE_ORDER` | Query parameter `from` is chronologically after `to` |
 | `400` | `INCOMPLETE_DATE_RANGE` | Only one of `from` / `to` was provided (both are required for ranged queries) |

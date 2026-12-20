@@ -1,3 +1,5 @@
+import { compareGroupIds, isValidGroupId, REGION_CONFIGS, type RegionId } from './region';
+
 export const DTEK_URL = 'https://www.dtek-krem.com.ua/ua/shutdowns';
 export const MAX_HTML_BYTES = 2 * 1024 * 1024;
 export const KYIV_TIME_ZONE = 'Europe/Kyiv';
@@ -17,6 +19,7 @@ export interface ScheduleDay {
   groups: GroupSchedule[];
 }
 export interface ScheduleSnapshot {
+  region?: RegionId;
   updateStr: string;
   updateAt: number;
   days: ScheduleDay[];
@@ -45,6 +48,13 @@ function kyivParts(time: number): Record<string, number> {
 export function calendarDate(time = Date.now()): string {
   const p = kyivParts(time);
   return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+}
+
+export function formatUpdateTime(time: number, includeSeconds = false): string {
+  const p = kyivParts(time);
+  const datePart = `${String(p.day).padStart(2, '0')}.${String(p.month).padStart(2, '0')}.${p.year}`;
+  const timePart = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+  return includeSeconds ? `${datePart} ${timePart}:${String(p.second).padStart(2, '0')}` : `${datePart} ${timePart}`;
 }
 
 export function nextCalendarDate(date: string): string {
@@ -119,12 +129,16 @@ const statusCodes: Record<string, string> = {
   yes: '0', no: '1', first: '2', second: '3', maybe: '4', mfirst: '4', msecond: '4',
 };
 
-function parseGroups(value: unknown, optional: boolean): GroupSchedule[] | null {
+function parseGroups(value: unknown, optional: boolean, expectedGroups: readonly string[] = ALL_GROUPS): GroupSchedule[] | null {
   if (optional && (value == null || (isObject(value) && Object.keys(value).length === 0))) return null;
-  if (!isObject(value)) throw new PayloadError('Schedule day must contain all 12 groups');
+  if (!isObject(value)) {
+    throw new PayloadError(expectedGroups === ALL_GROUPS
+      ? 'Schedule day must contain all 12 groups'
+      : 'Schedule day must be a group map object');
+  }
   const groups: GroupSchedule[] = [];
   let placeholders = 0;
-  for (const group of ALL_GROUPS) {
+  for (const group of expectedGroups) {
     const hours = value[group];
     if (hours == null || (isObject(hours) && Object.keys(hours).length === 0)) {
       placeholders++;
@@ -144,9 +158,73 @@ function parseGroups(value: unknown, optional: boolean): GroupSchedule[] | null 
     }
     groups.push({ group, hash, outageMinutes });
   }
-  if (optional && placeholders === ALL_GROUPS.length) return null;
+  if (optional && placeholders === expectedGroups.length) return null;
   if (placeholders !== 0) throw new PayloadError('Incomplete schedule: one or more groups are missing');
   return groups;
+}
+
+function discoverDynamicGroups(todayValue: unknown, maxGroups: number): string[] {
+  if (!isObject(todayValue)) {
+    throw new PayloadError('Missing or empty schedule data for today');
+  }
+  const groups = Object.keys(todayValue)
+    .filter(isValidGroupId)
+    .sort(compareGroupIds);
+  if (groups.length === 0) {
+    throw new PayloadError('No valid outage groups found in schedule data');
+  }
+  if (groups.length > maxGroups) {
+    throw new PayloadError(`Too many outage groups: ${groups.length}`);
+  }
+  return groups;
+}
+
+export function parseSnapshotForRegion(html: string, region: RegionId = 'krem', now = Date.now()): ScheduleSnapshot {
+  if (region === 'krem') return parseSnapshot(html, now);
+  const fact = extractFact(html);
+  if (!isObject(fact)) {
+    throw new PayloadError(isBotChallenge(html) ? 'DTEK returned a bot challenge' : 'No schedule JSON found',
+      isBotChallenge(html) ? 'bot_challenge_detected' : 'no_data_extracted');
+  }
+  const timestamp = typeof fact.today === 'number' ? fact.today : Number(fact.today);
+  if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || Math.abs(timestamp * 1000 - now) > 3 * 86_400_000) {
+    throw new PayloadError('Invalid or stale today timestamp', 'stale_snapshot');
+  }
+  const today = calendarDate(timestamp * 1000);
+  if (today !== calendarDate(now)) throw new PayloadError('Snapshot is not for the current Kyiv day', 'stale_snapshot');
+  const p = kyivParts(timestamp * 1000);
+  if (p.hour !== 0 || p.minute !== 0 || p.second !== 0) throw new PayloadError('today must be Kyiv midnight');
+  if (typeof fact.update !== 'string') throw new PayloadError('Missing DTEK update time');
+  const updateStr = fact.update.trim();
+  const updateAt = parseUpdateTime(updateStr, now);
+  if (updateAt > now + 4 * 3600_000) throw new PayloadError('DTEK update time is too far in the future');
+  if (!isObject(fact.data)) throw new PayloadError('Missing schedule data');
+  const todayRaw = fact.data[String(timestamp)];
+  // Active KEM groups come strictly from fact.data, never preset.data / preset.sch_names.
+  const activeGroups = discoverDynamicGroups(todayRaw, REGION_CONFIGS[region].maxGroups);
+  const todayGroups = parseGroups(todayRaw, false, activeGroups)!;
+  const days: ScheduleDay[] = [{ dayType: 'today', dateKey: String(timestamp), calendarDate: today, groups: todayGroups }];
+  const tomorrow = nextCalendarDate(today);
+  let tomorrowKeys = Object.keys(fact.data).filter(k => /^\d+$/.test(k) &&
+    Number.isSafeInteger(Number(k)) && Math.abs(Number(k) * 1000 - now) < 3 * 86_400_000 &&
+    calendarDate(Number(k) * 1000) === tomorrow);
+  if (tomorrowKeys.length === 0) {
+    const fallbackKey = String(timestamp + 86400);
+    if (fact.data[fallbackKey]) tomorrowKeys = [fallbackKey];
+  }
+  if (tomorrowKeys.length > 1) throw new PayloadError('Ambiguous tomorrow date');
+  if (tomorrowKeys.length === 1) {
+    const key = tomorrowKeys[0];
+    const t = kyivParts(Number(key) * 1000);
+    if (t.hour !== 0 || t.minute !== 0 || t.second !== 0) {
+      if (key !== String(timestamp + 86400)) {
+        throw new PayloadError('Tomorrow must be Kyiv midnight');
+      }
+    }
+    const groups = parseGroups(fact.data[key], true, activeGroups);
+    if (groups) days.push({ dayType: 'tomorrow', dateKey: key, calendarDate: tomorrow, groups });
+  }
+  return { region, updateStr, updateAt, days };
 }
 
 export function parseSnapshot(html: string, now = Date.now()): ScheduleSnapshot {
@@ -202,7 +280,7 @@ export function formatDiffMessage(minutes: number, dayType: DayType): string {
 }
 
 /** Enforce byte limits while reading, including chunked uploads without Content-Length. */
-export async function readLimitedBody(body: ReadableStream<Uint8Array> | null): Promise<string> {
+export async function readLimitedBody(body: ReadableStream<Uint8Array> | null, maxBytes = MAX_HTML_BYTES): Promise<string> {
   if (!body) throw new PayloadError('Empty HTML body');
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
@@ -221,9 +299,9 @@ export async function readLimitedBody(body: ReadableStream<Uint8Array> | null): 
       const chunk = await Promise.race([reader.read(), deadline]);
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
-      if (bytes > MAX_HTML_BYTES) {
+      if (bytes > maxBytes) {
         await reader.cancel();
-        throw new PayloadError('HTML exceeds 2 MiB', 'payload_too_large');
+        throw new PayloadError(maxBytes === MAX_HTML_BYTES ? 'HTML exceeds 2 MiB' : `Body exceeds ${maxBytes} bytes`, 'payload_too_large');
       }
       text += decode(chunk.value, true);
     }

@@ -486,6 +486,7 @@ void main() {
       );
 
       expect(payload, {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': false,
         'is_possible': false,
@@ -518,6 +519,7 @@ void main() {
         noticeText: '',
       );
       expect(buildEmergencyStatusPayload(inactive, nowMs: t1), {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': true,
         'is_possible': false,
@@ -537,6 +539,7 @@ void main() {
         noticeText: 'Аварійні відключення у м. Київ.',
       );
       expect(buildEmergencyStatusPayload(active, nowMs: t1), {
+        'region': 'krem',
         'is_active': true,
         'is_fresh': true,
         'is_possible': false,
@@ -559,6 +562,7 @@ void main() {
       // Exact 30m boundary is still fresh
       final atBoundary = t1 + EmergencyStatus.freshness.inMilliseconds;
       expect(buildEmergencyStatusPayload(possible, nowMs: atBoundary), {
+        'region': 'krem',
         'is_active': true,
         'is_fresh': true,
         'is_possible': true,
@@ -571,6 +575,7 @@ void main() {
 
       // 1ms past 30m freshness -> stale -> unknown
       expect(buildEmergencyStatusPayload(possible, nowMs: atBoundary + 1), {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': false,
         'is_possible': false,
@@ -657,8 +662,8 @@ void main() {
         return body['data']['emergency'] as Map<String, dynamic>;
       }
 
-      // 1. Initial unobserved -> unknown
-      expect(await fetchEmergency(), {
+      final kemUnknown = {
+        'region': 'kem',
         'is_active': false,
         'is_fresh': false,
         'is_possible': false,
@@ -667,8 +672,26 @@ void main() {
         'observed_at': null,
         'changed_at': null,
         'seen_at': null,
-      });
-      expect(await fetchStatusEmergency(), await fetchEmergency());
+      };
+      Map<String, dynamic> withRegions(Map<String, dynamic> krem) => {
+            ...krem,
+            'regions': {'krem': krem, 'kem': kemUnknown},
+          };
+
+      // 1. Initial unobserved -> unknown
+      final unknownExpected = {
+        'region': 'krem',
+        'is_active': false,
+        'is_fresh': false,
+        'is_possible': false,
+        'state': 'unknown',
+        'notice_text': '',
+        'observed_at': null,
+        'changed_at': null,
+        'seen_at': null,
+      };
+      expect(await fetchEmergency(), withRegions(unknownExpected));
+      expect(await fetchStatusEmergency(), unknownExpected);
 
       // 2. Inactive
       final t0 = currentNow.millisecondsSinceEpoch;
@@ -677,6 +700,7 @@ void main() {
         now: t0,
       );
       final inactiveExpected = {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': true,
         'is_possible': false,
@@ -686,7 +710,7 @@ void main() {
         'changed_at': '2026-12-04T14:00:00.000Z',
         'seen_at': '2026-12-04T14:00:00.000Z',
       };
-      expect(await fetchEmergency(), inactiveExpected);
+      expect(await fetchEmergency(), withRegions(inactiveExpected));
       expect(await fetchStatusEmergency(), inactiveExpected);
 
       // 3. Active
@@ -703,6 +727,7 @@ void main() {
         now: t1,
       );
       final activeExpected = {
+        'region': 'krem',
         'is_active': true,
         'is_fresh': true,
         'is_possible': false,
@@ -712,7 +737,7 @@ void main() {
         'changed_at': '2026-12-04T14:02:00.000Z',
         'seen_at': '2026-12-04T14:02:00.000Z',
       };
-      expect(await fetchEmergency(), activeExpected);
+      expect(await fetchEmergency(), withRegions(activeExpected));
       expect(await fetchStatusEmergency(), activeExpected);
 
       // 4. Possible
@@ -729,6 +754,7 @@ void main() {
         now: t2,
       );
       final possibleExpected = {
+        'region': 'krem',
         'is_active': true,
         'is_fresh': true,
         'is_possible': true,
@@ -738,7 +764,7 @@ void main() {
         'changed_at': '2026-12-04T14:05:00.000Z',
         'seen_at': '2026-12-04T14:05:00.000Z',
       };
-      expect(await fetchEmergency(), possibleExpected);
+      expect(await fetchEmergency(), withRegions(possibleExpected));
       expect(await fetchStatusEmergency(), possibleExpected);
 
       // 5. Stale -> unknown (> 30 minutes since t2)
@@ -746,6 +772,7 @@ void main() {
         EmergencyStatus.freshness + const Duration(milliseconds: 1),
       );
       final staleExpected = {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': false,
         'is_possible': false,
@@ -755,8 +782,16 @@ void main() {
         'changed_at': '2026-12-04T14:05:00.000Z',
         'seen_at': '2026-12-04T14:05:00.000Z',
       };
-      expect(await fetchEmergency(), staleExpected);
+      expect(await fetchEmergency(), withRegions(staleExpected));
       expect(await fetchStatusEmergency(), staleExpected);
+
+      // 6. Invalid region returns 400 INVALID_REGION
+      final invalidRegionRes = await http.get(
+        Uri.parse('http://127.0.0.1:$emergencyPort/api/v1/emergency?region=odessa'),
+      );
+      expect(invalidRegionRes.statusCode, HttpStatus.badRequest);
+      expect(jsonDecode(invalidRegionRes.body)['error']['code'],
+          'INVALID_REGION');
     });
 
     test('POST /api/v1/emergency returns 405 Method Not Allowed', () async {
@@ -836,6 +871,7 @@ void main() {
       expect(events[1].event, 'power_status');
       expect(events[2].event, 'emergency_status');
       expect(events[2].data, {
+        'region': 'krem',
         'is_active': true,
         'is_fresh': true,
         'is_possible': true,
@@ -862,6 +898,7 @@ void main() {
       await waitForCount(4);
       expect(events[3].event, 'emergency_status');
       expect(events[3].data, {
+        'region': 'krem',
         'is_active': false,
         'is_fresh': true,
         'is_possible': false,

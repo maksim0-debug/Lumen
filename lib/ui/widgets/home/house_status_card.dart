@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../models/address_models.dart';
+import '../../../models/dtek_region.dart';
 import '../../../services/schedule_clock.dart';
 import '../../../utils/app_formatters.dart';
 
@@ -25,6 +26,7 @@ class HouseStatusCard extends StatelessWidget {
   final VoidCallback? onRefresh;
   final VoidCallback? onLongPress;
   final ValueChanged<String>? onSelectGroup;
+  final bool showRegionBadge;
 
   static const double _maxCardWidth = 460;
 
@@ -42,6 +44,7 @@ class HouseStatusCard extends StatelessWidget {
     this.onRefresh,
     this.onLongPress,
     this.onSelectGroup,
+    this.showRegionBadge = false,
   });
 
   @override
@@ -102,7 +105,7 @@ class HouseStatusCard extends StatelessWidget {
                             ),
                           ),
                           Text(
-                            'Аварійні відключення та черга вашого будинку',
+                            'Київ або область · черга та аварійні відключення',
                             textAlign: TextAlign.center,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -145,9 +148,14 @@ class HouseStatusCard extends StatelessWidget {
         ? status!.formatRemainingUntilRestoration(now)
         : null;
 
-    final contrastNote = _buildContrastNote(kind);
+    final contrastNote = _buildContrastNote(kind, activeAddress.region);
     final updateTimeShort = _extractShortTime(status?.updateTimestamp);
-    final groupBadge = AppFormatters.formatGroupName(currentGroup);
+    final groupBadge = currentGroup.isEmpty
+        ? ''
+        : (showRegionBadge
+            ? AppFormatters.formatGroupBadge(currentGroup,
+                region: activeAddress.region)
+            : AppFormatters.formatGroupName(currentGroup));
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(26, 4, 26, 4),
@@ -281,7 +289,7 @@ class HouseStatusCard extends StatelessWidget {
                           child: Text(
                             [
                               activeAddress.shortAddress,
-                              groupBadge,
+                              if (groupBadge.isNotEmpty) groupBadge,
                               if (updateTimeShort != null)
                                 'ДТЕК $updateTimeShort',
                             ].join(' · '),
@@ -403,7 +411,9 @@ class HouseStatusCard extends StatelessWidget {
   }
 
   ({String text, IconData icon, Color Function(bool isDark) color})?
-      _buildContrastNote(HouseOutageKind kind) {
+      _buildContrastNote(HouseOutageKind kind, DtekRegion region) {
+    final inScope = region == DtekRegion.kem ? 'у Києві' : 'в області';
+    final inScopeCap = region == DtekRegion.kem ? 'У Києві' : 'В області';
     if (kind == HouseOutageKind.emergencyUnscheduled) {
       return (
         text: 'Графіки погодинних відключень тимчасово не діють',
@@ -414,7 +424,7 @@ class HouseStatusCard extends StatelessWidget {
     }
     if (kind == HouseOutageKind.emergencyRepair && !isRegionalEmergencyActive) {
       return (
-        text: 'Локальне аварійне відключення (в області без екстрених)',
+        text: 'Локальне аварійне відключення ($inScope без екстрених)',
         icon: Icons.home_repair_service_outlined,
         color: (isDark) =>
             isDark ? const Color(0xFFFFAB91) : const Color(0xFFBF360C),
@@ -423,8 +433,8 @@ class HouseStatusCard extends StatelessWidget {
     if (kind == HouseOutageKind.powerOn && isRegionalEmergencyActive) {
       return (
         text: isRegionalEmergencyPossible
-            ? 'В області можливі екстрені відключення, але для вашого будинку їх не зафіксовано'
-            : 'В області діють екстрені відключення, але для вашого будинку їх наразі не зафіксовано',
+            ? '$inScopeCap можливі екстрені відключення, але для вашого будинку їх не зафіксовано'
+            : '$inScopeCap діють екстрені відключення, але для вашого будинку їх наразі не зафіксовано',
         icon: Icons.info_outline_rounded,
         color: (isDark) =>
             isDark ? const Color(0xFFE4B84C) : const Color(0xFF8C690C),

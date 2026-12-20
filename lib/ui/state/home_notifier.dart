@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
+import '../../models/dtek_region.dart';
 import '../../models/emergency_status.dart';
 import '../../services/address_outage_notification_service.dart';
 import '../../services/address_storage_service.dart';
@@ -108,7 +109,10 @@ class HomeNotifier extends Notifier<HomeState> {
   StreamSubscription<List<SavedAddress>>? _addressesSubscription;
   StreamSubscription<Map<String, HouseOutageStatus>>? _addressStatusesSubscription;
   StreamSubscription<DtekVerificationState>? _verificationSubscription;
+  StreamSubscription<DtekVerificationState>? _kemVerificationSubscription;
   EmergencyStatus _emergencyStatus = const EmergencyStatus();
+  final Map<DtekRegion, EmergencyStatus> _emergencyStatusByRegion = {};
+  final Map<DtekRegion, bool> _verificationByRegion = {};
 
   @override
   HomeState build() {
@@ -211,11 +215,20 @@ class HomeNotifier extends Notifier<HomeState> {
     _verificationSubscription =
         _scheduleSyncService.parser.verificationChanges.listen((verification) {
       if (!ref.mounted) return;
-      if (state.isDtekVerificationRequired == verification.required) return;
-      state = state.copyWith(
-        isDtekVerificationRequired: verification.required,
-      );
+      _updateVerificationForRegion(DtekRegion.krem, verification.required);
     });
+
+    final kemParser = _customDtekAddressService == null
+        ? ParserService.forRegion(DtekRegion.kem)
+        : null;
+    if (kemParser != null) {
+      _verificationByRegion[DtekRegion.kem] = kemParser.isVerificationRequired;
+      _kemVerificationSubscription =
+          kemParser.verificationChanges.listen((verification) {
+        if (!ref.mounted) return;
+        _updateVerificationForRegion(DtekRegion.kem, verification.required);
+      });
+    }
 
     ref.onDispose(() {
       _powerMonitor.onStatusChanged = null;
@@ -225,14 +238,43 @@ class HomeNotifier extends Notifier<HomeState> {
       _addressesSubscription?.cancel();
       _addressStatusesSubscription?.cancel();
       _verificationSubscription?.cancel();
+      _kemVerificationSubscription?.cancel();
     });
+
+    _verificationByRegion[DtekRegion.krem] =
+        _scheduleSyncService.parser.isVerificationRequired;
 
     return HomeState(
       hideUnchangedScheduleVersions:
           ref.read(scheduleVersionPreferencesProvider).hideUnchanged,
       isDtekVerificationRequired:
           _scheduleSyncService.parser.isVerificationRequired,
+      verificationRequiredByRegion:
+          Map<DtekRegion, bool>.unmodifiable(_verificationByRegion),
     );
+  }
+
+  void _updateVerificationForRegion(DtekRegion region, bool required) {
+    if (_verificationByRegion[region] == required &&
+        (region != state.currentRegion ||
+            state.isDtekVerificationRequired == required)) {
+      return;
+    }
+    _verificationByRegion[region] = required;
+    state = state.copyWith(
+      isDtekVerificationRequired:
+          _verificationByRegion[state.currentRegion] ?? false,
+      verificationRequiredByRegion:
+          Map<DtekRegion, bool>.unmodifiable(_verificationByRegion),
+    );
+  }
+
+  DtekAddressService _addressServiceFor(DtekRegion region) {
+    if (_customDtekAddressService != null) return _customDtekAddressService!;
+    if (region == DtekRegion.kem) {
+      return DtekAddressService.forRegion(DtekRegion.kem);
+    }
+    return _addressService;
   }
 
   PowerMonitorService get powerMonitor => _powerMonitor;
@@ -241,15 +283,36 @@ class HomeNotifier extends Notifier<HomeState> {
   EmergencyStatus get emergencyStatus => _emergencyStatus;
   ParserService get parserService => _scheduleSyncService.parser;
 
+  ParserService parserServiceFor(DtekRegion region) {
+    if (region == DtekRegion.kem) {
+      return ParserService.forRegion(DtekRegion.kem);
+    }
+    return _scheduleSyncService.parser;
+  }
+
   /// Applies schedules captured from the user-completed visible verification
   /// screen and forwards the verified HTML to the Cloudflare Worker on desktop.
   Future<bool> applyInteractiveVerificationResult(
-      ParserFetchResult result) async {
+    ParserFetchResult result, {
+    DtekRegion? region,
+  }) async {
     if (!ref.mounted) return false;
-    state = state.copyWith(isDtekVerificationRequired: false);
+    final targetRegion = region ?? state.currentRegion;
+    _updateVerificationForRegion(targetRegion, false);
     if (result.schedules.isNotEmpty) {
-      _scheduleSyncService.applyVerifiedSchedules(result.schedules);
-      await _applySyncedSchedules(result.schedules);
+      final qualifiedIncoming = <String, FullSchedule>{};
+      for (final entry in result.schedules.entries) {
+        final key = targetRegion == DtekRegion.krem
+            ? entry.key
+            : qualifyGroup(targetRegion, entry.key);
+        qualifiedIncoming[key] = entry.value;
+      }
+      if (targetRegion == DtekRegion.krem) {
+        _scheduleSyncService.applyVerifiedSchedules(result.schedules);
+      }
+      final merged = Map<String, FullSchedule>.from(state.allSchedules)
+        ..addAll(qualifiedIncoming);
+      await _applySyncedSchedules(merged);
       if (!ref.mounted) return false;
     }
     await refreshEmergencyStatus();
@@ -272,22 +335,42 @@ class HomeNotifier extends Notifier<HomeState> {
     final accepted = await _emergencyService.acknowledge(status);
     if (Platform.isAndroid && accepted) {
       await AndroidOutageNotifications.dismiss(
-          NotificationService.emergencyNotificationId,
-          AndroidOutageNotifications.emergencyTag,
+          NotificationService.emergencyNotificationIdFor(status.region),
+          AndroidOutageNotifications.emergencyTagFor(status.region),
           version: status.changedAt);
     }
     return accepted;
   }
 
-  Future<void> refreshEmergencyStatus() async {
-    final status = await _emergencyService.read();
+  Future<void> refreshEmergencyStatus({DtekRegion? region}) async {
+    final status =
+        await _emergencyService.read(region: region ?? state.currentRegion);
     if (ref.mounted) {
       _applyEmergencyStatus(status);
     }
   }
 
   void _applyEmergencyStatus(EmergencyStatus status) {
-    if (!ref.mounted || status.seenAt < _emergencyStatus.seenAt) return;
+    if (!ref.mounted) return;
+    final region = status.region;
+    final previous = _emergencyStatusByRegion[region];
+    if (previous != null && status.seenAt < previous.seenAt) return;
+    _emergencyStatusByRegion[region] = status;
+    if (region != state.currentRegion) return;
+    _emergencyStatus = status;
+    state = state.copyWith(
+      isEmergencyActive: status.active == true,
+      isEmergencyPossible: status.isPossible,
+      emergencyNoticeText: status.noticeText,
+      isEmergencyStatusStale:
+          !status.isFreshAt(DateTime.now().millisecondsSinceEpoch),
+    );
+  }
+
+  void _syncEmergencyStateForActiveRegion() {
+    final status =
+        _emergencyStatusByRegion[state.currentRegion] ??
+        EmergencyStatus(region: state.currentRegion);
     _emergencyStatus = status;
     state = state.copyWith(
       isEmergencyActive: status.active == true,
@@ -302,6 +385,7 @@ class HomeNotifier extends Notifier<HomeState> {
   void recalculateDisplayData() {
     final displayDate = state.displayDate;
     DailySchedule? currentDisplay;
+    final activeSchedule = state.currentFullSchedule;
 
     if (state.viewMode == ScheduleViewMode.today) {
       if (state.historyVersions.isNotEmpty &&
@@ -309,7 +393,7 @@ class HomeNotifier extends Notifier<HomeState> {
           state.historySchedule != null) {
         currentDisplay = state.historySchedule;
       } else {
-        currentDisplay = state.allSchedules[state.currentGroup]?.today;
+        currentDisplay = activeSchedule?.today;
       }
     } else if (state.viewMode == ScheduleViewMode.tomorrow) {
       if (state.historyVersions.isNotEmpty &&
@@ -317,7 +401,7 @@ class HomeNotifier extends Notifier<HomeState> {
           state.historySchedule != null) {
         currentDisplay = state.historySchedule;
       } else {
-        currentDisplay = state.allSchedules[state.currentGroup]?.tomorrow;
+        currentDisplay = activeSchedule?.tomorrow;
       }
     } else if (state.viewMode == ScheduleViewMode.yesterday ||
         state.viewMode == ScheduleViewMode.history) {
@@ -379,15 +463,16 @@ class HomeNotifier extends Notifier<HomeState> {
       final isToday = date.year == now.year &&
           date.month == now.month &&
           date.day == now.day;
-      if (state.allSchedules.containsKey(state.currentGroup)) {
+      final activeSchedule = state.currentFullSchedule;
+      if (activeSchedule != null) {
         if (isToday) {
-          forecast = state.allSchedules[state.currentGroup]!.today;
+          forecast = activeSchedule.today;
         } else {
           final tomorrow = ScheduleClock.day(now, 1);
           if (date.year == tomorrow.year &&
               date.month == tomorrow.month &&
               date.day == tomorrow.day) {
-            forecast = state.allSchedules[state.currentGroup]!.tomorrow;
+            forecast = activeSchedule.tomorrow;
           }
         }
       }
@@ -397,25 +482,38 @@ class HomeNotifier extends Notifier<HomeState> {
   }
 
   // --- 1. CHANGE GROUP ---
-  Future<void> changeGroup(String? newGroup) async {
-    if (newGroup == null || newGroup == state.currentGroup) return;
+  Future<void> changeGroup(String? newGroup, {DtekRegion? region}) async {
+    if (newGroup == null) return;
+    final parsed = parseQualifiedGroup(newGroup);
+    final targetRegion = region ??
+        (newGroup.contains(':') ? parsed.region : state.currentRegion);
+    final bareGroup = parsed.group.trim();
+    if (targetRegion == state.currentRegion &&
+        bareGroup == state.currentGroup) {
+      return;
+    }
+    final qualified = bareGroup.isEmpty
+        ? ''
+        : qualifyGroup(targetRegion, bareGroup);
 
     try {
       final prefs = await PreferencesHelper.getSafeInstance();
-      if (Platform.isAndroid) {
-        await ScheduleChangeNotificationService()
-            .updatePreferences(selectedGroup: newGroup);
-        await prefs.reload();
-      } else {
-        if ((prefs.getStringList('notification_groups') ?? []).isEmpty) {
-          // Preserve the effective notification choice for legacy preferences.
-          if (!await prefs.setStringList('notification_groups',
-              PreferencesHelper.getActiveNotificationGroups(prefs))) {
-            throw StateError('Cannot persist schedule notification groups');
+      if (qualified.isNotEmpty) {
+        if (Platform.isAndroid && targetRegion == DtekRegion.krem) {
+          await ScheduleChangeNotificationService()
+              .updatePreferences(selectedGroup: bareGroup);
+          await prefs.reload();
+        } else {
+          if ((prefs.getStringList('notification_groups') ?? []).isEmpty) {
+            // Preserve the effective notification choice for legacy preferences.
+            if (!await prefs.setStringList('notification_groups',
+                PreferencesHelper.getActiveNotificationGroups(prefs))) {
+              throw StateError('Cannot persist schedule notification groups');
+            }
           }
-        }
-        if (!await prefs.setString('selected_group', newGroup)) {
-          throw StateError('Cannot persist viewed schedule group');
+          if (!await prefs.setString('selected_group', qualified)) {
+            throw StateError('Cannot persist viewed schedule group');
+          }
         }
       }
       state = state.copyWith(
@@ -427,25 +525,31 @@ class HomeNotifier extends Notifier<HomeState> {
     if (!ref.mounted) return;
 
     state = state.copyWith(
-      currentGroup: newGroup,
+      currentRegion: targetRegion,
+      currentGroup: bareGroup,
+      isDtekVerificationRequired:
+          _verificationByRegion[targetRegion] ?? false,
       historyVersions: const [],
       selectedVersionIndex: -1,
       clearHistorySchedule: true,
       wasUpdated: false,
     );
+    _syncEmergencyStateForActiveRegion();
     recalculateDisplayData();
 
     // Трекер для ачівки "Громадянин"
     _achievementService.trackGroupChange();
 
-    if (state.viewMode == ScheduleViewMode.today ||
-        state.viewMode == ScheduleViewMode.tomorrow) {
-      await refreshVersionsForCurrentMode();
-      if (!ref.mounted) return;
-    } else if (state.isHistoryMode) {
-      final targetDate = state.displayDate;
-      await loadHistoryData(targetDate);
-      if (!ref.mounted) return;
+    if (bareGroup.isNotEmpty) {
+      if (state.viewMode == ScheduleViewMode.today ||
+          state.viewMode == ScheduleViewMode.tomorrow) {
+        await refreshVersionsForCurrentMode();
+        if (!ref.mounted) return;
+      } else if (state.isHistoryMode) {
+        final targetDate = state.displayDate;
+        await loadHistoryData(targetDate);
+        if (!ref.mounted) return;
+      }
     }
 
     await updateNotificationsOnly();
@@ -482,11 +586,16 @@ class HomeNotifier extends Notifier<HomeState> {
 
   Future<void> cycleGroup(int direction) async {
     if (direction == 0) return;
-    final nextGroup = ParserService.cycleGroup(state.currentGroup, direction);
-    await changeGroup(nextGroup);
+    final regionGroups = state.availableGroupsForRegion(state.currentRegion);
+    if (regionGroups.isEmpty) return;
+    final nextGroup =
+        ParserService.cycleGroupFor(regionGroups, state.currentGroup, direction);
+    await changeGroup(nextGroup, region: state.currentRegion);
   }
 
   Future<void> selectGroupByIndex(int groupNumber) async {
+    // Digit shortcuts 1..6 map strictly to Oblast's GPV1..GPV6 pairs.
+    if (state.currentRegion != DtekRegion.krem) return;
     if (groupNumber < 1 || groupNumber > 6) return;
     final matching = ParserService.allGroups
         .where(
@@ -494,15 +603,15 @@ class HomeNotifier extends Notifier<HomeState> {
         .toList();
     if (matching.isEmpty) return;
     if (matching.length == 1) {
-      await changeGroup(matching.first);
+      await changeGroup(matching.first, region: DtekRegion.krem);
       return;
     }
     final currentSubIdx = matching.indexOf(state.currentGroup);
     if (currentSubIdx != -1) {
       final nextSubIdx = (currentSubIdx + 1) % matching.length;
-      await changeGroup(matching[nextSubIdx]);
+      await changeGroup(matching[nextSubIdx], region: DtekRegion.krem);
     } else {
-      await changeGroup(matching.first);
+      await changeGroup(matching.first, region: DtekRegion.krem);
     }
   }
 
@@ -651,7 +760,8 @@ class HomeNotifier extends Notifier<HomeState> {
   /// A modal callback must never resolve an old index against a newer list.
   void selectPublication(ScheduleVersion version,
       {required String group, required DateTime date}) {
-    if (state.currentGroup != group ||
+    final activeKey = state.qualifiedCurrentGroup;
+    if ((state.currentGroup != group && activeKey != group) ||
         !DateUtils.isSameDay(state.displayDate, date)) {
       return;
     }
@@ -806,8 +916,10 @@ class HomeNotifier extends Notifier<HomeState> {
       activeAddress: address,
       clearHouseStatusError: true,
     );
-    if (address.primaryGroup != state.currentGroup) {
-      await changeGroup(address.primaryGroup);
+    final nextGroup = address.primaryGroup;
+    if (address.region != state.currentRegion ||
+        nextGroup != state.currentGroup) {
+      await changeGroup(nextGroup, region: address.region);
     }
     if (!ref.mounted) return;
     unawaited(refreshActiveHouseStatus());
@@ -825,14 +937,15 @@ class HomeNotifier extends Notifier<HomeState> {
 
   Future<void> selectAddressGroup(String group) async {
     final active = state.activeAddress;
-    if (active != null && active.groups.contains(group)) {
-      await _addressStorage.updatePreferredGroup(active.id, group);
+    final bare = parseQualifiedGroup(group).group;
+    if (active != null && active.groups.contains(bare)) {
+      await _addressStorage.updatePreferredGroup(active.id, bare);
       if (!ref.mounted) return;
       state = state.copyWith(
-        activeAddress: active.copyWith(preferredGroup: group),
+        activeAddress: active.copyWith(preferredGroup: bare),
       );
     }
-    await changeGroup(group);
+    await changeGroup(bare, region: active?.region ?? state.currentRegion);
   }
 
   Future<SavedAddress> addAndSelectAddress({
@@ -854,8 +967,10 @@ class HomeNotifier extends Notifier<HomeState> {
       addressStatuses: statuses,
       clearHouseStatusError: true,
     );
-    if (saved.primaryGroup != state.currentGroup) {
-      await changeGroup(saved.primaryGroup);
+    final nextGroup = saved.primaryGroup;
+    if (saved.region != state.currentRegion ||
+        nextGroup != state.currentGroup) {
+      await changeGroup(nextGroup, region: saved.region);
     }
     if (initialStatus == null && ref.mounted) {
       unawaited(refreshActiveHouseStatus(forceRefresh: true));
@@ -902,8 +1017,17 @@ class HomeNotifier extends Notifier<HomeState> {
       addressStatuses: statuses,
       clearHouseStatusError: true,
     );
-    if (wasActive && nextActive != null && nextActive.primaryGroup != state.currentGroup) {
-      await changeGroup(nextActive.primaryGroup);
+    if (wasActive) {
+      if (nextActive != null &&
+          (nextActive.region != state.currentRegion ||
+              nextActive.primaryGroup != state.currentGroup)) {
+        await changeGroup(nextActive.primaryGroup, region: nextActive.region);
+      } else if (nextActive == null && state.currentRegion == DtekRegion.kem) {
+        final hasAnyKem = all.any((a) => a.region == DtekRegion.kem);
+        if (!hasAnyKem) {
+          await changeGroup('GPV2.1', region: DtekRegion.krem);
+        }
+      }
     }
   }
 
@@ -968,7 +1092,7 @@ class HomeNotifier extends Notifier<HomeState> {
       clearHouseStatusError: true,
     );
     try {
-      final status = await _addressService.fetchStatusForAddress(
+      final status = await _addressServiceFor(active.region).fetchStatusForAddress(
         active,
         forceRefresh: forceRefresh,
       );
@@ -991,9 +1115,12 @@ class HomeNotifier extends Notifier<HomeState> {
         clearHouseStatusError: true,
       );
       if (updatedAddress != null &&
-          updatedAddress.primaryGroup != state.currentGroup &&
-          !updatedAddress.groups.contains(state.currentGroup)) {
-        await changeGroup(updatedAddress.primaryGroup);
+          updatedAddress.primaryGroup.isNotEmpty &&
+          (updatedAddress.region != state.currentRegion ||
+              (updatedAddress.primaryGroup != state.currentGroup &&
+                  !updatedAddress.groups.contains(state.currentGroup)))) {
+        await changeGroup(updatedAddress.primaryGroup,
+            region: updatedAddress.region);
       }
     } catch (error) {
       AppLogger.w('Cannot refresh active house status: ${error.runtimeType}',
@@ -1055,12 +1182,26 @@ class HomeNotifier extends Notifier<HomeState> {
       AppLogger.e("Error loading SharedPreferences", tag: 'Main', error: e);
     }
 
+    final previousRegion = state.currentRegion;
     final previousGroup = state.currentGroup;
     bool groupChanged = false;
 
     if (prefs != null) {
-      final activeGroup = state.activeAddress?.primaryGroup;
-      final savedGroup = activeGroup ?? prefs.getString('selected_group') ?? "GPV2.1";
+      final activeAddr = state.activeAddress;
+      final savedPref = prefs.getString('selected_group');
+      final DtekRegion savedRegion;
+      final String savedGroup;
+      if (activeAddr != null) {
+        savedRegion = activeAddr.region;
+        savedGroup = activeAddr.primaryGroup;
+      } else if (savedPref != null && savedPref.isNotEmpty) {
+        final parsed = parseQualifiedGroup(savedPref);
+        savedRegion = parsed.region;
+        savedGroup = parsed.group;
+      } else {
+        savedRegion = DtekRegion.krem;
+        savedGroup = 'GPV2.1';
+      }
       final savedNotifGroups =
           PreferencesHelper.getActiveNotificationGroups(prefs);
       final hideHouseCard =
@@ -1070,15 +1211,22 @@ class HomeNotifier extends Notifier<HomeState> {
               false;
       final hideEmergencyBanner =
           prefs.getBool(PreferencesHelper.hideEmergencyAlertBannerKey) ?? false;
-      groupChanged = savedGroup != previousGroup;
+      groupChanged =
+          savedRegion != previousRegion || savedGroup != previousGroup;
 
       state = state.copyWith(
+        currentRegion: savedRegion,
         currentGroup: savedGroup,
+        isDtekVerificationRequired:
+            _verificationByRegion[savedRegion] ?? false,
         notificationGroups: savedNotifGroups,
         hideHouseStatusCard: hideHouseCard,
         alwaysShowHouseStatusCard: alwaysShowHouseCard,
         hideEmergencyAlertBanner: hideEmergencyBanner,
       );
+      if (savedRegion != previousRegion) {
+        _syncEmergencyStateForActiveRegion();
+      }
     }
 
     if (state.activeAddress != null) {
@@ -1118,7 +1266,7 @@ class HomeNotifier extends Notifier<HomeState> {
         displayed.dataSourceMode != DataSourceMode.predicted) {
       return null;
     }
-    final value = displayed.allSchedules[displayed.currentGroup];
+    final value = displayed.currentFullSchedule;
     if (value == null) return null;
     final dayType =
         displayed.viewMode == ScheduleViewMode.tomorrow ? 'tomorrow' : 'today';
@@ -1129,7 +1277,7 @@ class HomeNotifier extends Notifier<HomeState> {
     }
     try {
       return ScheduleChangeEvent.fromSchedule(
-          displayed.currentGroup, value, dayType, viewedAt);
+          displayed.qualifiedCurrentGroup, value, dayType, viewedAt);
     } on FormatException {
       // Manual schedules have no verifiable DTEK publication to acknowledge.
       return null;
@@ -1238,12 +1386,12 @@ class HomeNotifier extends Notifier<HomeState> {
     if (isCachedData) return;
     await _scheduleNotificationCoordinator.handleScheduleUpdate(
       allSchedules: allData,
-      currentGroup: state.currentGroup,
+      currentGroup: state.qualifiedCurrentGroup,
     );
     if (!ref.mounted) return;
     _achievementService.checkAll(
       schedules: state.allSchedules,
-      currentGroup: state.currentGroup,
+      currentGroup: state.qualifiedCurrentGroup,
     );
   }
 
@@ -1370,7 +1518,7 @@ class HomeNotifier extends Notifier<HomeState> {
     final cached = await _scheduleSyncService.loadCachedData();
     if (!ref.mounted) return;
     if (cached.isNotEmpty) {
-      final current = cached[state.currentGroup];
+      final current = cached[state.qualifiedCurrentGroup];
       final msg = current != null
           ? "З пам'яті: ${current.lastUpdatedSource}"
           : "З пам'яті (дані завантажено)";
@@ -1393,15 +1541,24 @@ class HomeNotifier extends Notifier<HomeState> {
   Future<void> refreshVersionsForCurrentMode() async {
     final requestId = ++_historyLoadRequestId;
     final targetDate = state.displayDate;
-    final groupAtCall = state.currentGroup;
+    final groupAtCall = state.qualifiedCurrentGroup;
     final modeAtCall = state.viewMode;
-    final versions = await _historyService.getVersionsForDate(
-        targetDate, state.currentGroup);
+    if (groupAtCall.isEmpty) {
+      state = state.copyWith(
+        historyVersions: const [],
+        selectedVersionIndex: -1,
+        clearHistorySchedule: true,
+      );
+      recalculateDisplayData();
+      return;
+    }
+    final versions =
+        await _historyService.getVersionsForDate(targetDate, groupAtCall);
     if (!ref.mounted) return;
     if (requestId != _historyLoadRequestId || state.viewMode != modeAtCall) {
       return;
     }
-    if (state.currentGroup != groupAtCall) return;
+    if (state.qualifiedCurrentGroup != groupAtCall) return;
     if (!DateUtils.isSameDay(targetDate, state.displayDate)) return;
 
     if (versions.isNotEmpty) {
@@ -1454,15 +1611,22 @@ class HomeNotifier extends Notifier<HomeState> {
     }
 
     final dateStr = AppFormatters.formatDateKey(targetDate);
-    final groupAtCall = state.currentGroup;
+    final groupAtCall = state.qualifiedCurrentGroup;
     final modeAtCall = state.viewMode;
+    if (groupAtCall.isEmpty) {
+      state = state.copyWith(
+        statusMessage: 'Чергу для цієї адреси не вказано',
+        statusColor: Colors.grey,
+      );
+      return;
+    }
     final updateTime = await _historyService.getLatestUpdatedAt(
-      groupKey: state.currentGroup,
+      groupKey: groupAtCall,
       targetDate: dateStr,
     );
     if (!ref.mounted) return;
 
-    if (state.currentGroup != groupAtCall ||
+    if (state.qualifiedCurrentGroup != groupAtCall ||
         state.viewMode != modeAtCall ||
         !DateUtils.isSameDay(targetDate, state.displayDate)) {
       return;
@@ -1494,9 +1658,8 @@ class HomeNotifier extends Notifier<HomeState> {
     } else if (updateTime != null) {
       msg = "Оновлено ДТЕК: $updateTime";
       color = Colors.green;
-    } else if (state.allSchedules.containsKey(state.currentGroup)) {
-      msg =
-          "Оновлено ДТЕК: ${state.allSchedules[state.currentGroup]!.lastUpdatedSource}";
+    } else if (state.currentFullSchedule != null) {
+      msg = "Оновлено ДТЕК: ${state.currentFullSchedule!.lastUpdatedSource}";
       color = state.isCachedData ? Colors.orange : Colors.green;
     }
 
@@ -1518,8 +1681,19 @@ class HomeNotifier extends Notifier<HomeState> {
   // --- LOAD HISTORY DATA ---
   Future<void> loadHistoryData(DateTime date) async {
     final requestId = ++_historyLoadRequestId;
-    final groupAtCall = state.currentGroup;
+    final groupAtCall = state.qualifiedCurrentGroup;
     final dateAtCall = date;
+    if (groupAtCall.isEmpty) {
+      state = state.copyWith(
+        isLoading: false,
+        clearHistorySchedule: true,
+        historyVersions: const [],
+        selectedVersionIndex: -1,
+        statusMessage: 'Чергу для цієї адреси не вказано',
+      );
+      recalculateDisplayData();
+      return;
+    }
 
     final sameContext = _versionsGroup == groupAtCall &&
         DateUtils.isSameDay(_versionsDate, date);
@@ -1534,10 +1708,10 @@ class HomeNotifier extends Notifier<HomeState> {
 
     try {
       final versions =
-          await _historyService.getVersionsForDate(date, state.currentGroup);
+          await _historyService.getVersionsForDate(date, groupAtCall);
       if (!ref.mounted) return;
       if (requestId != _historyLoadRequestId) return;
-      if (state.currentGroup != groupAtCall) return;
+      if (state.qualifiedCurrentGroup != groupAtCall) return;
       if (!DateUtils.isSameDay(dateAtCall, state.displayDate)) return;
 
       final dateStr = "${date.day}.${date.month}.${date.year}";
@@ -1567,7 +1741,7 @@ class HomeNotifier extends Notifier<HomeState> {
     } catch (e) {
       if (!ref.mounted) return;
       if (requestId == _historyLoadRequestId &&
-          state.currentGroup == groupAtCall &&
+          state.qualifiedCurrentGroup == groupAtCall &&
           DateUtils.isSameDay(dateAtCall, state.displayDate)) {
         state = state.copyWith(
           isLoading: false,
@@ -1763,7 +1937,7 @@ class HomeNotifier extends Notifier<HomeState> {
   Future<void> updateNotificationsOnly() =>
       _scheduleNotificationCoordinator.updateNotificationsOnly(
         allSchedules: state.allSchedules,
-        currentGroup: state.currentGroup,
+        currentGroup: state.qualifiedCurrentGroup,
       );
 }
 

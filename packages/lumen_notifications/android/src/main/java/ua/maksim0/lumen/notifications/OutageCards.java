@@ -16,7 +16,6 @@ final class OutageCards {
     private static final String LEGACY_EXPIRY = "lumen.legacy.expiry";
     private static final String REMINDER = "reminder";
     private static final String REMINDER_TAG = "lumen.reminder";
-    private static final int MERGED_BASE = 9200000;
 
     static StatusBarNotification[] active(Context c) {
         return c.getSystemService(NotificationManager.class).getActiveNotifications();
@@ -97,35 +96,55 @@ final class OutageCards {
         else if (Build.VERSION.SDK_INT < 26) OutageReceiver.scheduleExpiry(c, card.getId(), expires, card.getTag());
     }
 
-    private static JSONObject reminder(Context c, int group, int id, JSONObject signal, JSONObject policy)
+    private static boolean matchesPlan(JSONObject data, String planId) {
+        if (data == null || !REMINDER.equals(data.optString("kind"))) return false;
+        return planId.equals(OutageReceiver.planIdOfCard(data));
+    }
+
+    private static JSONObject reminder(Context c, String planId, int id, JSONObject signal, JSONObject policy)
             throws JSONException {
         boolean merged = policy.optBoolean("merge", true);
         long event = signal.getLong("event");
         long grace = merged || signal.getBoolean("last") ? policy.optInt("grace", 60) * 60000L : 0;
-        return new JSONObject(signal.toString()).put("kind", REMINDER).put("group", group)
+        JSONObject payload = new JSONObject(signal.toString()).put("kind", REMINDER)
                 .put("body", signal.optString("baseBody", signal.getString("body"))
-                        + (policy.optBoolean("houses", true) ? OutageReceiver.addressNote(c, group) : ""))
+                        + (policy.optBoolean("houses", true) ? OutageReceiver.addressNote(c, planId) : ""))
                 .put("baseBody", signal.optString("baseBody", signal.getString("body")))
-                .put("id", id).put("card", merged ? MERGED_BASE + group : id).put("tag", REMINDER_TAG)
-                .put("when", signal.getLong("fire")).put("expires", event + grace);
+                .put("id", id)
+                .put("card", merged ? OutageGroupKey.mergedCardId(planId) : id)
+                .put("tag", REMINDER_TAG)
+                .put("when", signal.getLong("fire"))
+                .put("expires", event + grace);
+        if (OutageGroupKey.isKemPlanId(planId)) {
+            payload.put("region", OutageGroupKey.REGION_KEM).put("groupKey", planId);
+            payload.remove("group");
+        } else {
+            payload.put("group", OutageGroupKey.parseLegacyGroup(planId));
+        }
+        return payload;
     }
 
     static void showReminder(Context c, int group, int id, JSONObject signal, JSONObject options)
             throws JSONException {
-        JSONObject next = reminder(c, group, id, signal, options);
+        showReminder(c, String.valueOf(group), id, signal, options);
+    }
+
+    static void showReminder(Context c, String planId, int id, JSONObject signal, JSONObject options)
+            throws JSONException {
+        JSONObject next = reminder(c, planId, id, signal, options);
         for (StatusBarNotification card : active(c)) {
             JSONObject data = meta(card);
-            if (data == null || !REMINDER.equals(data.optString("kind")) || data.optInt("group") != group) continue;
+            if (!matchesPlan(data, planId)) continue;
             if (data.getLong("event") != signal.getLong("event") && card.getId() != next.getInt("card")) remove(c, card);
         }
         post(c, next, Delivery.ALERT);
     }
 
-    static void reconcileReminders(Context c, int group, JSONObject signals, JSONObject policy, long day) throws JSONException {
+    static void reconcileReminders(Context c, String planId, JSONObject signals, JSONObject policy, long day) throws JSONException {
         JSONObject newest = null;
         for (StatusBarNotification card : active(c)) {
             JSONObject data = meta(card);
-            if (data == null || !REMINDER.equals(data.optString("kind")) || data.getInt("group") != group) continue;
+            if (!matchesPlan(data, planId)) continue;
             JSONObject signal = signals.optJSONObject(String.valueOf(data.getInt("id")));
             long event = data.getLong("event");
             int kind = data.getInt("id") % 10;
@@ -138,7 +157,7 @@ final class OutageCards {
                 remove(c, card);
                 continue;
             }
-            JSONObject next = reminder(c, group, data.getInt("id"), matchesPlan ? signal : data, policy);
+            JSONObject next = reminder(c, planId, data.getInt("id"), matchesPlan ? signal : data, policy);
             if (next.getLong("expires") <= now) {
                 remove(c, card);
             } else if (card.getId() != next.getInt("card")) {
@@ -159,25 +178,39 @@ final class OutageCards {
 
     private static boolean allowed(JSONObject data, JSONObject options) throws JSONException {
         switch (data.getString("kind")) {
-            case REMINDER: return OutageReceiver.enabled(options, data.getInt("group"));
-            case "schedule":
+            case REMINDER: {
+                String planId = OutageReceiver.planIdOfCard(data);
+                return planId != null && OutageReceiver.enabled(options, planId);
+            }
+            case "schedule": {
                 String date = data.getString("date");
                 String today = options.optString("today", date);
-                return date.compareTo(today) >= 0 && OutageReceiver.enabled(options, data.getInt("group"))
+                String planId = OutageReceiver.planIdOfCard(data);
+                return date.compareTo(today) >= 0 && planId != null
+                        && OutageReceiver.enabled(options, planId)
                         && options.optBoolean(date.equals(today) ? "notifyToday" : "notifyTomorrow", true);
+            }
             case "house": return options.optBoolean("houses", true);
-            case "emergency": return options.optBoolean("emergency", true);
+            case "emergency": {
+                if (OutageGroupKey.REGION_KEM.equals(data.optString("region"))) {
+                    return options.optBoolean("emergencyKem", options.optBoolean("emergency", true));
+                }
+                return options.optBoolean("emergency", true);
+            }
             default: return false;
         }
     }
 
     static java.util.Map<String, Object> visibleReminder(Context c, int group) throws JSONException {
+        return visibleReminder(c, String.valueOf(group));
+    }
+
+    static java.util.Map<String, Object> visibleReminder(Context c, String planId) throws JSONException {
         long newest = -1;
         java.util.Map<String, Object> event = null;
         for (StatusBarNotification card : active(c)) {
             JSONObject data = meta(card);
-            if (data == null || !REMINDER.equals(data.optString("kind")) || data.optInt("group") != group ||
-                    data.getLong("when") <= newest) continue;
+            if (!matchesPlan(data, planId) || data.getLong("when") <= newest) continue;
             newest = data.getLong("when");
             int kind = data.getInt("id") % 10;
             event = new java.util.HashMap<>();

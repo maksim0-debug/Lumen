@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../models/address_models.dart';
+import '../models/dtek_region.dart';
 import 'app_logger.dart';
 import 'history_service.dart';
 import 'preferences_helper.dart';
@@ -14,12 +15,16 @@ import 'preferences_helper.dart';
 @immutable
 class AddressCityDefaults {
   final String? initialCity;
+  final DtekRegion? initialRegion;
   final List<String> recentCities;
+  final List<({DtekRegion region, String city})> recentEntries;
   final bool hasSavedCities;
 
   const AddressCityDefaults({
     this.initialCity,
+    this.initialRegion,
     this.recentCities = const [],
+    this.recentEntries = const [],
     this.hasSavedCities = false,
   });
 }
@@ -62,6 +67,7 @@ class AddressStorageService {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS saved_addresses (
         id TEXT PRIMARY KEY,
+        region TEXT NOT NULL DEFAULT 'krem',
         city TEXT NOT NULL,
         street TEXT NOT NULL DEFAULT '',
         house TEXT NOT NULL DEFAULT '',
@@ -74,6 +80,15 @@ class AddressStorageService {
         created_at INTEGER NOT NULL DEFAULT 0
       )
     ''');
+    // Additive migration: legacy rows (even city='м. Київ') stay strictly 'krem'.
+    final columns = (await db.rawQuery('PRAGMA table_info(saved_addresses)'))
+        .map((column) => column['name'])
+        .toSet();
+    if (!columns.contains('region')) {
+      await db.execute(
+        "ALTER TABLE saved_addresses ADD COLUMN region TEXT NOT NULL DEFAULT 'krem'",
+      );
+    }
     await db.execute('''
       CREATE TABLE IF NOT EXISTS address_outage_state (
         address_id TEXT PRIMARY KEY,
@@ -135,8 +150,17 @@ class AddressStorageService {
     }
   }
 
+  /// Returns distinct regions present across all persisted saved addresses.
+  Future<Set<DtekRegion>> getActiveRegions() async {
+    final db = await _open();
+    final rows = await db.rawQuery('SELECT DISTINCT region FROM saved_addresses');
+    return {
+      for (final row in rows) DtekRegion.fromId(row['region'] as String?),
+    };
+  }
+
   /// Saves a new or updated address. If an address with the same physical
-  /// `(city, street, house)` already exists, updates it in place instead of duplicating.
+  /// `(region, city, street, house)` already exists, updates it in place instead of duplicating.
   Future<SavedAddress> saveAddress(SavedAddress address) async {
     final db = await _open();
     final saved = await db.transaction<SavedAddress>((txn) async {
@@ -176,7 +200,7 @@ class AddressStorageService {
 
       await txn.insert(
         'saved_addresses',
-        effective.toDbRow(),
+        effective.toDbRow(includeRegion: true),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       return effective;
@@ -376,48 +400,74 @@ class AddressStorageService {
     required Iterable<SavedAddress> savedAddresses,
     SavedAddress? activeAddress,
     String? lastSelectedCity,
+    DtekRegion? lastSelectedRegion,
   }) {
-    final seen = <String>{};
+    final seenCities = <String>{};
     final savedCities = <String>[];
+    final seenEntries = <String>{};
+    final savedEntries = <({DtekRegion region, String city})>[];
 
-    void addCandidate(String? raw) {
+    void addCandidate(DtekRegion region, String? raw) {
       final trimmed = raw?.trim();
       if (trimmed == null || trimmed.isEmpty) return;
-      if (seen.add(trimmed.toLowerCase())) {
+      final lower = trimmed.toLowerCase();
+      if (seenCities.add(lower)) {
         savedCities.add(trimmed);
+      }
+      if (seenEntries.add('${region.id}|$lower')) {
+        savedEntries.add((region: region, city: trimmed));
       }
     }
 
-    addCandidate(activeAddress?.city);
+    if (activeAddress != null) {
+      addCandidate(activeAddress.region, activeAddress.city);
+    }
     for (final address in savedAddresses) {
-      addCandidate(address.city);
+      addCandidate(address.region, address.city);
     }
 
     final normalizedLast = lastSelectedCity?.trim();
     final hasLast = normalizedLast != null && normalizedLast.isNotEmpty;
 
     if (savedCities.isNotEmpty) {
-      final ordered = List<String>.from(savedCities);
+      final orderedCities = List<String>.from(savedCities);
+      final orderedEntries =
+          List<({DtekRegion region, String city})>.from(savedEntries);
       if (hasLast) {
         final targetKey = normalizedLast.toLowerCase();
-        final matchIndex =
-            ordered.indexWhere((c) => c.toLowerCase() == targetKey);
-        if (matchIndex > 0) {
-          final match = ordered.removeAt(matchIndex);
-          ordered.insert(0, match);
+        final cityIndex =
+            orderedCities.indexWhere((c) => c.toLowerCase() == targetKey);
+        if (cityIndex > 0) {
+          final match = orderedCities.removeAt(cityIndex);
+          orderedCities.insert(0, match);
+        }
+        final entryIndex = orderedEntries.indexWhere((e) =>
+            e.city.toLowerCase() == targetKey &&
+            (lastSelectedRegion == null || e.region == lastSelectedRegion));
+        if (entryIndex > 0) {
+          final match = orderedEntries.removeAt(entryIndex);
+          orderedEntries.insert(0, match);
         }
       }
+      final singleEntry =
+          orderedEntries.length == 1 ? orderedEntries.single : null;
       return AddressCityDefaults(
-        initialCity: ordered.length == 1 ? ordered.single : null,
-        recentCities: List.unmodifiable(ordered),
+        initialCity: orderedCities.length == 1 ? orderedCities.single : null,
+        initialRegion: singleEntry?.region,
+        recentCities: List.unmodifiable(orderedCities),
+        recentEntries: List.unmodifiable(orderedEntries),
         hasSavedCities: true,
       );
     }
 
     if (hasLast) {
+      final fallbackRegion = lastSelectedRegion ?? DtekRegion.krem;
       return AddressCityDefaults(
         initialCity: normalizedLast,
+        initialRegion: lastSelectedRegion,
         recentCities: List.unmodifiable([normalizedLast]),
+        recentEntries:
+            List.unmodifiable([(region: fallbackRegion, city: normalizedLast)]),
         hasSavedCities: false,
       );
     }

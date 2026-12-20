@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import '../../models/analytics_models.dart';
+import '../../models/dtek_region.dart';
 import '../../services/app_logger.dart';
 import '../../utils/app_formatters.dart';
 
@@ -261,7 +262,7 @@ class _ScheduleDeviationSectionState extends State<ScheduleDeviationSection> {
                       _exclusionLabel(reason), '${balance.exclusions[reason]}'),
               const SizedBox(height: 8),
               Text(
-                  'Записи датчика ↔ ${AppFormatters.formatGroupName(widget.groupKey)}. '
+                  'Записи датчика ↔ ${parseQualifiedGroup(widget.groupKey).region == DtekRegion.kem ? AppFormatters.formatGroupBadge(widget.groupKey) : AppFormatters.formatGroupName(widget.groupKey)}. '
                   'Відсоток розраховано від запланованого часу зі світлом. '
                   'Порівняння з останнім збереженим графіком; історичні стани '
                   'датчика діють до наступної події в межах доступних спостережень.',

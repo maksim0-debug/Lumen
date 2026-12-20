@@ -55,6 +55,7 @@ class ScheduleReminderPlan {
     required ReminderPreferences preferences,
     String titlePrefix = '',
     bool androidCards = false,
+    int? idBase,
   }) {
     final today = schedule.today.toSlots();
     final slots = [...today, ...schedule.tomorrow.toSlots()];
@@ -100,7 +101,7 @@ class ScheduleReminderPlan {
     }
 
     final result = <ScheduleReminder>[];
-    final prefix = groupIndex * 100000;
+    final prefix = idBase ?? groupIndex * 100000;
     int idFor(int slot, int kind) =>
         prefix + slot ~/ 2 * 1000 + slot % 2 * 300 + kind;
 

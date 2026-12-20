@@ -1,6 +1,7 @@
 import 'schedule_clock.dart';
 import 'package:flutter/material.dart';
 import '../models/data_source_mode.dart';
+import '../models/dtek_region.dart';
 import '../models/interval_info.dart';
 import '../models/power_event.dart';
 import '../models/schedule_status.dart';
@@ -341,7 +342,10 @@ class ScheduleCalculationService {
 
     final List<String> headerParts = [];
     if (group != null && group.trim().isNotEmpty) {
-      headerParts.add(AppFormatters.formatGroupName(group));
+      final parsed = parseQualifiedGroup(group);
+      headerParts.add(parsed.region == DtekRegion.kem
+          ? AppFormatters.formatGroupBadge(group, region: parsed.region)
+          : AppFormatters.formatGroupName(group));
     }
     if (date != null) {
       headerParts.add(AppFormatters.formatDate(date));

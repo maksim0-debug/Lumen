@@ -4,9 +4,12 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 
+import '../models/dtek_region.dart';
 import 'address_outage_notification_service.dart';
 import 'app_logger.dart';
+import 'emergency_status_service.dart';
 import 'parser_service.dart';
+import 'preferences_helper.dart';
 import 'schedule_sync_service.dart';
 import 'emergency_notification_service.dart';
 
@@ -73,6 +76,8 @@ class DesktopAdminConfig {
 
 /// Publishes desktop fetches through the same stream used by UI and SSE.
 class DesktopSyncService {
+  static const int maxResponseBytes = 256 * 1024; // 256 KiB response cap for KEM.
+
   static final DesktopSyncService _instance = DesktopSyncService._internal();
   factory DesktopSyncService() => _instance;
   DesktopSyncService._internal()
@@ -80,37 +85,72 @@ class DesktopSyncService {
         interval = const Duration(minutes: 8),
         maxJitter = const Duration(seconds: 90),
         requestTimeout = const Duration(seconds: 75),
-        _fetch = ScheduleSyncService().fetchSnapshotAndPublish,
-        _notifyEmergency = EmergencyNotificationService().notifyLatest,
+        _fetchRegion = ((region) =>
+            ScheduleSyncService().fetchSnapshotAndPublish(region: region)),
+        _notifyEmergencyForRegion = _defaultNotifyEmergencyForRegion,
         _checkMonitoredAddresses =
             AddressOutageNotificationService().checkAllMonitoredAddresses,
         _loadConfig = DesktopAdminConfig.loadFromFile,
-        _isVerificationPaused = ParserService().isInteractiveChallengePaused,
+        _isRegionVerificationPaused = ((region) =>
+            ParserService.forRegion(region).isInteractiveChallengePaused()),
+        _getActiveRegions = _defaultActiveRegions,
         _random = Random();
 
   @visibleForTesting
   DesktopSyncService.forTesting({
-    required Future<ParserFetchResult> Function() fetch,
+    Future<ParserFetchResult> Function()? fetch,
+    Future<ParserFetchResult> Function(DtekRegion region)? fetchRegion,
     required Future<DesktopAdminConfig?> Function() loadConfig,
     Future<void> Function()? notifyEmergency,
+    Future<void> Function(DtekRegion region)? notifyEmergencyForRegion,
     Future<void> Function()? checkMonitoredAddresses,
     bool Function()? isVerificationPaused,
+    bool Function(DtekRegion region)? isRegionVerificationPaused,
+    Future<Set<DtekRegion>> Function()? getActiveRegions,
     this.startDelay = const Duration(seconds: 20),
     this.interval = const Duration(minutes: 8),
     this.maxJitter = Duration.zero,
     this.requestTimeout = const Duration(seconds: 75),
-  })  : _fetch = fetch,
-        _notifyEmergency = notifyEmergency ?? (() async {}),
+  })  : assert(fetch != null || fetchRegion != null,
+            'Provide either fetch or fetchRegion'),
+        _fetchRegion = fetchRegion ?? ((_) => fetch!()),
+        _notifyEmergencyForRegion = notifyEmergencyForRegion ??
+            (notifyEmergency != null
+                ? ((_) => notifyEmergency())
+                : ((_) async {})),
         _checkMonitoredAddresses = checkMonitoredAddresses ?? (() async {}),
         _loadConfig = loadConfig,
-        _isVerificationPaused = isVerificationPaused ?? (() => false),
+        _isRegionVerificationPaused = isRegionVerificationPaused ??
+            (isVerificationPaused != null
+                ? ((_) => isVerificationPaused())
+                : ((_) => false)),
+        _getActiveRegions =
+            getActiveRegions ?? (() async => const {DtekRegion.krem}),
         _random = Random(0);
 
-  final Future<ParserFetchResult> Function() _fetch;
-  final Future<void> Function() _notifyEmergency;
+  static Future<Set<DtekRegion>> _defaultActiveRegions() async {
+    final active = await PreferencesHelper.resolveActiveRegions();
+    return {DtekRegion.krem, ...active};
+  }
+
+  static Future<void> _defaultNotifyEmergencyForRegion(DtekRegion region) async {
+    if (region == DtekRegion.krem) {
+      await EmergencyNotificationService().notifyLatest();
+      return;
+    }
+    final status = await EmergencyStatusService().read(region: region);
+    if (status.active != null &&
+        status.isFreshAt(DateTime.now().millisecondsSinceEpoch)) {
+      await EmergencyNotificationService().notifyStatus(status);
+    }
+  }
+
+  final Future<ParserFetchResult> Function(DtekRegion region) _fetchRegion;
+  final Future<void> Function(DtekRegion region) _notifyEmergencyForRegion;
   final Future<void> Function() _checkMonitoredAddresses;
   final Future<DesktopAdminConfig?> Function() _loadConfig;
-  final bool Function() _isVerificationPaused;
+  final bool Function(DtekRegion region) _isRegionVerificationPaused;
+  final Future<Set<DtekRegion>> Function() _getActiveRegions;
   final Random _random;
   final Duration startDelay;
   final Duration interval;
@@ -118,7 +158,7 @@ class DesktopSyncService {
   final Duration requestTimeout;
   Timer? _startTimer;
   Timer? _periodicTimer;
-  HttpClient? _activeClient;
+  final Set<HttpClient> _activeClients = {};
   bool _isSyncing = false;
   bool _initialized = false;
   int _generation = 0;
@@ -149,51 +189,73 @@ class DesktopSyncService {
 
   Future<void> syncNow() async {
     if (!isSupported || _isSyncing) return;
-    if (_isVerificationPaused()) {
-      AppLogger.w(
-        'Desktop synchronization paused pending manual DTEK security verification',
-        tag: 'DesktopSync',
-      );
-      return;
-    }
     _isSyncing = true;
     final generation = _generation;
-    Future<void>? emergencyDelivery;
     try {
-      final result = await _fetch().timeout(const Duration(seconds: 90));
-      if (generation != _generation ||
-          (result.schedules.isEmpty && result.emergency == null)) {
-        return;
+      final activeRegions = await _getActiveRegions();
+      final regions = (activeRegions.isEmpty
+              ? const [DtekRegion.krem]
+              : activeRegions.toList())
+        ..sort((a, b) => a.index.compareTo(b.index));
+
+      var checkedAddresses = false;
+      for (final region in regions) {
+        if (generation != _generation) return;
+        if (_isRegionVerificationPaused(region)) {
+          AppLogger.w(
+            'Desktop synchronization (${region.id}) paused pending manual DTEK security verification',
+            tag: 'DesktopSync',
+          );
+          continue;
+        }
+        Future<void>? emergencyDelivery;
+        try {
+          final result = await _fetchRegion(region)
+              .timeout(const Duration(seconds: 90));
+          if (generation != _generation ||
+              (result.schedules.isEmpty && result.emergency == null)) {
+            continue;
+          }
+          // Both effects consume an already accepted fetch. A slow Worker must
+          // not delay the local alert, nor may an OS display delay publication.
+          final publication =
+              _publishFetchedResult(result, generation, region: region);
+          emergencyDelivery = _deliverEmergency(generation, region: region);
+          final addressCheck = !checkedAddresses
+              ? (() {
+                  checkedAddresses = true;
+                  return _checkAddresses(generation);
+                })()
+              : null;
+          await publication;
+          if (addressCheck != null) await addressCheck;
+        } on DtekVerificationRequiredException {
+          AppLogger.w(
+            'Desktop synchronization (${region.id}) paused: DTEK requires manual security verification',
+            tag: 'DesktopSync',
+          );
+        } catch (error) {
+          AppLogger.w('Desktop synchronization (${region.id}) failed: $error',
+              tag: 'DesktopSync');
+        } finally {
+          // Source failure must not strand a previously stored delivery failure.
+          // notifyLatest independently rejects expired/already acknowledged data;
+          // this retry does not treat the failed fetch as a new observation.
+          await (emergencyDelivery ??
+              _deliverEmergency(generation, region: region));
+        }
       }
-      // Both effects consume an already accepted fetch. A slow Worker must
-      // not delay the local alert, nor may an OS display delay publication.
-      final publication = _publishFetchedResult(result, generation);
-      emergencyDelivery = _deliverEmergency(generation);
-      final addressCheck = _checkAddresses(generation);
-      await publication;
-      await addressCheck;
-    } on DtekVerificationRequiredException {
-      AppLogger.w(
-        'Desktop synchronization paused: DTEK requires manual security verification',
-        tag: 'DesktopSync',
-      );
-    } catch (error) {
-      AppLogger.w('Desktop synchronization failed: $error', tag: 'DesktopSync');
     } finally {
-      try {
-        // Source failure must not strand a previously stored delivery failure.
-        // notifyLatest independently rejects expired/already acknowledged data;
-        // this retry does not treat the failed fetch as a new observation.
-        await (emergencyDelivery ?? _deliverEmergency(generation));
-      } finally {
-        _isSyncing = false;
-      }
+      _isSyncing = false;
     }
   }
 
   /// Publishes a schedule snapshot captured after the user manually completed
   /// DTEK's visible security verification screen.
-  Future<bool> publishVerifiedResult(ParserFetchResult result) async {
+  Future<bool> publishVerifiedResult(
+    ParserFetchResult result, {
+    DtekRegion region = DtekRegion.krem,
+  }) async {
     if (!isSupported ||
         (result.schedules.isEmpty && result.emergency == null)) {
       return false;
@@ -201,32 +263,39 @@ class DesktopSyncService {
     final generation = _generation;
     var publishedToWorker = false;
     try {
-      publishedToWorker = await _publishFetchedResult(result, generation);
+      publishedToWorker =
+          await _publishFetchedResult(result, generation, region: region);
     } catch (error) {
       AppLogger.w('Desktop verified snapshot publication failed: $error',
           tag: 'DesktopSync');
     }
-    unawaited(_deliverEmergency(generation));
+    unawaited(_deliverEmergency(generation, region: region));
     unawaited(_checkAddresses(generation));
     return publishedToWorker;
   }
 
   Future<bool> _publishFetchedResult(
-      ParserFetchResult result, int generation) async {
+    ParserFetchResult result,
+    int generation, {
+    DtekRegion region = DtekRegion.krem,
+  }) async {
     final config = await _loadConfig().timeout(const Duration(seconds: 10));
     if (generation != _generation || config == null || result.html == null) {
       return false;
     }
-    await pushToWorker(config, result.html!);
+    await pushToWorker(config, result.html!, region: region);
     return true;
   }
 
-  Future<void> _deliverEmergency(int generation) async {
+  Future<void> _deliverEmergency(
+    int generation, {
+    DtekRegion region = DtekRegion.krem,
+  }) async {
     if (generation != _generation) return;
     try {
-      await _notifyEmergency();
+      await _notifyEmergencyForRegion(region);
     } catch (error, stack) {
-      AppLogger.e('Desktop emergency notification failed',
+      AppLogger.e('Desktop emergency notification failed (${region.id})',
           tag: 'DesktopSync', error: error, stackTrace: stack);
     }
   }
@@ -242,18 +311,29 @@ class DesktopSyncService {
   }
 
   @visibleForTesting
-  Future<void> pushToWorker(DesktopAdminConfig config, String html) async {
+  Future<void> pushToWorker(
+    DesktopAdminConfig config,
+    String html, {
+    DtekRegion region = DtekRegion.krem,
+  }) async {
+    final maxBytes = DtekRegionConfig.forRegion(region).maxHtmlBytes;
     final bytes = utf8.encode(html);
-    if (bytes.isEmpty || bytes.length > 2 * 1024 * 1024) {
-      throw const FormatException('HTML body must be between 1 byte and 2 MiB');
+    if (bytes.isEmpty || bytes.length > maxBytes) {
+      throw FormatException(
+        'HTML body must be between 1 byte and ${maxBytes ~/ (1024 * 1024)} MiB',
+      );
     }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
-    _activeClient = client;
+    _activeClients.add(client);
     try {
       await (() async {
-        final request = await client.postUrl(config.endpoint
-            .replace(queryParameters: {'source': 'desktop_bridge'}));
+        final query = {
+          if (region != DtekRegion.krem) 'region': region.id,
+          'source': 'desktop_bridge',
+        };
+        final request =
+            await client.postUrl(config.endpoint.replace(queryParameters: query));
         request.followRedirects = false;
         request.headers.contentType =
             ContentType('text', 'html', charset: 'utf-8');
@@ -263,8 +343,8 @@ class DesktopSyncService {
         final response = await request.close();
         final chunks = <int>[];
         await for (final chunk in response) {
-          if (chunks.length + chunk.length > 64 * 1024) {
-            throw const FormatException('Worker response exceeds 64 KiB');
+          if (chunks.length + chunk.length > maxResponseBytes) {
+            throw const FormatException('Worker response exceeds 256 KiB');
           }
           chunks.addAll(chunk);
         }
@@ -280,13 +360,14 @@ class DesktopSyncService {
           throw HttpException(
               'Worker did not complete synchronization (HTTP ${response.statusCode})');
         }
-        AppLogger.i('Desktop schedule synchronized with Worker',
+        AppLogger.i(
+            'Desktop schedule (${region.id}) synchronized with Worker',
             tag: 'DesktopSync');
       })()
           .timeout(requestTimeout);
     } finally {
       client.close(force: true);
-      if (identical(_activeClient, client)) _activeClient = null;
+      _activeClients.remove(client);
     }
   }
 
@@ -297,6 +378,9 @@ class DesktopSyncService {
     _periodicTimer?.cancel();
     _startTimer = null;
     _periodicTimer = null;
-    _activeClient?.close(force: true);
+    for (final client in List.of(_activeClients)) {
+      client.close(force: true);
+    }
+    _activeClients.clear();
   }
 }

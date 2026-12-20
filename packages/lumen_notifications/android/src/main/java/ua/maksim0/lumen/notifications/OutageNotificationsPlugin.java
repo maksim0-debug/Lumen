@@ -24,7 +24,7 @@ public final class OutageNotificationsPlugin implements FlutterPlugin {
                         case "policy": OutageReceiver.applyPolicy(context, args); break;
                         case "info": OutageCards.showInfo(context, args); break;
                         case "visibleReminder":
-                            result.success(OutageCards.visibleReminder(context, args.getInt("group"))); return;
+                            result.success(OutageCards.visibleReminder(context, OutageReceiver.resolvePlanId(args))); return;
                         case "addressScope": OutageReceiver.addressScope(context, args); break;
                         case "refresh": OutageCards.refresh(context, args); break;
                         case "dismiss": OutageCards.dismiss(context, args); break;

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../models/address_models.dart';
+import '../../models/dtek_region.dart';
 import '../../services/schedule_clock.dart';
 import '../../utils/app_formatters.dart';
 
@@ -199,9 +200,13 @@ class HouseNoticeDialog extends StatelessWidget {
                   regionalEmergencyNoticeText.trim().isNotEmpty) ...[
                 const SizedBox(height: 14),
                 Text(
-                  isRegionalEmergencyPossible
-                      ? 'Загальне повідомлення ДТЕК по області (можливі екстрені)'
-                      : 'Загальне повідомлення ДТЕК по області (екстрені)',
+                  address.region == DtekRegion.kem
+                      ? (isRegionalEmergencyPossible
+                          ? 'Загальне повідомлення ДТЕК по м. Києву (можливі екстрені)'
+                          : 'Загальне повідомлення ДТЕК по м. Києву (екстрені)')
+                      : (isRegionalEmergencyPossible
+                          ? 'Загальне повідомлення ДТЕК по області (можливі екстрені)'
+                          : 'Загальне повідомлення ДТЕК по області (екстрені)'),
                   style: TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w600,

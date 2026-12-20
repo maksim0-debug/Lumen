@@ -6,11 +6,14 @@ import 'package:fl_chart/fl_chart.dart';
 import '../services/app_logger.dart';
 import '../services/analytics_service.dart';
 import '../models/analytics_models.dart';
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import '../models/power_event.dart';
+import '../services/history_service.dart';
 import '../services/parser_service.dart';
 import '../utils/app_formatters.dart';
 import 'achievements_screen.dart';
+import 'dialogs/queue_picker_sheet.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'shortcuts/app_intents.dart';
 import 'shortcuts/keyboard_shortcut_wrapper.dart';
@@ -72,10 +75,17 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   int _comparisonDays = 7; // default: week
   bool _comparisonLoading = false;
   bool _comparisonInitialized = false;
+  bool _comparisonShowAll = false;
+  final TextEditingController _comparisonSearchController =
+      TextEditingController();
 
+  late DtekRegion _currentRegion;
   late String _currentGroup;
+  List<String> _knownKemGroups = const [];
   int _loadRequestId = 0;
   bool _isNavigating = false;
+
+  String get _qualifiedGroup => qualifyGroup(_currentRegion, _currentGroup);
 
   void _openAchievements() {
     if (_isNavigating) return;
@@ -93,14 +103,47 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   @override
   void initState() {
     super.initState();
-    _currentGroup = widget.groupKey;
+    final parsed = parseQualifiedGroup(widget.groupKey);
+    _currentRegion = parsed.region;
+    _currentGroup = parsed.group;
     _tabController = TabController(length: 5, vsync: this);
+    _loadKnownKemGroups();
     _loadSavedMode();
+  }
+
+  Future<void> _loadKnownKemGroups() async {
+    try {
+      final lastKnown = await HistoryService().getLastKnownSchedules();
+      final kem = lastKnown.keys
+          .map(parseQualifiedGroup)
+          .where((p) => p.region == DtekRegion.kem && p.group.isNotEmpty)
+          .map((p) => p.group)
+          .toSet();
+      if (_currentRegion == DtekRegion.kem && _currentGroup.isNotEmpty) {
+        kem.add(_currentGroup);
+      }
+      if (mounted) {
+        setState(() {
+          _knownKemGroups = ParserService.sortGroupIds(kem);
+        });
+      }
+    } catch (_) {}
+  }
+
+  List<String> _availableGroupsFor(DtekRegion region) {
+    if (region == DtekRegion.krem) return ParserService.allGroups;
+    final set = <String>{..._knownKemGroups};
+    if (_currentRegion == DtekRegion.kem && _currentGroup.isNotEmpty) {
+      set.add(_currentGroup);
+    }
+    return ParserService.sortGroupIds(set);
   }
 
   void _cycleGroup(int direction) {
     if (direction == 0) return;
-    final next = ParserService.cycleGroup(_currentGroup, direction);
+    final groups = _availableGroupsFor(_currentRegion);
+    if (groups.isEmpty) return;
+    final next = ParserService.cycleGroupFor(groups, _currentGroup, direction);
     setState(() {
       _currentGroup = next;
     });
@@ -125,12 +168,14 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
 
   @override
   void dispose() {
+    _comparisonSearchController.dispose();
     _tabController.dispose();
     super.dispose();
   }
 
   Future<void> _loadAllData() async {
     final requestId = ++_loadRequestId;
+    final groupKey = _qualifiedGroup;
     setState(() {
       _isLoading = true;
       _error = null;
@@ -140,27 +185,27 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
       // Load all data in parallel where possible
       final results = await Future.wait([
         _analytics.getOutageStatsForToday(
-            mode: _currentMode, groupKey: _currentGroup), // 0
+            mode: _currentMode, groupKey: groupKey), // 0
         _analytics.getOutageStatsForPeriod(7,
-            mode: _currentMode, groupKey: _currentGroup), // 1
+            mode: _currentMode, groupKey: groupKey), // 1
         _analytics.getOutageStatsForPeriod(30,
-            mode: _currentMode, groupKey: _currentGroup), // 2
+            mode: _currentMode, groupKey: groupKey), // 2
         _analytics.getWorstDays(7,
-            mode: _currentMode, groupKey: _currentGroup), // 3
-        _analytics.getAccuracyScore(DateTime.now(), _currentGroup), // 4
-        _analytics.getAccuracyScoreForPeriod(7, _currentGroup), // 5
-        _analytics.getTimelineComparison(DateTime.now(), _currentGroup), // 6
-        _analytics.getRecords(mode: _currentMode, groupKey: _currentGroup), // 7
+            mode: _currentMode, groupKey: groupKey), // 3
+        _analytics.getAccuracyScore(DateTime.now(), groupKey), // 4
+        _analytics.getAccuracyScoreForPeriod(7, groupKey), // 5
+        _analytics.getTimelineComparison(DateTime.now(), groupKey), // 6
+        _analytics.getRecords(mode: _currentMode, groupKey: groupKey), // 7
         _analytics.getHeatmapData(_selectedHeatmapDays,
-            mode: _currentMode, groupKey: _currentGroup), // 8
+            mode: _currentMode, groupKey: groupKey), // 8
         _analytics.getDailyOutageHours(_selectedTrendDays,
-            mode: _currentMode, groupKey: _currentGroup), // 9
+            mode: _currentMode, groupKey: groupKey), // 9
         _analytics.getProductivityImpact(7,
-            mode: _currentMode, groupKey: _currentGroup), // 10
+            mode: _currentMode, groupKey: groupKey), // 10
         _analytics.getDailyOutageHours(_selectedAccuracyTrendDays,
-            mode: DataSourceMode.real, groupKey: _currentGroup), // 11
+            mode: DataSourceMode.real, groupKey: groupKey), // 11
         _analytics.getDailyOutageHours(_selectedAccuracyTrendDays,
-            mode: DataSourceMode.predicted, groupKey: _currentGroup), // 12
+            mode: DataSourceMode.predicted, groupKey: groupKey), // 12
       ]);
 
       if (mounted && requestId == _loadRequestId) {
@@ -299,32 +344,33 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
               const SizedBox(width: 8),
               Flexible(
                 flex: 2,
-                child: PopupMenuButton<String>(
-                  tooltip: 'Вибрати чергу',
-                  initialValue: _currentGroup,
-                  onSelected: (newGroup) {
-                    if (newGroup != _currentGroup) {
+                child: InkWell(
+                  key: const ValueKey('analytics_queue_selector'),
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () async {
+                    final selected = await QueuePickerSheet.showSingle(
+                      context,
+                      initialRegion: _currentRegion,
+                      currentGroup: _currentGroup,
+                      kremGroups: ParserService.allGroups,
+                      kemGroups: _knownKemGroups,
+                    );
+                    if (selected == null) return;
+                    if (selected.region != _currentRegion ||
+                        selected.bareGroup != _currentGroup) {
                       setState(() {
-                        _currentGroup = newGroup;
+                        _currentRegion = selected.region;
+                        _currentGroup = selected.bareGroup;
+                        _comparisonShowAll = false;
+                        _comparisonSearchController.clear();
+                        if (selected.region == DtekRegion.kem &&
+                            !_knownKemGroups.contains(selected.bareGroup)) {
+                          _knownKemGroups = ParserService.sortGroupIds(
+                              [..._knownKemGroups, selected.bareGroup]);
+                        }
                       });
                       _loadAllData();
                     }
-                  },
-                  itemBuilder: (context) {
-                    return ParserService.allGroups.map((group) {
-                      return PopupMenuItem<String>(
-                        value: group,
-                        child: Text(
-                          AppFormatters.formatGroupName(group),
-                          style: TextStyle(
-                            fontWeight: group == _currentGroup
-                                ? FontWeight.bold
-                                : FontWeight.normal,
-                            color: group == _currentGroup ? accentColor : null,
-                          ),
-                        ),
-                      );
-                    }).toList();
                   },
                   child: Container(
                     height: 36,
@@ -342,7 +388,10 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            AppFormatters.formatGroupName(_currentGroup),
+                            _currentRegion == DtekRegion.kem
+                                ? AppFormatters.formatGroupBadge(_currentGroup,
+                                    region: DtekRegion.kem, short: true)
+                                : AppFormatters.formatGroupName(_currentGroup),
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.bold,
@@ -470,13 +519,13 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
     setState(() {
       _selectedTrendDays = days;
     });
-    final expectedGroup = _currentGroup;
+    final expectedGroup = _qualifiedGroup;
     final expectedMode = _currentMode;
     try {
       final data = await _analytics.getDailyOutageHours(days,
           mode: expectedMode, groupKey: expectedGroup);
       if (mounted &&
-          _currentGroup == expectedGroup &&
+          _qualifiedGroup == expectedGroup &&
           _currentMode == expectedMode) {
         setState(() {
           _dailyTrend = data;
@@ -492,7 +541,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
     setState(() {
       _selectedAccuracyTrendDays = days;
     });
-    final expectedGroup = _currentGroup;
+    final expectedGroup = _qualifiedGroup;
     try {
       final results = await Future.wait([
         _analytics.getDailyOutageHours(days,
@@ -500,7 +549,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         _analytics.getDailyOutageHours(days,
             mode: DataSourceMode.predicted, groupKey: expectedGroup),
       ]);
-      if (mounted && _currentGroup == expectedGroup) {
+      if (mounted && _qualifiedGroup == expectedGroup) {
         setState(() {
           _accuracyTrendReal = results[0];
           _accuracyTrendPredicted = results[1];
@@ -832,7 +881,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         const SizedBox(height: 24),
 
         ScheduleDeviationSection(
-          groupKey: _currentGroup,
+          groupKey: _qualifiedGroup,
           revision: _loadRequestId,
           load: _analytics.getScheduleDeviation,
           initialPeriod: _deviationPeriod,
@@ -1624,7 +1673,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   }
 
   Future<void> _reloadHeatmap() async {
-    final expectedGroup = _currentGroup;
+    final expectedGroup = _qualifiedGroup;
     final expectedMode = _currentMode;
     final data = await _analytics.getHeatmapData(
       _selectedHeatmapDays,
@@ -1632,7 +1681,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
       groupKey: expectedGroup,
     );
     if (mounted &&
-        _currentGroup == expectedGroup &&
+        _qualifiedGroup == expectedGroup &&
         _currentMode == expectedMode) {
       setState(() => _heatmapData = data);
     }
@@ -1804,7 +1853,10 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         // Блок А: Фільтр періоду
         _buildSectionTitle('📊 Порівняння груп', isDark),
         const SizedBox(height: 8),
-        Text('Аналіз планових відключень для всіх груп ДТЕК',
+        Text(
+            _currentRegion == DtekRegion.kem
+                ? 'Аналіз планових відключень для черг м. Києва'
+                : 'Аналіз планових відключень для груп Київської області',
             style: TextStyle(fontSize: 12, color: Colors.grey.shade500)),
         const SizedBox(height: 16),
 
@@ -1897,18 +1949,27 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
     );
   }
 
+  List<GroupStats> _regionRankedGroups() {
+    final data = _comparisonData;
+    if (data == null) return const [];
+    return data.ranked
+        .where((g) => parseQualifiedGroup(g.groupKey).region == _currentRegion)
+        .toList();
+  }
+
   Widget _buildComparisonVerdict(bool isDark, Color accent) {
-    final data = _comparisonData!;
-    if (data.ranked.isEmpty) return _buildNoDataWidget();
+    final ranked = _regionRankedGroups();
+    if (ranked.isEmpty) return _buildNoDataWidget();
 
-    final best = data.ranked.first;
-    final worst = data.ranked.last;
+    final best = ranked.first;
+    final worst = ranked.last;
 
-    // Знаходимо групу користувача
-    final userGroup = data.ranked.firstWhere(
-      (g) => g.groupKey == _currentGroup,
-      orElse: () => data.ranked.first,
+    // Знаходимо групу користувача в активному регіоні
+    final targetKey = _qualifiedGroup;
+    final userIndex = ranked.indexWhere(
+      (g) => g.groupKey == targetKey || g.groupKey == _currentGroup,
     );
+    final userGroup = userIndex >= 0 ? ranked[userIndex] : ranked.first;
 
     // Різниця з лідером
     final diffWithBest = userGroup.totalOffMinutes - best.totalOffMinutes;
@@ -1917,8 +1978,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         : 0;
 
     // Позиція користувача
-    final userPosition =
-        data.ranked.indexWhere((g) => g.groupKey == _currentGroup) + 1;
+    final userPosition = userIndex >= 0 ? userIndex + 1 : 1;
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -2081,180 +2141,268 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   }
 
   Widget _buildComparisonRankedList(bool isDark, Color accent) {
-    final data = _comparisonData!;
-    if (data.ranked.isEmpty) return _buildNoDataWidget();
+    final ranked = _regionRankedGroups();
+    if (ranked.isEmpty) return _buildNoDataWidget();
 
-    final worstMinutes = data.ranked.last.totalOffMinutes;
+    final worstMinutes = ranked.last.totalOffMinutes;
+    final targetKey = _qualifiedGroup;
+    final query = _comparisonSearchController.text
+        .trim()
+        .toLowerCase()
+        .replaceFirst(RegExp(r'^(група|черга|gpv)\s*'), '')
+        .trim();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
-        borderRadius: BorderRadius.circular(20),
-        border:
-            Border.all(color: isDark ? Colors.white10 : Colors.grey.shade300),
-      ),
-      child: Column(
-        children: List.generate(data.ranked.length, (index) {
-          final group = data.ranked[index];
-          final position = index + 1;
-          final isUserGroup = group.groupKey == _currentGroup;
-          final progress =
-              worstMinutes > 0 ? group.totalOffMinutes / worstMinutes : 0.0;
+    final indexed = <(int position, GroupStats group)>[];
+    for (var i = 0; i < ranked.length; i++) {
+      final entry = ranked[i];
+      if (query.isEmpty ||
+          entry.displayName.toLowerCase().contains(query) ||
+          entry.groupKey.toLowerCase().contains(query)) {
+        indexed.add((i + 1, entry));
+      }
+    }
 
-          // Кольори для топ-3
-          Color positionColor;
-          IconData? positionIcon;
-          if (position == 1) {
-            positionColor = const Color(0xFFFFD700); // золото
-            positionIcon = Icons.emoji_events;
-          } else if (position == 2) {
-            positionColor = const Color(0xFFC0C0C0); // срібло
-            positionIcon = Icons.emoji_events;
-          } else if (position == 3) {
-            positionColor = const Color(0xFFCD7F32); // бронза
-            positionIcon = Icons.emoji_events;
-          } else {
-            positionColor = Colors.grey.shade500;
-            positionIcon = null;
-          }
+    const collapseLimit = 20;
+    final canCollapse = query.isEmpty && indexed.length > collapseLimit;
+    final visible = canCollapse && !_comparisonShowAll
+        ? indexed.take(collapseLimit).toList()
+        : indexed;
 
-          // Колір прогресс-бару
-          final barColor =
-              Color.lerp(Colors.green.shade400, Colors.red.shade400, progress)!;
-
-          return Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(
-              color: isUserGroup
-                  ? (isDark
-                      ? accent.withValues(alpha: 0.1)
-                      : accent.withValues(alpha: 0.05))
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (ranked.length > 15) ...[
+          TextField(
+            key: const ValueKey('analytics_comparison_search'),
+            controller: _comparisonSearchController,
+            decoration: InputDecoration(
+              hintText: 'Пошук черги (наприклад: 18.1)...',
+              prefixIcon: const Icon(Icons.search_rounded, size: 19),
+              suffixIcon: _comparisonSearchController.text.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear_rounded, size: 18),
+                      onPressed: () {
+                        _comparisonSearchController.clear();
+                        setState(() {});
+                      },
+                    )
                   : null,
-              border: Border(
-                bottom: BorderSide(
-                  color: isDark ? Colors.white10 : Colors.grey.shade200,
-                  width: index < data.ranked.length - 1 ? 0.5 : 0,
-                ),
-              ),
-              borderRadius: index == 0
-                  ? const BorderRadius.only(
-                      topLeft: Radius.circular(20),
-                      topRight: Radius.circular(20))
-                  : index == data.ranked.length - 1
-                      ? const BorderRadius.only(
-                          bottomLeft: Radius.circular(20),
-                          bottomRight: Radius.circular(20))
-                      : null,
+              isDense: true,
+              border:
+                  OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
             ),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    // Позиція
-                    SizedBox(
-                      width: 36,
-                      child: positionIcon != null
-                          ? Icon(positionIcon, color: positionColor, size: 22)
-                          : Center(
-                              child: Text(
-                                '$position',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: positionColor,
-                                ),
-                              ),
-                            ),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 12),
+        ],
+        Container(
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF1E1E1E) : Colors.grey.shade100,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+                color: isDark ? Colors.white10 : Colors.grey.shade300),
+          ),
+          child: visible.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(
+                    child: Text(
+                      'Чергу не знайдено',
+                      style: TextStyle(color: Colors.grey),
                     ),
-                    const SizedBox(width: 10),
-                    // Назва групи
-                    Expanded(
+                  ),
+                )
+              : ListView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: visible.length,
+                  itemBuilder: (context, index) {
+                    final (position, group) = visible[index];
+                    final isUserGroup = group.groupKey == targetKey ||
+                        group.groupKey == _currentGroup;
+                    final progress = worstMinutes > 0
+                        ? group.totalOffMinutes / worstMinutes
+                        : 0.0;
+
+                    Color positionColor;
+                    IconData? positionIcon;
+                    if (position == 1) {
+                      positionColor = const Color(0xFFFFD700);
+                      positionIcon = Icons.emoji_events;
+                    } else if (position == 2) {
+                      positionColor = const Color(0xFFC0C0C0);
+                      positionIcon = Icons.emoji_events;
+                    } else if (position == 3) {
+                      positionColor = const Color(0xFFCD7F32);
+                      positionIcon = Icons.emoji_events;
+                    } else {
+                      positionColor = Colors.grey.shade500;
+                      positionIcon = null;
+                    }
+
+                    final barColor = Color.lerp(
+                        Colors.green.shade400, Colors.red.shade400, progress)!;
+
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: isUserGroup
+                            ? (isDark
+                                ? accent.withValues(alpha: 0.1)
+                                : accent.withValues(alpha: 0.05))
+                            : null,
+                        border: Border(
+                          bottom: BorderSide(
+                            color:
+                                isDark ? Colors.white10 : Colors.grey.shade200,
+                            width: index < visible.length - 1 ? 0.5 : 0,
+                          ),
+                        ),
+                        borderRadius: index == 0
+                            ? const BorderRadius.only(
+                                topLeft: Radius.circular(20),
+                                topRight: Radius.circular(20))
+                            : index == visible.length - 1
+                                ? const BorderRadius.only(
+                                    bottomLeft: Radius.circular(20),
+                                    bottomRight: Radius.circular(20))
+                                : null,
+                      ),
                       child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
                             children: [
-                              Text(
-                                group.displayName,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: isUserGroup
-                                      ? FontWeight.w800
-                                      : FontWeight.w500,
-                                  color: isUserGroup
-                                      ? accent
-                                      : (isDark
-                                          ? Colors.white
-                                          : Colors.black87),
+                              SizedBox(
+                                width: 36,
+                                child: positionIcon != null
+                                    ? Icon(positionIcon,
+                                        color: positionColor, size: 22)
+                                    : Center(
+                                        child: Text(
+                                          '$position',
+                                          style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700,
+                                            color: positionColor,
+                                          ),
+                                        ),
+                                      ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Text(
+                                          group.displayName,
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: isUserGroup
+                                                ? FontWeight.w800
+                                                : FontWeight.w500,
+                                            color: isUserGroup
+                                                ? accent
+                                                : (isDark
+                                                    ? Colors.white
+                                                    : Colors.black87),
+                                          ),
+                                        ),
+                                        if (isUserGroup) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 6, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color:
+                                                  accent.withValues(alpha: 0.2),
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                            ),
+                                            child: Text('Ви',
+                                                style: TextStyle(
+                                                    fontSize: 10,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: accent)),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    if (group.daysWithData == 0)
+                                      Text('Немає даних',
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.grey.shade500)),
+                                  ],
                                 ),
                               ),
-                              if (isUserGroup) ...[
-                                const SizedBox(width: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: accent.withValues(alpha: 0.2),
-                                    borderRadius: BorderRadius.circular(6),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Text(
+                                    group.daysWithData > 0
+                                        ? group.totalFormatted
+                                        : '—',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: isDark
+                                          ? Colors.white70
+                                          : Colors.black87,
+                                    ),
                                   ),
-                                  child: Text('Ви',
-                                      style: TextStyle(
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w700,
-                                          color: accent)),
-                                ),
-                              ],
+                                  Text(
+                                    group.daysWithData > 0
+                                        ? '${group.offPercentage.toStringAsFixed(1)}%'
+                                        : '',
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: Colors.red.shade300),
+                                  ),
+                                ],
+                              ),
                             ],
                           ),
-                          if (group.daysWithData == 0)
-                            Text('Немає даних',
-                                style: TextStyle(
-                                    fontSize: 11, color: Colors.grey.shade500)),
+                          if (group.daysWithData > 0) ...[
+                            const SizedBox(height: 8),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(4),
+                              child: LinearProgressIndicator(
+                                value: progress.clamp(0.0, 1.0),
+                                minHeight: 6,
+                                backgroundColor: isDark
+                                    ? Colors.white10
+                                    : Colors.grey.shade300,
+                                valueColor:
+                                    AlwaysStoppedAnimation<Color>(barColor),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
-                    ),
-                    // Значення
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          group.daysWithData > 0 ? group.totalFormatted : '—',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                        Text(
-                          group.daysWithData > 0
-                              ? '${group.offPercentage.toStringAsFixed(1)}%'
-                              : '',
-                          style: TextStyle(
-                              fontSize: 11, color: Colors.red.shade300),
-                        ),
-                      ],
-                    ),
-                  ],
+                    );
+                  },
                 ),
-                // Прогресс-бар
-                if (group.daysWithData > 0) ...[
-                  const SizedBox(height: 8),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: LinearProgressIndicator(
-                      value: progress.clamp(0.0, 1.0),
-                      minHeight: 6,
-                      backgroundColor:
-                          isDark ? Colors.white10 : Colors.grey.shade300,
-                      valueColor: AlwaysStoppedAnimation<Color>(barColor),
-                    ),
-                  ),
-                ],
-              ],
+        ),
+        if (canCollapse)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Center(
+              child: TextButton(
+                key: const ValueKey('analytics_comparison_toggle_all'),
+                onPressed: () =>
+                    setState(() => _comparisonShowAll = !_comparisonShowAll),
+                child: Text(
+                  _comparisonShowAll
+                      ? 'Згорнути список'
+                      : 'Показати всі (${indexed.length})',
+                ),
+              ),
             ),
-          );
-        }),
-      ),
+          ),
+      ],
     );
   }
 

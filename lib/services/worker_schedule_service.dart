@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import '../models/schedule_snapshot.dart';
 import '../models/schedule_status.dart';
@@ -12,17 +13,27 @@ import 'schedule_ingestion_service.dart';
 class WorkerScheduleService {
   static const defaultEndpoint =
       'https://lumen-schedule-monitor.maksim0.workers.dev';
+  static const int maxResponseBytes = 1024 * 1024; // 1 MiB for 60+ queues × limit=32.
+
   final Uri endpoint;
+  final DtekRegion region;
   final ScheduleIngestionService ingestion;
   final EmergencyStatusService? emergencyStatus;
   final Future<Object?> Function(Uri)? request;
   WorkerScheduleService(
       {Uri? endpoint,
+      this.region = DtekRegion.krem,
       ScheduleIngestionService? ingestion,
       this.emergencyStatus,
       this.request})
       : endpoint = endpoint ?? Uri.parse(defaultEndpoint),
         ingestion = ingestion ?? ScheduleIngestionService();
+
+  Uri _snapshotUri() {
+    final base = endpoint.resolve('/api/v1/snapshot');
+    if (region == DtekRegion.krem) return base;
+    return base.replace(queryParameters: {'region': region.id});
+  }
 
   Future<Object?> _get(Uri uri) async {
     if (request != null) return request!(uri);
@@ -38,7 +49,7 @@ class WorkerScheduleService {
         }
         final bytes = <int>[];
         await for (final chunk in response) {
-          if (bytes.length + chunk.length > 128 * 1024) {
+          if (bytes.length + chunk.length > maxResponseBytes) {
             throw const FormatException('Schedule API response exceeds limit');
           }
           bytes.addAll(chunk);
@@ -54,7 +65,7 @@ class WorkerScheduleService {
   /// Latest state is independent of history recovery; a backfill failure never
   /// prevents a valid current graph from being used.
   Future<Map<String, FullSchedule>> fetch() async {
-    final raw = await _get(endpoint.resolve('/api/v1/snapshot'));
+    final raw = await _get(_snapshotUri());
     if (raw is! Map) {
       throw const FormatException('Invalid schedule API response');
     }
@@ -68,6 +79,9 @@ class WorkerScheduleService {
     }
     final snapshot =
         ScheduleSnapshot.parse(raw['snapshot'], now: ingestion.now());
+    if (snapshot.region != region) {
+      throw const FormatException('Worker snapshot region mismatch');
+    }
     if (!snapshot.isCurrent(ingestion.now())) {
       throw const FormatException(
           'Worker schedule is for an older calendar day');
@@ -79,7 +93,8 @@ class WorkerScheduleService {
           tag: 'ScheduleSync', error: error);
     }
     await _observeEmergency(raw['emergency']);
-    final schedules = await ingestion.history.getLastKnownSchedules();
+    final schedules =
+        await ingestion.history.getLastKnownSchedules(region: region);
     if (schedules.isEmpty) {
       throw const FormatException('No usable Worker schedules');
     }
@@ -103,6 +118,7 @@ class WorkerScheduleService {
     final observation = EmergencyObservation(
       active,
       observedAt,
+      region: region,
       confirmed: true,
       isPossible: isPossible,
       noticeText: noticeText,
@@ -122,7 +138,8 @@ class WorkerScheduleService {
     final db = await ingestion.history.database;
     await ScheduleIngestionService.createCursorSchema(db);
     final rows = await db.query('schedule_journal_cursor',
-        where: 'endpoint=?', whereArgs: [endpoint.toString()]);
+        where: 'endpoint=? AND region=?',
+        whereArgs: [endpoint.toString(), region.id]);
     var after = rows.isEmpty ? 0 : rows.single['sequence'] as int;
     String? journal = rows.isEmpty ? null : rows.single['journal_id'] as String;
     // Bound each invocation; subsequent periodic runs continue from committed pages.
@@ -130,6 +147,7 @@ class WorkerScheduleService {
       if (DateTime.now().isAfter(deadline)) return;
       final uri =
           endpoint.resolve('/api/v1/publications').replace(queryParameters: {
+        if (region != DtekRegion.krem) 'region': region.id,
         'after': '$after',
         'limit': '32',
         if (journal != null) 'journalId': journal,
@@ -167,7 +185,9 @@ class WorkerScheduleService {
       }
       var expected = reset || raw['gap'] == true ? oldest : after + 1;
       for (final value in values) {
-        if (value.journalId != newJournal || value.sequence != expected++) {
+        if (value.region != region ||
+            value.journalId != newJournal ||
+            value.sequence != expected++) {
           throw const FormatException('Non-contiguous journal page');
         }
       }
@@ -183,7 +203,8 @@ class WorkerScheduleService {
           journalId: newJournal,
           previous: after,
           next: next,
-          expectedJournalId: journal);
+          expectedJournalId: journal,
+          region: region);
       if (raw['gap'] == true) {
         AppLogger.w('Schedule journal retention gap detected',
             tag: 'ScheduleSync', persistToHistory: true);

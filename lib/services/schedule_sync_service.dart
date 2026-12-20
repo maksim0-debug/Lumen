@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
 import 'emergency_status_service.dart';
 import 'history_service.dart';
 import 'parser_service.dart';
+import 'preferences_helper.dart';
 import 'schedule_calculation_service.dart';
 import 'worker_schedule_service.dart';
 
@@ -140,19 +142,58 @@ class ScheduleSyncService {
     bool ignoreVerificationHold = false,
   }) async {
     if (Platform.isAndroid) {
+      Set<DtekRegion> activeRegions = const {DtekRegion.krem};
       try {
-        final schedules = await WorkerScheduleService().fetch();
-        // Self-healing fallback: if Worker succeeded for schedules but did not
-        // provide a fresh emergency observation while an emergency alert is
-        // currently stale on the device, refresh directly from DTEK in parallel
-        // without blocking schedule display.
-        unawaited(_refreshStaleEmergencyDirectly());
-        return schedules;
-      } catch (error) {
-        AppLogger.w('Worker schedules unavailable; using DTEK parser',
-            tag: 'ScheduleSync', error: error.runtimeType);
+        activeRegions = await PreferencesHelper.resolveActiveRegions();
+      } catch (e) {
+        AppLogger.w(
+          'Could not resolve active regions; defaulting to KREM',
+          tag: 'ScheduleSync',
+          error: e.runtimeType,
+        );
       }
+      final regionsToPoll = activeRegions.isEmpty
+          ? const [DtekRegion.krem]
+          : (activeRegions.toList()..sort((a, b) => a.index.compareTo(b.index)));
+      final merged = <String, FullSchedule>{};
+      Object? lastError;
+      for (final region in regionsToPoll) {
+        try {
+          final regional = await WorkerScheduleService(region: region).fetch();
+          for (final entry in regional.entries) {
+            merged[qualifyGroup(region, entry.key)] = entry.value;
+          }
+          unawaited(_refreshStaleEmergencyDirectly(region: region));
+        } catch (error) {
+          lastError = error;
+          AppLogger.w(
+              'Worker schedules unavailable for ${region.id}; trying direct parser',
+              tag: 'ScheduleSync',
+              error: error.runtimeType);
+          final parser = region == DtekRegion.krem
+              ? _parser
+              : ParserService.forRegion(region);
+          try {
+            if (ignoreVerificationHold &&
+                parser.isInteractiveChallengePaused()) {
+              parser.allowNextFetchDuringVerificationHold();
+            }
+            final regional = await parser.fetchAllSchedules();
+            for (final entry in regional.entries) {
+              merged[qualifyGroup(region, entry.key)] = entry.value;
+            }
+          } catch (parserError) {
+            lastError = parserError;
+          }
+        }
+      }
+      if (merged.isNotEmpty) return merged;
+      if (_parser.isVerificationRequired) {
+        throw const DtekVerificationRequiredException();
+      }
+      if (lastError != null) throw lastError;
     }
+
     if (ignoreVerificationHold && _parser.isInteractiveChallengePaused()) {
       _parser.allowNextFetchDuringVerificationHold();
     }
@@ -163,26 +204,34 @@ class ScheduleSyncService {
     return schedules;
   }
 
-  Future<void> _refreshStaleEmergencyDirectly() async {
+  Future<void> _refreshStaleEmergencyDirectly(
+      {DtekRegion region = DtekRegion.krem}) async {
     try {
-      final status = await EmergencyStatusService().read();
+      final status = await EmergencyStatusService().read(region: region);
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       if (status.active == true && !status.isFreshAt(nowMs)) {
         AppLogger.i(
-          'Emergency status still stale after Worker sync; refreshing directly from DTEK',
+          'Emergency status (${region.id}) still stale after Worker sync; refreshing directly from DTEK',
           tag: 'ScheduleSync',
         );
-        await _parser.fetchSnapshot();
+        final parser = region == DtekRegion.krem
+            ? _parser
+            : ParserService.forRegion(region);
+        await parser.fetchSnapshot();
       }
     } catch (error) {
       AppLogger.d(
-          'Direct stale-emergency fallback skipped (${error.runtimeType})',
+          'Direct stale-emergency fallback skipped for ${region.id} (${error.runtimeType})',
           tag: 'ScheduleSync');
     }
   }
 
-  Future<ParserFetchResult> fetchSnapshotAndPublish() async {
-    final result = await _parser.fetchSnapshot();
+  Future<ParserFetchResult> fetchSnapshotAndPublish({
+    DtekRegion region = DtekRegion.krem,
+  }) async {
+    final parser =
+        region == DtekRegion.krem ? _parser : ParserService.forRegion(region);
+    final result = await parser.fetchSnapshot();
     if (result.schedules.isEmpty) {
       if (result.emergency != null) return result;
       if (result.interactiveChallengeRequired) {
@@ -191,7 +240,13 @@ class ScheduleSyncService {
       throw StateError('No schedules received');
     }
     lastFetchTime = DateTime.now();
-    _publish(result.schedules);
+    final qualified = region == DtekRegion.krem
+        ? result.schedules
+        : {
+            for (final entry in result.schedules.entries)
+              qualifyGroup(region, entry.key): entry.value,
+          };
+    _publish(qualified);
     return result;
   }
 

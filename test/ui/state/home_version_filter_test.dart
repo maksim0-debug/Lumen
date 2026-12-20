@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:lumen/models/dtek_region.dart';
 import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/models/schedule_view_mode.dart';
 import 'package:lumen/services/history_service.dart';
@@ -17,7 +18,7 @@ class DelayedHistory extends Fake implements HistoryService {
 
   @override
   Future<List<ScheduleVersion>> getVersionsForDate(
-      DateTime date, String groupKey) {
+      DateTime date, String groupKey, {DtekRegion? region}) {
     final result = Completer<List<ScheduleVersion>>();
     pending.add(result);
     return result.future;

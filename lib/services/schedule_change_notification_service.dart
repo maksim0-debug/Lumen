@@ -2,6 +2,7 @@ import 'dart:io';
 import 'android_outage_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import '../models/dtek_region.dart';
 import '../models/schedule_snapshot.dart';
 
 import '../models/schedule_change_event.dart';
@@ -82,9 +83,15 @@ class ScheduleChangeNotificationService {
   }
 
   static String topicFor(String group,
-      {String dayType = 'today', bool versioned = true}) {
-    final clean = group.replaceAll('.', '_').replaceAll('-', '_').toLowerCase();
-    return 'group_$clean${versioned ? clientTopicSuffix : ''}${dayType == 'tomorrow' ? '_tomorrow' : ''}';
+      {String dayType = 'today',
+      bool versioned = true,
+      DtekRegion? region}) {
+    final parsed = parseQualifiedGroup(group);
+    final effectiveRegion = region ?? parsed.region;
+    final clean =
+        parsed.group.replaceAll('.', '_').replaceAll('-', '_').toLowerCase();
+    final prefix = DtekRegionConfig.forRegion(effectiveRegion).topicPrefix;
+    return '${prefix}group_$clean${versioned ? clientTopicSuffix : ''}${dayType == 'tomorrow' ? '_tomorrow' : ''}';
   }
 
   Future<void> acknowledge(ScheduleChangeEvent event) async {
@@ -98,8 +105,7 @@ class ScheduleChangeNotificationService {
 
   static Future<void> _dismissSchedule(ScheduleChangeEvent event) =>
       AndroidOutageNotifications.dismiss(
-          NotificationService.immediateGroupNotificationBaseId +
-              NotificationService.getGroupIndex(event.group),
+          NotificationService.scheduleCardIdFor(event.qualifiedGroup),
           AndroidOutageNotifications.scheduleTag(event),
           version: event.sourceVersion);
 
@@ -131,9 +137,12 @@ class ScheduleChangeNotificationService {
     if (Platform.isAndroid) {
       await NotificationService().prepareAndroidCards();
       final date = DateTime.parse(event.targetDate);
-      final index = NotificationService.getGroupIndex(event.group);
+      final isKem = event.region == DtekRegion.kem;
+      final index =
+          isKem ? null : NotificationService.getGroupIndex(event.group);
       final correction = event.reminderCorrection(
-          await AndroidOutageNotifications.visibleReminder(index),
+          await AndroidOutageNotifications.visibleReminderFor(
+              event.qualifiedGroup),
           claim.previousHash);
       final content = event.formatNotification(
         previousHash: claim.previousHash,
@@ -145,7 +154,7 @@ class ScheduleChangeNotificationService {
       );
       return AndroidOutageNotifications.info(
           kind: 'schedule',
-          id: NotificationService.immediateGroupNotificationBaseId + index,
+          id: NotificationService.scheduleCardIdFor(event.qualifiedGroup),
           tag: AndroidOutageNotifications.scheduleTag(event),
           title: content.title,
           body: content.shortBody,
@@ -154,6 +163,8 @@ class ScheduleChangeNotificationService {
           version: event.sourceVersion,
           date: event.targetDate,
           group: index,
+          groupKey: event.qualifiedGroup,
+          region: event.region.id,
           limit: ScheduleClock.calendar(date.year, date.month, date.day + 1)
               .millisecondsSinceEpoch);
     }
@@ -167,22 +178,22 @@ class ScheduleChangeNotificationService {
     return NotificationService().showImmediate(
       content.title,
       content.expandedBody,
-      groupName: event.group,
-      notificationId: NotificationService.immediateGroupNotificationBaseId +
-          NotificationService.getGroupIndex(event.group) +
-          (event.dayType == 'tomorrow' ? 100 : 0),
+      groupName: event.qualifiedGroup,
+      notificationId: NotificationService.windowsScheduleIdFor(
+          event.qualifiedGroup,
+          dayType: event.dayType),
       notificationTag: claim.identity,
       onlyAlertOnce: true,
-      payload: '${event.group}:${event.targetDate}',
+      payload: '${event.qualifiedGroup}:${event.targetDate}',
       rethrowOnError: true,
     );
   }
 
   static String? _legacyHash(
           SharedPreferences prefs, ScheduleChangeEvent event) =>
-      prefs.getString('prev_date_${event.group}_${event.dayType}') ==
+      prefs.getString('prev_date_${event.qualifiedGroup}_${event.dayType}') ==
               event.targetDate
-          ? prefs.getString('prev_hash_${event.group}_${event.dayType}')
+          ? prefs.getString('prev_hash_${event.qualifiedGroup}_${event.dayType}')
           : null;
 
   /// Stage delivery decisions in the same transaction as the source snapshot.
@@ -193,12 +204,17 @@ class ScheduleChangeNotificationService {
     final prefs = await _preferences();
     await prefs.reload();
     final policy = await _store.synchronizePolicyIn(txn, prefs, _now());
-    for (final group in PreferencesHelper.getActiveNotificationGroups(prefs)) {
-      final value = snapshot.schedules[group];
+    for (final rawGroup
+        in PreferencesHelper.getActiveNotificationGroups(prefs)) {
+      final parsed = parseQualifiedGroup(rawGroup);
+      if (parsed.region != snapshot.region) continue;
+      final value = snapshot.schedules[parsed.group] ??
+          snapshot.schedules[qualifyGroup(snapshot.region, parsed.group)];
       if (value == null) continue;
       for (final dayType in ['today', 'tomorrow']) {
         final event = ScheduleChangeEvent(
-            group: group,
+            region: snapshot.region,
+            group: parsed.group,
             targetDate:
                 dayType == 'today' ? snapshot.todayDate : snapshot.tomorrowDate,
             sourceVersion: snapshot.sourceVersion,
@@ -209,7 +225,8 @@ class ScheduleChangeNotificationService {
         final observation = await _store.observeConfiguredIn(txn, event, policy,
             nowMs: _now().millisecondsSinceEpoch,
             fromPush: fromPush &&
-                (snapshot.alertsFor(group, dayType) || trigger?.id == event.id),
+                (snapshot.alertsFor(parsed.group, dayType) ||
+                    trigger?.id == event.id),
             handled: alreadyDisplayed && trigger?.id == event.id,
             legacyHash: _legacyHash(prefs, event));
         if (observation == ScheduleNotificationObservation.rejected) {
@@ -235,14 +252,17 @@ class ScheduleChangeNotificationService {
       });
       final results =
           <(ScheduleChangeEvent, bool, ScheduleNotificationObservation)>[];
-      for (final group
+      for (final rawGroup
           in PreferencesHelper.getActiveNotificationGroups(prefs)) {
-        final schedule = schedules[group];
+        final parsed = parseQualifiedGroup(rawGroup);
+        final qualified = qualifyGroup(parsed.region, parsed.group);
+        final schedule = schedules[qualified];
         if (schedule == null) continue;
         for (final dayType in ['today', 'tomorrow']) {
           try {
-            final event =
-                ScheduleChangeEvent.fromSchedule(group, schedule, dayType, now);
+            final event = ScheduleChangeEvent.fromSchedule(
+                parsed.group, schedule, dayType, now,
+                region: parsed.region);
             final observation = await _store.observeConfiguredIn(
                 txn, event, policy,
                 nowMs: now.millisecondsSinceEpoch,
@@ -251,7 +271,7 @@ class ScheduleChangeNotificationService {
           } on FormatException catch (error) {
             // Validation occurs before state writes. A conflicting group/date
             // cannot block independent publications in the same source batch.
-            rejected.add((group, dayType, error));
+            rejected.add((qualified, dayType, error));
           }
         }
       }

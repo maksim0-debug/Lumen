@@ -35,8 +35,13 @@ public final class OutageReceiver extends BroadcastReceiver {
     }
 
     static PendingIntent alarm(Context c, String action, int id, long at, String tag, int flags) {
+        return alarm(c, action, id, at, tag, null, flags);
+    }
+
+    static PendingIntent alarm(Context c, String action, int id, long at, String tag, String planId, int flags) {
         Intent intent = new Intent(c, OutageReceiver.class).setAction(action)
                 .putExtra("id", id).putExtra("at", at);
+        if (planId != null) intent.putExtra("planId", planId);
         if (FIRE.equals(action)) intent.setData(new android.net.Uri.Builder().scheme("lumen")
                 .authority("signal").appendPath(Long.toString(at)).build());
         if (tag != null) intent.setData(new android.net.Uri.Builder().scheme("lumen")
@@ -72,13 +77,89 @@ public final class OutageReceiver extends BroadcastReceiver {
         }
     }
 
-    private static JSONObject readPlan(Context c, int group) throws JSONException {
-        return new JSONObject(store(c).getString(PREFIX + group, "{\"signals\":{}}"));
+    static String resolvePlanId(JSONObject args) throws JSONException {
+        String region = args.has("region") && !args.isNull("region") ? args.getString("region") : null;
+        String groupKey = args.has("groupKey") && !args.isNull("groupKey") ? args.getString("groupKey") : null;
+        Integer legacyGroup = args.has("group") && !args.isNull("group") ? args.getInt("group") : null;
+        return OutageGroupKey.normalizePlanId(region, groupKey, legacyGroup);
+    }
+
+    static String planIdOfCard(JSONObject data) {
+        String region = data.optString("region", "");
+        String groupKey = data.optString("groupKey", "");
+        if (OutageGroupKey.REGION_KEM.equals(region) || OutageGroupKey.isKemPlanId(groupKey)) {
+            return OutageGroupKey.normalizePlanId(
+                    region.isEmpty() ? OutageGroupKey.REGION_KEM : region,
+                    groupKey,
+                    null);
+        }
+        int group = data.optInt("group", -1);
+        if (group >= 0) return String.valueOf(group);
+        if (!groupKey.isEmpty()) return OutageGroupKey.normalizePlanId(region, groupKey, null);
+        return null;
+    }
+
+    private static JSONObject readPlan(Context c, String planId) throws JSONException {
+        return new JSONObject(store(c).getString(PREFIX + planId, "{\"signals\":{}}"));
+    }
+
+    private static java.util.Set<String> extractPlanIds(JSONObject container) throws JSONException {
+        java.util.Set<String> result = new java.util.HashSet<>();
+        JSONArray groups = container.optJSONArray("groups");
+        if (groups != null) {
+            for (int i = 0; i < groups.length(); i++) {
+                Object entry = groups.get(i);
+                if (entry instanceof Number) {
+                    int g = ((Number) entry).intValue();
+                    if (OutageGroupKey.isValidKremGroup(g)) result.add(String.valueOf(g));
+                } else if (entry instanceof String) {
+                    result.add(OutageGroupKey.normalizePlanId(null, (String) entry, null));
+                }
+            }
+        }
+        JSONArray groupKeys = container.optJSONArray("groupKeys");
+        if (groupKeys != null) {
+            for (int i = 0; i < groupKeys.length(); i++) {
+                Object entry = groupKeys.get(i);
+                if (entry instanceof String) {
+                    result.add(OutageGroupKey.normalizePlanId(null, (String) entry, null));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static String resolvePlanIdForKemAlarm(Context c, int id, String intentPlanId) throws JSONException {
+        if (intentPlanId != null && OutageGroupKey.isKemPlanId(intentPlanId)) {
+            return intentPlanId;
+        }
+        int slot = OutageGroupKey.kemSlotFromAlarmId(id);
+        if (slot < 0) return null;
+        String exact = OutageGroupKey.kemPlanIdFromExactSlot(slot);
+        if (exact != null && store(c).contains(PREFIX + exact)) return exact;
+        String target = String.valueOf(id);
+        for (String key : store(c).getAll().keySet()) {
+            if (!key.startsWith(PREFIX + OutageGroupKey.KEM_PREFIX)) continue;
+            String candidate = key.substring(PREFIX.length());
+            JSONObject plan = readPlan(c, candidate);
+            if (plan.optJSONObject("signals") != null && plan.getJSONObject("signals").has(target)) {
+                return candidate;
+            }
+        }
+        return exact;
     }
 
     static void applyPlan(Context c, JSONObject next) throws JSONException {
-        int group = next.getInt("group");
-        JSONObject old = readPlan(c, group);
+        String planId = resolvePlanId(next);
+        boolean isKem = OutageGroupKey.isKemPlanId(planId);
+        JSONObject desired = next.getJSONObject("signals");
+        for (Iterator<String> keys = desired.keys(); keys.hasNext();) {
+            int signalId = Integer.parseInt(keys.next());
+            if (!OutageGroupKey.isValidSignalIdForPlan(planId, signalId)) {
+                throw new IllegalArgumentException("Signal ID " + signalId + " out of range for plan " + planId);
+            }
+        }
+        JSONObject old = readPlan(c, planId);
         long day = next.getLong("day");
         if (old.optLong("day") > day) return;
         if (old.optLong("day") == day) {
@@ -90,14 +171,17 @@ public final class OutageReceiver extends BroadcastReceiver {
             if (version == 0 && next.optString("hash").startsWith("999999999999999999999999:") && floor > 0) return;
             next.put("floor", Math.max(version, floor));
         }
-        if (!enabled(policy(c), group)) return;
-        JSONObject previous = old.getJSONObject("signals");
-        migrateDeliveryReceipt(c, group, previous);
-        String serialized = next.toString();
-        if (!serialized.equals(store(c).getString(PREFIX + group, ""))) {
-            save(c, PREFIX + group, serialized);
+        if (!enabled(policy(c), planId)) return;
+        if (isKem) {
+            next.put("region", OutageGroupKey.REGION_KEM);
+            next.put("groupKey", planId);
         }
-        JSONObject desired = next.getJSONObject("signals");
+        JSONObject previous = old.getJSONObject("signals");
+        migrateDeliveryReceipt(c, planId, previous);
+        String serialized = next.toString();
+        if (!serialized.equals(store(c).getString(PREFIX + planId, ""))) {
+            save(c, PREFIX + planId, serialized);
+        }
         for (Iterator<String> keys = previous.keys(); keys.hasNext();) {
             String key = keys.next();
             long oldFire = previous.getJSONObject(key).getLong("fire");
@@ -105,15 +189,15 @@ public final class OutageReceiver extends BroadcastReceiver {
                 cancelAlarm(c, FIRE, Integer.parseInt(key), null, oldFire);
             }
         }
-        OutageCards.reconcileReminders(c, group, desired, policy(c), day);
-        arm(c, next, false);
+        OutageCards.reconcileReminders(c, planId, desired, policy(c), day);
+        arm(c, planId, next, false);
         // A publication can arrive inside an enabled warning window. Replays
         // use the same receipt as AlarmManager delivery, including after a swipe.
         int due = dueReminder(desired, System.currentTimeMillis());
-        if (due >= 0) deliver(c, group, due, desired.getJSONObject(String.valueOf(due)));
+        if (due >= 0) deliver(c, planId, due, desired.getJSONObject(String.valueOf(due)));
     }
 
-    private static void arm(Context c, JSONObject plan, boolean restore) throws JSONException {
+    private static void arm(Context c, String planId, JSONObject plan, boolean restore) throws JSONException {
         long now = System.currentTimeMillis();
         JSONObject signals = plan.getJSONObject("signals");
         for (Iterator<String> keys = signals.keys(); keys.hasNext();) {
@@ -123,8 +207,8 @@ public final class OutageReceiver extends BroadcastReceiver {
             int id = Integer.parseInt(key);
             if (at <= now) continue;
             if (!restore &&
-                    alarm(c, FIRE, id, at, null, PendingIntent.FLAG_NO_CREATE) != null) continue;
-            PendingIntent pending = alarm(c, FIRE, id, at, null, PendingIntent.FLAG_UPDATE_CURRENT);
+                    alarm(c, FIRE, id, at, null, planId, PendingIntent.FLAG_NO_CREATE) != null) continue;
+            PendingIntent pending = alarm(c, FIRE, id, at, null, planId, PendingIntent.FLAG_UPDATE_CURRENT);
             try {
                 schedule(c, pending, at);
             } catch (RuntimeException ex) {
@@ -135,22 +219,26 @@ public final class OutageReceiver extends BroadcastReceiver {
     }
 
     static boolean enabled(JSONObject options, int group) throws JSONException {
-        JSONArray groups = options.optJSONArray("groups");
-        if (groups == null) return true;
-        for (int i = 0; i < groups.length(); i++) if (groups.getInt(i) == group) return true;
-        return false;
+        return enabled(options, String.valueOf(group));
+    }
+
+    static boolean enabled(JSONObject options, String planId) throws JSONException {
+        boolean hasGroups = options.has("groups") && !options.isNull("groups");
+        boolean hasGroupKeys = options.has("groupKeys") && !options.isNull("groupKeys");
+        if (!hasGroups && !hasGroupKeys) return true;
+        return extractPlanIds(options).contains(planId);
     }
 
     static void clearPlans(Context c) throws JSONException {
         for (String key : store(c).getAll().keySet()) {
             if (!key.startsWith(PREFIX)) continue;
-            int group = Integer.parseInt(key.substring(PREFIX.length()));
-            JSONObject signals = readPlan(c, group).getJSONObject("signals");
+            String planId = key.substring(PREFIX.length());
+            JSONObject signals = readPlan(c, planId).getJSONObject("signals");
             for (Iterator<String> ids = signals.keys(); ids.hasNext();) {
                 String id = ids.next();
                 cancelAlarm(c, FIRE, Integer.parseInt(id), null, signals.getJSONObject(id).getLong("fire"));
             }
-            OutageCards.reconcileReminders(c, group, new JSONObject(), policy(c), 0);
+            OutageCards.reconcileReminders(c, planId, new JSONObject(), policy(c), 0);
             if (!store(c).edit().remove(key).commit()) throw new IllegalStateException("Cannot remove plan");
         }
     }
@@ -164,9 +252,9 @@ public final class OutageReceiver extends BroadcastReceiver {
         if (!serialized.equals(store(c).getString(POLICY, ""))) save(c, POLICY, serialized);
         for (String key : store(c).getAll().keySet()) {
             if (!key.startsWith(PREFIX)) continue;
-            int group = Integer.parseInt(key.substring(PREFIX.length()));
-            JSONObject plan = readPlan(c, group);
-            if (!enabled(options, group)) {
+            String planId = key.substring(PREFIX.length());
+            JSONObject plan = readPlan(c, planId);
+            if (!enabled(options, planId)) {
                 JSONObject signals = plan.getJSONObject("signals");
                 for (Iterator<String> ids = signals.keys(); ids.hasNext();) {
                     String id = ids.next();
@@ -174,7 +262,7 @@ public final class OutageReceiver extends BroadcastReceiver {
                 }
                 if (!store(c).edit().remove(key).commit()) throw new IllegalStateException("Cannot remove group");
             } else if (presentationChanged) {
-                OutageCards.reconcileReminders(c, group, plan.getJSONObject("signals"), options, plan.getLong("day"));
+                OutageCards.reconcileReminders(c, planId, plan.getJSONObject("signals"), options, plan.getLong("day"));
             }
         }
         OutageCards.reconcilePolicy(c, options);
@@ -190,27 +278,23 @@ public final class OutageReceiver extends BroadcastReceiver {
         } else {
             save(c, key, args.toString());
         }
-        JSONArray groups = args.optJSONArray("groups");
-        JSONArray previous = old.optJSONArray("groups");
-        java.util.Set<Integer> affected = new java.util.HashSet<>();
-        for (JSONArray indices : new JSONArray[]{groups, previous}) {
-            if (indices != null) for (int i = 0; i < indices.length(); i++) affected.add(indices.getInt(i));
-        }
-        for (int group : affected) {
-            JSONObject plan = readPlan(c, group);
-            OutageCards.reconcileReminders(c, group, plan.getJSONObject("signals"), policy(c), plan.optLong("day"));
+        java.util.Set<String> affected = new java.util.HashSet<>();
+        affected.addAll(extractPlanIds(args));
+        affected.addAll(extractPlanIds(old));
+        for (String planId : affected) {
+            JSONObject plan = readPlan(c, planId);
+            OutageCards.reconcileReminders(c, planId, plan.getJSONObject("signals"), policy(c), plan.optLong("day"));
         }
     }
 
-    static String addressNote(Context c, int group) throws JSONException {
+    static String addressNote(Context c, String planId) throws JSONException {
         java.util.List<String> addresses = new java.util.ArrayList<>();
         for (java.util.Map.Entry<String, ?> row : store(c).getAll().entrySet()) {
             if (!row.getKey().startsWith("address.")) continue;
             JSONObject data = new JSONObject((String) row.getValue());
             if (data.getLong("until") <= System.currentTimeMillis()) continue;
-            JSONArray groups = data.getJSONArray("groups");
-            for (int i = 0; i < groups.length(); i++) if (groups.getInt(i) == group) {
-                addresses.add(data.getString("label")); break;
+            if (extractPlanIds(data).contains(planId)) {
+                addresses.add(data.getString("label"));
             }
         }
         java.util.Collections.sort(addresses);
@@ -237,12 +321,11 @@ public final class OutageReceiver extends BroadcastReceiver {
     }
 
     private static String direction(int id) {
-        int kind = id % 10;
-        return kind == 3 || kind == 5 ? "restore" : "outage";
+        return OutageGroupKey.direction(id);
     }
 
-    private static JSONObject receipts(Context c, int group) throws JSONException {
-        return new JSONObject(store(c).getString("delivered." + group, "{}"));
+    private static JSONObject receipts(Context c, String planId) throws JSONException {
+        return new JSONObject(store(c).getString("delivered." + planId, "{}"));
     }
 
     private static void record(JSONObject receipts, int id, JSONObject signal) throws JSONException {
@@ -253,44 +336,48 @@ public final class OutageReceiver extends BroadcastReceiver {
         receipts.put(event, thresholds);
     }
 
-    private static void migrateDeliveryReceipt(Context c, int group, JSONObject oldSignals) throws JSONException {
-        String legacyKey = "fired." + group;
+    private static void migrateDeliveryReceipt(Context c, String planId, JSONObject oldSignals) throws JSONException {
+        String legacyKey = "fired." + planId;
         if (!store(c).contains(legacyKey)) return;
         long fired = store(c).getLong(legacyKey, 0);
-        JSONObject receipts = receipts(c, group);
+        JSONObject receipts = receipts(c, planId);
         for (Iterator<String> keys = oldSignals.keys(); keys.hasNext();) {
             String key = keys.next();
             JSONObject signal = oldSignals.getJSONObject(key);
             if (signal.getLong("fire") == fired) record(receipts, Integer.parseInt(key), signal);
         }
-        if (!store(c).edit().putString("delivered." + group, receipts.toString()).remove(legacyKey).commit())
+        if (!store(c).edit().putString("delivered." + planId, receipts.toString()).remove(legacyKey).commit())
             throw new IllegalStateException("Cannot migrate reminder receipt");
     }
 
-    private static void deliver(Context c, int group, int id, JSONObject signal) throws JSONException {
+    private static void deliver(Context c, String planId, int id, JSONObject signal) throws JSONException {
         long now = System.currentTimeMillis();
         long event = signal.getLong("event");
         JSONObject options = policy(c);
-        if (event <= now || !enabled(options, group)) return;
-        JSONObject receipts = receipts(c, group);
+        if (event <= now || !enabled(options, planId)) return;
+        JSONObject receipts = receipts(c, planId);
         JSONObject thresholds = receipts.optJSONObject(String.valueOf(event));
         if (thresholds != null && thresholds.optLong(direction(id), 0) >= signal.getLong("fire")) return;
         for (Iterator<String> keys = receipts.keys(); keys.hasNext();) {
             if (Long.parseLong(keys.next()) <= now) keys.remove();
         }
-        OutageCards.showReminder(c, group, id, signal, options);
+        OutageCards.showReminder(c, planId, id, signal, options);
         record(receipts, id, signal);
-        save(c, "delivered." + group, receipts.toString());
+        save(c, "delivered." + planId, receipts.toString());
     }
 
-    private static void fire(Context c, int id, long expected) throws JSONException {
-        int group = id / 100000;
-        JSONObject signals = readPlan(c, group).getJSONObject("signals");
+    private static void fire(Context c, int id, long expected, String intentPlanId) throws JSONException {
+        if (id < 0) return;
+        String planId = OutageGroupKey.isKemAlarmId(id)
+                ? resolvePlanIdForKemAlarm(c, id, intentPlanId)
+                : String.valueOf(id / OutageGroupKey.ALARM_STRIDE);
+        if (planId == null) return;
+        JSONObject signals = readPlan(c, planId).getJSONObject("signals");
         JSONObject signal = signals.optJSONObject(String.valueOf(id));
         if (signal == null || signal.getLong("fire") != expected ||
                 dueReminder(signals, System.currentTimeMillis()) != id) return;
-        migrateDeliveryReceipt(c, group, signals);
-        deliver(c, group, id, signal);
+        migrateDeliveryReceipt(c, planId, signals);
+        deliver(c, planId, id, signal);
     }
 
     @Override public void onReceive(Context context, Intent intent) {
@@ -300,7 +387,8 @@ public final class OutageReceiver extends BroadcastReceiver {
                 synchronized (OutageReceiver.class) {
                     String action = intent.getAction();
                     if (FIRE.equals(action)) {
-                        fire(context, intent.getIntExtra("id", -1), intent.getLongExtra("at", 0));
+                        fire(context, intent.getIntExtra("id", -1), intent.getLongExtra("at", 0),
+                                intent.getStringExtra("planId"));
                     } else if (EXPIRE.equals(action)) {
                         OutageCards.expire(context, intent.getIntExtra("id", -1),
                                 intent.getData() == null ? null : intent.getData().getLastPathSegment());
@@ -308,8 +396,12 @@ public final class OutageReceiver extends BroadcastReceiver {
                             Intent.ACTION_MY_PACKAGE_REPLACED.equals(action) ||
                             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED.equals(action)) {
                         for (String key : store(context).getAll().keySet()) {
-                            if (key.startsWith(PREFIX)) arm(context, readPlan(context,
-                                    Integer.parseInt(key.substring(PREFIX.length()))), true);
+                            if (key.startsWith(PREFIX)) {
+                                String planId = key.substring(PREFIX.length());
+                                if (OutageGroupKey.isValidPlanId(planId)) {
+                                    arm(context, planId, readPlan(context, planId), true);
+                                }
+                            }
                         }
                         for (StatusBarNotification card : OutageCards.active(context)) {
                             OutageCards.restoreExpiry(context, card);

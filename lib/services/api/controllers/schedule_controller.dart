@@ -1,6 +1,7 @@
 import '../../schedule_clock.dart';
 import 'dart:io';
 
+import '../../../models/dtek_region.dart';
 import '../../../models/schedule_status.dart';
 import '../../app_logger.dart';
 import '../../countdown_service.dart';
@@ -26,12 +27,14 @@ class ScheduleController {
     try {
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
+      final region = resolution.region;
 
       final schedules = preloadedSchedules ?? await _getSchedules();
-      final fullSchedule = schedules[group];
+      final fullSchedule = schedules[resolution.qualifiedGroup];
 
       final now = ScheduleClock.now();
       final todayStr =
@@ -40,6 +43,7 @@ class ScheduleController {
       if (fullSchedule == null || fullSchedule.today.isEmpty) {
         return ApiResponse.ok({
           'date': todayStr,
+          'region': region.id,
           'group': group,
           'is_available': false,
           'status': 'no_data',
@@ -56,6 +60,7 @@ class ScheduleController {
 
       final data = {
         'date': todayStr,
+        'region': region.id,
         'group': group,
         'is_available': true,
         'status': 'available',
@@ -84,12 +89,14 @@ class ScheduleController {
     try {
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
+      final region = resolution.region;
 
       final schedules = preloadedSchedules ?? await _getSchedules();
-      final fullSchedule = schedules[group];
+      final fullSchedule = schedules[resolution.qualifiedGroup];
 
       final tomorrow = ScheduleClock.day(ScheduleClock.now(), 1);
       final tomorrowStr =
@@ -98,6 +105,7 @@ class ScheduleController {
       if (fullSchedule == null || fullSchedule.tomorrow.isEmpty) {
         return ApiResponse.ok({
           'date': tomorrowStr,
+          'region': region.id,
           'group': group,
           'is_available': false,
           'status': 'not_published',
@@ -114,6 +122,7 @@ class ScheduleController {
 
       final data = {
         'date': tomorrowStr,
+        'region': region.id,
         'group': group,
         'is_available': true,
         'status': 'published',
@@ -139,16 +148,27 @@ class ScheduleController {
   Future<ApiResponse> getGroupSchedule(
       HttpRequest request, String rawGroupId) async {
     try {
-      final normalized = rawGroupId.trim().toUpperCase();
-      if (!ParserService.allGroups.contains(normalized)) {
-        return ApiResponse.badRequest(
-          'Невідома група "$rawGroupId". Доступні групи: ${ParserService.allGroups.join(", ")}',
-          code: 'INVALID_GROUP',
-        );
+      final rawRegion = request.uri.queryParameters['region'];
+      DtekRegion? explicitRegion;
+      if (rawRegion != null && rawRegion.trim().isNotEmpty) {
+        final regionRes = ApiHelpers.resolveRegion(request);
+        if (!regionRes.isValid) {
+          return ApiResponse.badRequest(regionRes.error!,
+              code: 'INVALID_REGION');
+        }
+        explicitRegion = regionRes.region;
       }
+      final decodedGroup = Uri.decodeComponent(rawGroupId);
+      final resolution =
+          ApiHelpers.parseGroupValue(decodedGroup, explicitRegion: explicitRegion);
+      if (!resolution.isValid) {
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
+      }
+      final normalized = resolution.group!;
 
       final schedules = await _getSchedules();
-      final fullSchedule = schedules[normalized];
+      final fullSchedule = schedules[resolution.qualifiedGroup];
 
       final now = ScheduleClock.now();
       final tomorrow = ScheduleClock.day(now, 1);
@@ -162,6 +182,7 @@ class ScheduleController {
           fullSchedule != null && !fullSchedule.tomorrow.isEmpty;
 
       final data = {
+        'region': resolution.region.id,
         'group': normalized,
         'last_updated_source': fullSchedule?.lastUpdatedSource ?? 'Невідомо',
         'today': hasToday
@@ -220,12 +241,14 @@ class ScheduleController {
     try {
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
+      final region = resolution.region;
 
       final schedules = preloadedSchedules ?? await _getSchedules();
-      final fullSchedule = schedules[group];
+      final fullSchedule = schedules[resolution.qualifiedGroup];
 
       final now = ScheduleClock.now();
       final countdown = CountdownService.calculateCountdown(
@@ -236,6 +259,7 @@ class ScheduleController {
 
       if (countdown == null) {
         return ApiResponse.ok({
+          'region': region.id,
           'group': group,
           'has_countdown': false,
           'message': 'Немає запланованих змін статусу або графік відсутній',
@@ -252,6 +276,7 @@ class ScheduleController {
           .add(Duration(minutes: targetMinuteOfDay));
 
       final data = {
+        'region': region.id,
         'group': group,
         'has_countdown': true,
         'current_status': countdown.currentStatus.name,
@@ -273,16 +298,34 @@ class ScheduleController {
     }
   }
 
-  /// GET /api/v1/schedule/groups
+  /// GET /api/v1/schedule/groups?region=krem|kem
   Future<ApiResponse> getAllGroups(HttpRequest request) async {
     try {
+      final regionRes = ApiHelpers.resolveRegion(request);
+      if (!regionRes.isValid) {
+        return ApiResponse.badRequest(regionRes.error!, code: 'INVALID_REGION');
+      }
+      final region = regionRes.region;
       final schedules = await _getSchedules();
       final now = ScheduleClock.now();
       final currentSlotIndex = (now.hour * 60 + now.minute) ~/ 30;
 
+      final List<String> groupList;
+      if (region == DtekRegion.kem) {
+        groupList = schedules.keys
+            .where((key) => parseQualifiedGroup(key).region == DtekRegion.kem)
+            .map((key) => parseQualifiedGroup(key).group)
+            .where(isValidGroupId)
+            .toSet()
+            .toList()
+          ..sort(compareGroupIds);
+      } else {
+        groupList = ParserService.allGroups;
+      }
+
       final groupsData = <String, dynamic>{};
-      for (final group in ParserService.allGroups) {
-        final sched = schedules[group];
+      for (final group in groupList) {
+        final sched = schedules[qualifyGroup(region, group)];
         final today = sched?.today ?? DailySchedule.empty();
         final tomorrow = sched?.tomorrow ?? DailySchedule.empty();
         final todaySlots = today.toSlots();
@@ -303,7 +346,8 @@ class ScheduleController {
       }
 
       return ApiResponse.ok({
-        'total_groups': ParserService.allGroups.length,
+        'region': region.id,
+        'total_groups': groupList.length,
         'groups': groupsData,
       });
     } catch (e, stack) {

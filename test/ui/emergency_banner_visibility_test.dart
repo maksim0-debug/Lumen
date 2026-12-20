@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lumen/models/dtek_region.dart';
 import 'package:lumen/services/achievement_service.dart';
 import 'package:lumen/services/app_info_service.dart';
 import 'package:lumen/services/history_service.dart';
@@ -60,7 +61,7 @@ class _ReloadableStubHomeNotifier extends HomeNotifier {
   }
 
   @override
-  Future<void> refreshEmergencyStatus() async {}
+  Future<void> refreshEmergencyStatus({DtekRegion? region}) async {}
 
   @override
   Future<void> loadSavedAddresses() async {}

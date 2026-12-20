@@ -26,7 +26,7 @@ void main() {
       await tester.pump();
 
       final appBarRect = tester.getRect(find.byType(AppBar));
-      final groupButton = find.byTooltip('Вибрати чергу');
+      final groupButton = find.byKey(const ValueKey('analytics_queue_selector'));
       final groupRect = tester.getRect(groupButton);
       expect(groupRect.top, greaterThanOrEqualTo(appBarRect.top));
       expect(
@@ -45,8 +45,9 @@ void main() {
       await tester.tap(groupButton);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.byType(PopupMenuItem<String>), findsNWidgets(12));
-      await tester.tap(find.widgetWithText(PopupMenuItem<String>, 'Група 3.1'));
+      expect(find.byKey(const ValueKey('queue_chip_krem_GPV3.1')),
+          findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('queue_chip_krem_GPV3.1')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.descendant(of: groupButton, matching: find.text('Група 3.1')),

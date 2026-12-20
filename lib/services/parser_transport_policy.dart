@@ -176,13 +176,23 @@ class _SessionCookie {
   String get key => '$domain\n$path\n$name';
 }
 
-/// A bounded cookie jar for the one schedule origin. No cookie values are logged.
+/// A bounded cookie jar supporting origin-scoped replacement so verifying one
+/// DTEK domain never evicts another domain's session cookies. No cookie values are logged.
 class ParserCookieJar {
   // Keep legitimately obtained browser session cookies alive across routine
   // refreshes instead of evicting them after 10 minutes and triggering extra WAF hits.
   static const sessionLifetime = Duration(hours: 6);
   final _cookies = <String, _SessionCookie>{};
   void clear() => _cookies.clear();
+
+  /// Removes only cookies belonging to [origin]'s host/domain, leaving other origins intact.
+  void clearForOrigin(Uri origin) {
+    final originHost = origin.host.toLowerCase();
+    _cookies.removeWhere((_, cookie) =>
+        cookie.originHost == originHost ||
+        originHost == cookie.domain ||
+        originHost.endsWith('.${cookie.domain}'));
+  }
 
   void _store(String name, String? value, String? domain, String? path,
       bool secure, DateTime expires, Uri origin) {
@@ -199,7 +209,7 @@ class ParserCookieJar {
   }
 
   void replaceFromWebView(List<Cookie> cookies, Uri origin, DateTime now) {
-    clear();
+    clearForOrigin(origin);
     for (final cookie in cookies) {
       _store(
           cookie.name,

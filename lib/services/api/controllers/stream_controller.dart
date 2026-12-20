@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../app_logger.dart';
+import '../../../models/dtek_region.dart';
 import '../../../models/emergency_status.dart';
 import '../../../models/schedule_status.dart';
 import '../../emergency_status_service.dart';
@@ -27,6 +28,7 @@ Map<String, dynamic> buildEmergencyStatusPayload(
           : 'inactive');
 
   return {
+    'region': status.region.id,
     'is_active': isActive,
     'is_fresh': isFresh,
     'is_possible': isPossible,
@@ -88,8 +90,17 @@ class SseStreamController {
 
     _scheduleSubscription =
         ScheduleSyncService.onSyncCompleted.listen((schedules) {
+      final regions = schedules.keys
+          .map((k) => parseQualifiedGroup(k).region)
+          .toSet();
+      final regionLabel = regions.length == 1
+          ? regions.first.id
+          : regions.length > 1
+              ? 'mixed'
+              : DtekRegion.krem.id;
       broadcast('schedule_updated', {
         'timestamp': DateTime.now().toUtc().toIso8601String(),
+        'region': regionLabel,
         'groups_count': schedules.length,
         'source': 'dtek_sync',
       });

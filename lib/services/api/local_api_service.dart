@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../../models/dtek_region.dart';
 import '../../models/emergency_status.dart';
 import '../app_info_service.dart';
 import '../app_logger.dart';
@@ -438,15 +439,29 @@ class LocalApiService {
 </html>''';
   }
 
-  Future<Map<String, dynamic>> _readEmergencyPayload() async {
-    final status = await _emergencyStatusService.read();
+  Future<Map<String, dynamic>> _readEmergencyPayload(
+      {DtekRegion region = DtekRegion.krem}) async {
+    final status = await _emergencyStatusService.read(region: region);
     return buildEmergencyStatusPayload(status, now: _nowProvider());
   }
 
   /// Current DTEK emergency outage status endpoint.
   Future<ApiResponse> _handleEmergencyStatus(HttpRequest request) async {
-    final emergencyPayload = await _readEmergencyPayload();
-    return ApiResponse.ok(emergencyPayload);
+    final regionRes = ApiHelpers.resolveRegion(request);
+    if (!regionRes.isValid) {
+      return ApiResponse.badRequest(regionRes.error!, code: 'INVALID_REGION');
+    }
+    final kremPayload = await _readEmergencyPayload(region: DtekRegion.krem);
+    final kemPayload = await _readEmergencyPayload(region: DtekRegion.kem);
+    final selected =
+        regionRes.region == DtekRegion.kem ? kemPayload : kremPayload;
+    return ApiResponse.ok({
+      ...selected,
+      'regions': {
+        'krem': kremPayload,
+        'kem': kemPayload,
+      },
+    });
   }
 
   /// Combined dashboard status (Power + Schedule + Countdown + Emergency in 1 call)
@@ -454,7 +469,8 @@ class LocalApiService {
   Future<ApiResponse> _handleStatusSnapshot(HttpRequest request) async {
     final resolution = await ApiHelpers.resolveGroup(request);
     if (!resolution.isValid) {
-      return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+      return ApiResponse.badRequest(resolution.error!,
+          code: resolution.errorCode);
     }
 
     final cachedSchedules = await HistoryService().getLastKnownSchedules();
@@ -468,9 +484,11 @@ class LocalApiService {
       request,
       preloadedSchedules: cachedSchedules,
     );
-    final emergencyPayload = await _readEmergencyPayload();
+    final emergencyPayload =
+        await _readEmergencyPayload(region: resolution.region);
 
     return ApiResponse.ok({
+      'region': resolution.region.id,
       'group': resolution.group,
       'power': powerResp.success
           ? powerResp.data

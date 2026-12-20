@@ -3,16 +3,19 @@ import 'package:flutter/material.dart';
 
 import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
+import '../../models/dtek_region.dart';
 import '../../models/hour_segment.dart';
 import '../../models/interval_info.dart';
 import '../../models/power_event.dart';
 import '../../models/schedule_status.dart';
 import '../../models/schedule_view_mode.dart';
+import '../../services/parser_service.dart';
 import '../../services/schedule_version_filter.dart';
 
 @immutable
 class HomeState {
   final Map<String, FullSchedule> allSchedules;
+  final DtekRegion currentRegion;
   final String currentGroup;
   final List<String> notificationGroups;
   final bool isLoading;
@@ -50,9 +53,11 @@ class HomeState {
   final bool alwaysShowHouseStatusCard;
   final bool hideEmergencyAlertBanner;
   final bool isDtekVerificationRequired;
+  final Map<DtekRegion, bool> verificationRequiredByRegion;
 
   const HomeState({
     this.allSchedules = const {},
+    this.currentRegion = DtekRegion.krem,
     this.currentGroup = "GPV2.1",
     this.notificationGroups = const [],
     this.isLoading = true,
@@ -90,7 +95,62 @@ class HomeState {
     this.alwaysShowHouseStatusCard = false,
     this.hideEmergencyAlertBanner = false,
     this.isDtekVerificationRequired = false,
+    this.verificationRequiredByRegion = const {},
   });
+
+  /// Cross-region qualified identifier for the active group (empty if none).
+  String get qualifiedCurrentGroup =>
+      currentGroup.isEmpty ? '' : qualifyGroup(currentRegion, currentGroup);
+
+  /// Schedule entry for the currently selected `(currentRegion, currentGroup)`.
+  FullSchedule? get currentFullSchedule {
+    final key = qualifiedCurrentGroup;
+    if (key.isEmpty) return null;
+    return allSchedules[key];
+  }
+
+  /// Whether UI should render concise region badges (`Київ` / `Обл.`).
+  ///
+  /// Stays `false` for Oblast-only users to keep the interface uncluttered.
+  bool get showRegionBadge =>
+      currentRegion == DtekRegion.kem ||
+      savedAddresses.any((a) => a.region == DtekRegion.kem) ||
+      notificationGroups
+          .any((g) => parseQualifiedGroup(g).region == DtekRegion.kem);
+
+  /// Returns `true` when [region] currently requires interactive verification.
+  bool isVerificationRequiredFor(DtekRegion region) =>
+      verificationRequiredByRegion[region] ??
+      (region == currentRegion && isDtekVerificationRequired);
+
+  /// Numerically sorted bare group IDs available for [region].
+  List<String> availableGroupsForRegion(DtekRegion region) {
+    final set = <String>{};
+    if (region == DtekRegion.krem) {
+      set.addAll(ParserService.allGroups);
+    }
+    for (final key in allSchedules.keys) {
+      final parsed = parseQualifiedGroup(key);
+      if (parsed.region == region && parsed.group.isNotEmpty) {
+        set.add(parsed.group);
+      }
+    }
+    for (final address in savedAddresses) {
+      if (address.region == region) {
+        set.addAll(address.groups.where((g) => g.isNotEmpty));
+      }
+    }
+    for (final raw in notificationGroups) {
+      final parsed = parseQualifiedGroup(raw);
+      if (parsed.region == region && parsed.group.isNotEmpty) {
+        set.add(parsed.group);
+      }
+    }
+    if (currentRegion == region && currentGroup.isNotEmpty) {
+      set.add(parseQualifiedGroup(currentGroup).group);
+    }
+    return ParserService.sortGroupIds(set);
+  }
 
   HouseOutageStatus? get activeHouseStatus =>
       activeAddress == null ? null : addressStatuses[activeAddress!.id];
@@ -179,6 +239,7 @@ class HomeState {
 
   HomeState copyWith({
     Map<String, FullSchedule>? allSchedules,
+    DtekRegion? currentRegion,
     String? currentGroup,
     List<String>? notificationGroups,
     bool? isLoading,
@@ -222,9 +283,11 @@ class HomeState {
     bool? alwaysShowHouseStatusCard,
     bool? hideEmergencyAlertBanner,
     bool? isDtekVerificationRequired,
+    Map<DtekRegion, bool>? verificationRequiredByRegion,
   }) {
     return HomeState(
       allSchedules: allSchedules ?? this.allSchedules,
+      currentRegion: currentRegion ?? this.currentRegion,
       currentGroup: currentGroup ?? this.currentGroup,
       notificationGroups: notificationGroups ?? this.notificationGroups,
       isLoading: isLoading ?? this.isLoading,
@@ -278,6 +341,8 @@ class HomeState {
           hideEmergencyAlertBanner ?? this.hideEmergencyAlertBanner,
       isDtekVerificationRequired:
           isDtekVerificationRequired ?? this.isDtekVerificationRequired,
+      verificationRequiredByRegion:
+          verificationRequiredByRegion ?? this.verificationRequiredByRegion,
     );
   }
 }

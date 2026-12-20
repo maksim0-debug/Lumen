@@ -207,4 +207,72 @@ public class OutageCardsTest {
         // minimum lead time even while the device is awake.
         await(cards -> cards.size() == 1 && tags[1].equals(cards.get(0).getTag()), 12000);
     }
+
+    @Test public void kemAndKremSameQueueNumberRemainCompletelyIsolated() throws Exception {
+        long now = System.currentTimeMillis();
+        long day = now - 3600000;
+        String kemPlanId = "kem:GPV1.1";
+        int kemAlarmId = OutageGroupKey.kemAlarmBaseForPlan(kemPlanId) + 15001;
+        int kremGroup = 0; // GPV1.1
+        int kremAlarmId = 15001;
+
+        JSONObject kemSignal = signal(now + 60000, now + 120000, "Kyiv 1.1");
+        JSONObject kremSignal = signal(now + 60000, now + 120000, "Oblast 1.1");
+
+        synchronized (OutageReceiver.class) {
+            OutageReceiver.applyPlan(c, new JSONObject()
+                    .put("region", "kem").put("groupKey", kemPlanId)
+                    .put("day", day).put("version", 1)
+                    .put("signals", new JSONObject().put("" + kemAlarmId, kemSignal)));
+            OutageReceiver.applyPlan(c, new JSONObject()
+                    .put("group", kremGroup)
+                    .put("day", day).put("version", 1)
+                    .put("signals", new JSONObject().put("" + kremAlarmId, kremSignal)));
+            OutageReceiver.addressScope(c, new JSONObject().put("id", "kyiv-home")
+                    .put("label", "Khreshchatyk 1").put("until", now + 300000)
+                    .put("groupKeys", new JSONArray().put(kemPlanId)));
+        }
+
+        OutageCards.showReminder(c, kemPlanId, kemAlarmId, kemSignal, OutageReceiver.policy(c));
+        OutageCards.showReminder(c, kremGroup, kremAlarmId, kremSignal, OutageReceiver.policy(c));
+
+        List<StatusBarNotification> active = await(cards -> cards.size() == 2);
+        StatusBarNotification kemCard = null;
+        StatusBarNotification kremCard = null;
+        for (StatusBarNotification card : active) {
+            if (card.getId() == OutageGroupKey.mergedCardId(kemPlanId)) kemCard = card;
+            if (card.getId() == 9200000 + kremGroup) kremCard = card;
+        }
+        assertNotNull(kemCard);
+        assertNotNull(kremCard);
+        assertTrue(kemCard.getNotification().extras.getString(Notification.EXTRA_TEXT, "").contains("Khreshchatyk 1"));
+        assertFalse(kremCard.getNotification().extras.getString(Notification.EXTRA_TEXT, "").contains("Khreshchatyk 1"));
+
+        // Policy keeping only KREM group 0 removes KEM card while keeping KREM intact.
+        OutageReceiver.applyPolicy(c, new JSONObject().put("groups", new JSONArray().put(kremGroup)));
+        await(cards -> cards.size() == 1 && cards.get(0).getId() == 9200000 + kremGroup);
+        assertFalse(OutageReceiver.store(c).contains("plan." + kemPlanId));
+        assertTrue(OutageReceiver.store(c).contains("plan." + kremGroup));
+    }
+
+    @Test public void kemPolicyWithGroupKeysPreservesSubscribedKemPlanAndRejectsLegacySignalIds() throws Exception {
+        long now = System.currentTimeMillis();
+        long day = now - 3600000;
+        String kemPlanId = "kem:GPV18.1";
+        int kemAlarmId = OutageGroupKey.kemAlarmBaseForPlan(kemPlanId) + 12002;
+        OutageReceiver.applyPolicy(c, new JSONObject().put("groupKeys", new JSONArray().put(kemPlanId)));
+        OutageReceiver.applyPlan(c, new JSONObject()
+                .put("groupKey", kemPlanId).put("day", day).put("version", 1)
+                .put("signals", new JSONObject().put("" + kemAlarmId, signal(now - 5000, now + 60000, "Kyiv 18.1"))));
+        await(cards -> cards.size() == 1 && cards.get(0).getId() == OutageGroupKey.mergedCardId(kemPlanId));
+
+        try {
+            OutageReceiver.applyPlan(c, new JSONObject()
+                    .put("groupKey", kemPlanId).put("day", day).put("version", 2)
+                    .put("signals", new JSONObject().put("12002", signal(now + 10000, now + 60000, "Bad ID"))));
+            fail("Expected IllegalArgumentException for legacy KREM signal ID on KEM plan");
+        } catch (IllegalArgumentException expected) {
+            // Expected collision guard.
+        }
+    }
 }

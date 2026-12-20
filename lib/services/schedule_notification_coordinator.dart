@@ -175,10 +175,8 @@ class ScheduleNotificationCoordinator {
               content.title,
               content.expandedBody,
               groupName: group,
-              notificationId:
-                  NotificationService.immediateGroupNotificationBaseId +
-                      NotificationService.getGroupIndex(group) +
-                      100,
+              notificationId: NotificationService.windowsScheduleIdFor(group,
+                  dayType: 'tomorrow'),
             );
           }
         }

@@ -42,12 +42,13 @@ const HYPOTHETICAL = /якщо|у разі|уникн|запобіг|не доп
 const STANDARD = /(?:введені|введено|запроваджені|запроваджено|застосовуються|діють)\s+екстрені відключення|екстрені відключення\s+(?:введені|введено|запроваджені|запроваджено|діють|застосовуються)/;
 const LOCAL = /район|частин|окрем|громад|населен|вулиц|адрес|локаль/;
 
-const WHOLE = /(?:всій|усій|всю|усю)\s+област|(?:всіх|усіх)\s+(?:район|громад)/;
+const WHOLE = /(?:всій|усій|всю|усю|всьому|усьому)\s+(?:област|києв|міст)|(?:всіх|усіх)\s+(?:район|громад)|по\s+(?:всьому|усьому)\s+(?:києву|місту)/;
 const UNCERTAIN = /можлив|можуть|може/;
 
 function statusFromNodes(html: string, nodes: DefaultTreeAdapterTypes.Element[], observedAt: number): EmergencyObservation | undefined {
   if (!html || /_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\./.test(html)) return undefined;
-  const notices = nodes.filter(node => attribute(node, 'id') === 'modal-attention' ||
+  const notices = nodes.filter(node =>
+    attribute(node, 'id') === 'modal-attention' ||
     attribute(node, 'class').split(/\s+/).some(name => ['m-attention', 'modal-attention'].includes(name)));
   const states = new Set<boolean>();
   const texts = new Set<string>();

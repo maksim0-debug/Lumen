@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/data_source_mode.dart';
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import '../models/schedule_view_mode.dart';
 import '../services/achievement_service.dart';
@@ -27,6 +28,7 @@ import 'dialogs/address_manager_sheet.dart';
 import 'dialogs/app_update_dialog.dart';
 import 'dialogs/house_notice_dialog.dart';
 import 'dialogs/hour_detail_dialog.dart';
+import 'dialogs/queue_picker_sheet.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'dialogs/version_picker_sheet.dart';
 import 'state/app_update_notifier.dart';
@@ -185,15 +187,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         final date = current.displayDate;
         return VersionPickerSheet(
           key: ValueKey(
-              '${current.currentGroup}:${AppFormatters.formatDateKey(date)}'),
+              '${current.qualifiedCurrentGroup}:${AppFormatters.formatDateKey(date)}'),
           versions: current.historyVersions,
           selectedVersionIndex: current.selectedVersionIndex,
-          contextLabel: '${AppFormatters.formatGroupName(current.currentGroup)}'
+          contextLabel:
+              '${current.showRegionBadge ? AppFormatters.formatGroupBadge(current.currentGroup, region: current.currentRegion) : AppFormatters.formatGroupName(current.currentGroup)}'
               ' · ${AppFormatters.formatDate(date)}',
           onVersionSelected: (index) =>
               ref.read(homeNotifierProvider.notifier).selectPublication(
                     current.historyVersions[index],
-                    group: current.currentGroup,
+                    group: current.qualifiedCurrentGroup,
                     date: date,
                   ),
         );
@@ -257,7 +260,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       return version.timeString;
     }
 
-    final source = state.allSchedules[state.currentGroup]?.lastUpdatedSource;
+    final source = state.currentFullSchedule?.lastUpdatedSource;
     if (source != null) {
       final clean = source
           .replaceFirst('Оновлено ДТЕК:', '')
@@ -319,7 +322,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           isStale: state.isEmergencyStatusStale,
           isPossible: state.isEmergencyPossible,
           noticeText: state.emergencyNoticeText,
-          onLongPress: () => _confirmHideEmergencyBanner(notifier),
+          region: state.showRegionBadge ? state.currentRegion : null,
+          onLongPress: () => _confirmHideEmergencyBanner(notifier, state.currentRegion),
         ),
       );
 
@@ -489,21 +493,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     });
   }
 
-  Future<void> _openDtekVerification(HomeNotifier notifier) async {
+  Future<void> _openDtekVerification(
+    HomeNotifier notifier, {
+    required DtekRegion region,
+  }) async {
     if (_isNavigating) return;
     _isNavigating = true;
     ParserFetchResult? result;
     try {
       result = await DtekVerificationScreen.open(
         context,
-        parser: notifier.parserService,
+        region: region,
+        parser: notifier.parserServiceFor(region),
       );
     } finally {
       _isNavigating = false;
     }
     if (!mounted || result == null) return;
-    final publishedToWorker =
-        await notifier.applyInteractiveVerificationResult(result);
+    final publishedToWorker = await notifier.applyInteractiveVerificationResult(
+      result,
+      region: region,
+    );
     if (!mounted) return;
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
@@ -518,62 +528,75 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
+  Future<void> _openManualQueuePicker(
+    BuildContext context,
+    HomeState state,
+    HomeNotifier notifier,
+  ) async {
+    final selected = await QueuePickerSheet.showSingle(
+      context,
+      initialRegion: state.currentRegion,
+      currentGroup: state.currentGroup,
+      kremGroups: ParserService.allGroups,
+      kemGroups: state.availableGroupsForRegion(DtekRegion.kem),
+    );
+    if (selected == null) return;
+    await notifier.changeGroup(selected.bareGroup, region: selected.region);
+  }
+
   Widget _buildAppBarTitle(
       BuildContext context, HomeState state, HomeNotifier notifier, bool isDark) {
+    final accent = isDark ? Colors.orange : Colors.deepPurple;
     final activeAddress = state.activeAddress;
     if (activeAddress == null) {
+      final label = state.currentGroup.isEmpty
+          ? 'Оберіть чергу'
+          : (state.showRegionBadge
+              ? AppFormatters.formatGroupBadge(state.currentGroup,
+                  region: state.currentRegion, short: true)
+              : AppFormatters.formatGroupName(state.currentGroup));
       return ConstrainedBox(
         constraints: BoxConstraints(
-            maxWidth: MediaQuery.textScalerOf(context).scale(200)),
-        child: DropdownButton<String>(
-          isExpanded: true,
-          alignment: Alignment.center,
-          value: state.currentGroup,
-          dropdownColor: isDark ? const Color(0xFF2C2C2C) : Colors.white,
-          icon: const SizedBox.shrink(),
-          // Keep the arrow beside the label while retaining the bounded
-          // dropdown width for narrow toolbars and larger text scales.
-          selectedItemBuilder: (context) => ParserService.allGroups
-              .map((value) => Align(
-                    alignment: Alignment.center,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            AppFormatters.formatGroupName(value),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(Icons.arrow_drop_down,
-                            size: 24,
-                            color: isDark ? Colors.orange : Colors.deepPurple),
-                      ],
+            maxWidth: MediaQuery.textScalerOf(context).scale(220)),
+        child: InkWell(
+          key: const ValueKey('home_manual_queue_selector'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: () => _openManualQueuePicker(context, state, notifier),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : Colors.black87,
                     ),
-                  ))
-              .toList(),
-          underline: Container(),
-          style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: isDark ? Colors.white : Colors.black87),
-          onChanged: (newGroup) async {
-            await notifier.changeGroup(newGroup);
-          },
-          items: ParserService.allGroups.map((String value) {
-            return DropdownMenuItem(
-                value: value,
-                alignment: Alignment.center,
-                child: Text(AppFormatters.formatGroupName(value),
-                    maxLines: 1, overflow: TextOverflow.ellipsis));
-          }).toList(),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(Icons.arrow_drop_down, size: 24, color: accent),
+              ],
+            ),
+          ),
         ),
       );
     }
 
-    final accent = isDark ? Colors.orange : Colors.deepPurple;
+    final subtitleText = state.currentGroup.isEmpty
+        ? (state.showRegionBadge
+            ? '${DtekRegionConfig.forRegion(activeAddress.region).shortBadge} · без черги'
+            : 'Черга не вказана')
+        : (state.showRegionBadge
+            ? AppFormatters.formatGroupBadge(state.currentGroup,
+                region: activeAddress.region, short: true)
+            : AppFormatters.formatGroupName(state.currentGroup));
+
     return ConstrainedBox(
       constraints: BoxConstraints(
           maxWidth: MediaQuery.textScalerOf(context).scale(220)),
@@ -607,7 +630,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 ],
               ),
               Text(
-                AppFormatters.formatGroupName(state.currentGroup),
+                subtitleText,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -679,13 +702,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
-  void _confirmHideEmergencyBanner(HomeNotifier notifier) {
+  void _confirmHideEmergencyBanner(HomeNotifier notifier, DtekRegion region) {
+    final scope = region == DtekRegion.kem ? 'у Києві' : 'в області';
     showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Приховати картку екстрених відключень?'),
-        content: const Text(
-          'Сповіщення про екстрені відключення в області буде приховано з головного екрана, навіть коли вони діють. Ви завжди зможете повернути його в Налаштуваннях → Оформлення та інтерфейс.',
+        content: Text(
+          'Сповіщення про екстрені відключення $scope буде приховано з головного екрана, навіть коли вони діють. Ви завжди зможете повернути його в Налаштуваннях → Оформлення та інтерфейс.',
         ),
         actions: [
           TextButton(
@@ -959,7 +983,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         ),
         OpenAnalyticsIntent: CallbackAction<OpenAnalyticsIntent>(
           onInvoke: (intent) {
-            _openAnalytics(ref.read(homeNotifierProvider).currentGroup);
+            final current = ref.read(homeNotifierProvider);
+            _openAnalytics(current.qualifiedCurrentGroup.isNotEmpty
+                ? current.qualifiedCurrentGroup
+                : 'GPV2.1');
             return null;
           },
         ),
@@ -1017,7 +1044,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                 icon: Icon(Icons.analytics_outlined,
                     color: isDark ? Colors.orange : Colors.deepPurple),
                 tooltip: 'Аналітика (G / F2)',
-                onPressed: () => _openAnalytics(state.currentGroup),
+                onPressed: () => _openAnalytics(
+                    state.qualifiedCurrentGroup.isNotEmpty
+                        ? state.qualifiedCurrentGroup
+                        : 'GPV2.1'),
               ),
               if (Theme.of(context).platform == TargetPlatform.windows ||
                   Theme.of(context).platform == TargetPlatform.linux ||
@@ -1192,8 +1222,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   ),
                   if (state.isDtekVerificationRequired && !state.isHistoryMode)
                     DtekVerificationBanner(
+                      region: state.currentRegion,
                       isBusy: state.isRefreshing,
-                      onVerify: () => _openDtekVerification(notifier),
+                      onVerify: () => _openDtekVerification(
+                        notifier,
+                        region: state.currentRegion,
+                      ),
                     )
                   else if (!state.isHistoryMode &&
                       !state.isLoading &&
@@ -1204,16 +1238,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                         key: const ValueKey('dtek_manual_verify_link'),
                         onPressed: state.isRefreshing
                             ? null
-                            : () => _openDtekVerification(notifier),
+                            : () => _openDtekVerification(
+                                  notifier,
+                                  region: state.currentRegion,
+                                ),
                         style: TextButton.styleFrom(
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(
                               horizontal: 10, vertical: 4),
                         ),
                         icon: const Icon(Icons.verified_user_outlined, size: 15),
-                        label: const Text(
-                          'Пройти перевірку ДТЕК',
-                          style: TextStyle(fontSize: 12),
+                        label: Text(
+                          state.showRegionBadge
+                              ? 'Пройти перевірку ДТЕК (${DtekRegionConfig.forRegion(state.currentRegion).shortBadge})'
+                              : 'Пройти перевірку ДТЕК',
+                          style: const TextStyle(fontSize: 12),
                         ),
                       ),
                     ),
@@ -1227,7 +1266,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                     if (state.viewMode == ScheduleViewMode.today) ...[
                       const SizedBox(height: 8),
                       CountdownCard(
-                        fullSchedule: state.allSchedules[state.currentGroup],
+                        fullSchedule: state.currentFullSchedule,
                       ),
                     ],
                     Padding(
@@ -1262,6 +1301,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                                     address: state.activeAddress,
                                     status: state.activeHouseStatus,
                                     currentGroup: state.currentGroup,
+                                    showRegionBadge: state.showRegionBadge,
                                     isLoading: state.isHouseStatusLoading,
                                     errorMessage: state.houseStatusError,
                                     isRegionalEmergencyActive:

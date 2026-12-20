@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/services/achievement_service.dart';
 import 'package:lumen/models/address_models.dart';
 import 'package:lumen/models/app_update_info.dart';
+import 'package:lumen/models/dtek_region.dart';
 import 'package:lumen/services/history_service.dart';
 import 'package:lumen/ui/home_screen.dart';
 import 'package:lumen/ui/state/home_notifier.dart';
@@ -70,8 +71,13 @@ class _LayoutHomeNotifier extends HomeNotifier {
   Future<void> initPowerMonitor() async {}
 
   @override
-  Future<void> changeGroup(String? newGroup) async {
-    if (newGroup != null) state = state.copyWith(currentGroup: newGroup);
+  Future<void> changeGroup(String? newGroup, {DtekRegion? region}) async {
+    if (newGroup != null) {
+      state = state.copyWith(
+        currentRegion: region ?? state.currentRegion,
+        currentGroup: newGroup,
+      );
+    }
   }
 }
 
@@ -190,11 +196,12 @@ void main() {
                 availableUpdate: availableUpdate,
                 textScale: textScale,
                 brightness: brightness);
-            final dropdown = find.byType(DropdownButton<String>);
+            final selector =
+                find.byKey(const ValueKey('home_manual_queue_selector'));
             final label =
-                find.descendant(of: dropdown, matching: find.byType(Text));
+                find.descendant(of: selector, matching: find.byType(Text));
             final arrow = find.descendant(
-                of: dropdown, matching: find.byIcon(Icons.arrow_drop_down));
+                of: selector, matching: find.byIcon(Icons.arrow_drop_down));
             final labelRect = tester.getRect(label);
             final arrowRect = tester.getRect(arrow);
             expect(arrowRect.left - labelRect.right, closeTo(4, 0.1));
@@ -230,14 +237,14 @@ void main() {
         monitoring: false,
         emergency: false,
         includeAppBar: true);
-    final dropdown = find.byType(DropdownButton<String>);
-    await tester.tap(dropdown);
+    final selector = find.byKey(const ValueKey('home_manual_queue_selector'));
+    await tester.tap(selector);
     await tester.pumpAndSettle();
-    final group = find.widgetWithText(DropdownMenuItem<String>, 'Група 3.1');
+    final group = find.byKey(const ValueKey('queue_chip_krem_GPV3.1'));
     await tester.ensureVisible(group);
     await tester.tap(group);
     await tester.pumpAndSettle();
-    expect(find.descendant(of: dropdown, matching: find.text('Група 3.1')),
+    expect(find.descendant(of: selector, matching: find.text('Група 3.1')),
         findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -252,7 +259,8 @@ void main() {
           textScale: 1.5,
           includeAppBar: true);
       expect(tester.takeException(), isNull);
-      expect(find.byType(DropdownButton<String>), findsOneWidget);
+      expect(find.byKey(const ValueKey('home_manual_queue_selector')),
+          findsOneWidget);
       expect(find.byTooltip('Доступне оновлення Lumen v1.3.0'), findsOneWidget);
     });
   }

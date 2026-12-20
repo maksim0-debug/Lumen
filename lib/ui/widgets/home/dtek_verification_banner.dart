@@ -1,15 +1,19 @@
 import 'package:flutter/material.dart';
 
+import '../../../models/dtek_region.dart';
+
 /// Compact warning banner displayed on the home screen whenever DTEK returns
 /// an interactive WAF/CAPTCHA security check and automated polling is paused.
 class DtekVerificationBanner extends StatelessWidget {
   final VoidCallback onVerify;
   final bool isBusy;
+  final DtekRegion? region;
 
   const DtekVerificationBanner({
     super.key,
     required this.onVerify,
     this.isBusy = false,
+    this.region,
   });
 
   @override
@@ -45,7 +49,9 @@ class DtekVerificationBanner extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          'Потрібна перевірка безпеки ДТЕК',
+          region == null
+              ? 'Потрібна перевірка безпеки ДТЕК'
+              : 'Потрібна перевірка безпеки ДТЕК (${region == DtekRegion.kem ? 'Київ' : 'Київська обл.'})',
           style: TextStyle(
             fontSize: 13.5,
             fontWeight: FontWeight.w700,
@@ -54,8 +60,11 @@ class DtekVerificationBanner extends StatelessWidget {
         ),
         const SizedBox(height: 2),
         Text(
-          'Сайт ДТЕК тимчасово вимагає підтвердження «Я людина». '
-          'Автооновлення призупинено, щоб не блокувати вашу мережу.',
+          region == null
+              ? 'Сайт ДТЕК тимчасово вимагає підтвердження «Я людина». '
+                  'Автооновлення призупинено, щоб не блокувати вашу мережу.'
+              : '${DtekRegionConfig.forRegion(region!).operatorName} тимчасово вимагає підтвердження «Я людина». '
+                  'Автооновлення призупинено, щоб не блокувати вашу мережу.',
           style: TextStyle(
             fontSize: 12,
             height: 1.3,

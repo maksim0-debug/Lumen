@@ -228,6 +228,7 @@ class ScheduleDiffFormatter {
     bool published = false,
     bool absoluteDate = false,
     bool includeGroup = false,
+    bool includeRegion = false,
     int? sourceVersion,
     DateTime? now,
     String? reminderCorrection,
@@ -237,7 +238,11 @@ class ScheduleDiffFormatter {
         previousHash == DailySchedule.emptyCode ||
         !DailySchedule.isValidCode(previousHash);
     final dayLabel = _dayLabel(dayType, targetDate, absoluteDate: absoluteDate);
-    final groupSuffix = _groupSuffix(group, includeGroup: includeGroup);
+    final groupSuffix = _groupSuffix(
+      group,
+      includeGroup: includeGroup,
+      includeRegion: includeRegion,
+    );
     final subText = _formatSubText(sourceVersion);
 
     if (isPublished) {
@@ -830,9 +835,15 @@ class ScheduleDiffFormatter {
     return 'Сьогодні';
   }
 
-  static String _groupSuffix(String group, {required bool includeGroup}) {
+  static String _groupSuffix(
+    String group, {
+    required bool includeGroup,
+    bool includeRegion = false,
+  }) {
     if (!includeGroup) return '';
-    final formatted = AppFormatters.formatGroupName(group);
+    final formatted = includeRegion
+        ? AppFormatters.formatGroupBadge(group)
+        : AppFormatters.formatGroupName(group);
     return formatted.isEmpty ? '' : ' ($formatted)';
   }
 

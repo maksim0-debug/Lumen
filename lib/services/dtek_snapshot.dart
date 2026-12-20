@@ -1,20 +1,29 @@
 import 'dart:convert';
 import 'schedule_clock.dart';
 import 'package:timezone/timezone.dart' as tz;
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import '../utils/app_formatters.dart';
 
 /// Validates a complete snapshot before any cache or history is changed.
 class DtekSnapshot {
+  static const int maxDynamicGroups = 500;
   static tz.Location get _kyiv => ScheduleClock.location;
 
+  final DtekRegion region;
   final Map<String, dynamic> fact;
   final Map<String, FullSchedule> schedules;
   final String todayDate;
   final String tomorrowDate;
   final String update;
-  DtekSnapshot._(this.fact, this.schedules, this.todayDate, this.tomorrowDate,
-      this.update);
+  DtekSnapshot._(
+    this.fact,
+    this.schedules,
+    this.todayDate,
+    this.tomorrowDate,
+    this.update, {
+    this.region = DtekRegion.krem,
+  });
 
   static String dateKey(DateTime value) => AppFormatters.formatDateKey(value);
 
@@ -25,7 +34,12 @@ class DtekSnapshot {
         : current);
   }
 
-  factory DtekSnapshot.parse(String raw, List<String> groups, {DateTime? now}) {
+  factory DtekSnapshot.parse(
+    String raw,
+    List<String>? groups, {
+    DateTime? now,
+    DtekRegion region = DtekRegion.krem,
+  }) {
     dynamic decoded = jsonDecode(raw);
     if (decoded is String) decoded = jsonDecode(decoded);
     if (decoded is! Map<String, dynamic>) {
@@ -56,8 +70,26 @@ class DtekSnapshot {
       throw const FormatException('Future update time too far in advance');
     }
     final data = fact['data'];
-    if (data is! Map<String, dynamic>) {
+    // Fails closed on KEM's midnight-rollover `fact.data: []` payload.
+    if (data is! Map<String, dynamic> || data.isEmpty) {
       throw const FormatException('Missing data');
+    }
+    final todayRaw = data['$timestamp'];
+    if (todayRaw is! Map<String, dynamic> || todayRaw.isEmpty) {
+      throw const FormatException('Invalid schedule day');
+    }
+    final List<String> resolvedGroups;
+    if (groups != null) {
+      resolvedGroups = groups;
+    } else {
+      // Discover active groups strictly from fact.data, never from preset.
+      resolvedGroups = todayRaw.keys
+          .where(isValidGroupId)
+          .toList()
+        ..sort(compareGroupIds);
+      if (resolvedGroups.isEmpty || resolvedGroups.length > maxDynamicGroups) {
+        throw const FormatException('Invalid schedule day');
+      }
     }
     Map<String, DailySchedule>? parseDay(dynamic day,
         {required bool optional}) {
@@ -66,7 +98,7 @@ class DtekSnapshot {
         throw const FormatException('Invalid schedule day');
       }
       if (optional &&
-          groups.every((g) =>
+          resolvedGroups.every((g) =>
               day[g] == null || (day[g] is Map && (day[g] as Map).isEmpty))) {
         return null;
       }
@@ -80,7 +112,7 @@ class DtekSnapshot {
         'mfirst': LightStatus.maybe,
         'msecond': LightStatus.maybe
       };
-      for (final group in groups) {
+      for (final group in resolvedGroups) {
         final hours = day[group];
         if (hours is! Map || hours.length != 24) {
           throw FormatException('Incomplete schedule for $group');
@@ -101,7 +133,7 @@ class DtekSnapshot {
       return result;
     }
 
-    final todaySchedules = parseDay(data['$timestamp'], optional: false)!;
+    final todaySchedules = parseDay(todayRaw, optional: false)!;
     final tomorrowKeyExact = '${tomorrow.millisecondsSinceEpoch ~/ 1000}';
     final tomorrowKeyFallback = '${timestamp + 86400}';
     final tomorrowKeys = data.keys.where((key) {
@@ -122,17 +154,20 @@ class DtekSnapshot {
     final tomorrowRawData = data[tomorrowKeyExact] ?? data[tomorrowKeyFallback];
     final tomorrowSchedules = parseDay(tomorrowRawData, optional: true);
     return DtekSnapshot._(
-        fact,
-        {
-          for (final g in groups)
-            g: FullSchedule(
-                today: todaySchedules[g]!,
-                tomorrow: tomorrowSchedules?[g] ?? DailySchedule.empty(),
-                lastUpdatedSource: update.trim())
-        },
-        dateKey(today),
-        dateKey(tomorrow),
-        update.trim());
+      fact,
+      {
+        for (final g in resolvedGroups)
+          g: FullSchedule(
+            today: todaySchedules[g]!,
+            tomorrow: tomorrowSchedules?[g] ?? DailySchedule.empty(),
+            lastUpdatedSource: update.trim(),
+          )
+      },
+      dateKey(today),
+      dateKey(tomorrow),
+      update.trim(),
+      region: region,
+    );
   }
 
   /// Extract JSON literals, skipping null assignments and unrelated JavaScript.

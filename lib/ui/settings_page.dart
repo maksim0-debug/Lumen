@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/dtek_region.dart';
 import '../services/address_storage_service.dart';
 import '../services/android_diagnostic_settings.dart';
 import '../services/android_outage_notifications.dart';
@@ -21,6 +22,7 @@ import '../services/schedule_change_notification_service.dart';
 import '../services/achievement_service.dart';
 import '../services/darkness_theme_service.dart';
 import 'dialogs/address_manager_sheet.dart';
+import 'dialogs/queue_picker_sheet.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'logs_page.dart';
 import 'manual_schedule_editor.dart';
@@ -86,6 +88,8 @@ class _SettingsPageState extends State<SettingsPage> {
   int _powerMonitorTtlMinutes = 25;
   double _uiScale = 1.0;
   List<String> _notificationGroups = [];
+  List<String> _knownKemGroups = [];
+  bool _hasKemAddress = false;
   String _appVersion = '';
 
   bool _cardAppearanceExpanded = true;
@@ -471,7 +475,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         _buildSwitchTile(
           "Приховати картку екстрених відключень",
-          "Повністю не показувати банер екстрених відключень в області на головному екрані",
+          "Повністю не показувати банер екстрених відключень у вашому регіоні на головному екрані",
           _hideEmergencyAlertBanner,
           (val) async {
             setState(() => _hideEmergencyAlertBanner = val);
@@ -497,40 +501,70 @@ class _SettingsPageState extends State<SettingsPage> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
-          child: Text(
-            "Групи для сповіщень",
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: colorScheme.onSurfaceVariant,
-            ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  "Черги для сповіщень",
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                key: const ValueKey('settings_manage_notification_groups'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                onPressed: _openNotificationGroupsPicker,
+                icon: const Icon(Icons.tune_rounded, size: 16),
+                label: const Text('Додати / змінити'),
+              ),
+            ],
           ),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: ParserService.allGroups.map((group) {
-              final isSelected = _notificationGroups.contains(group);
-              return FilterChip(
-                label: Text(AppFormatters.formatGroupName(group)),
-                selected: isSelected,
-                onSelected: (val) {
-                  setState(() {
-                    if (val) {
-                      _notificationGroups.add(group);
-                    } else {
-                      if (_notificationGroups.length > 1) {
-                        _notificationGroups.remove(group);
-                      }
-                    }
-                  });
-                  _saveGroups();
-                },
-              );
-            }).toList(),
-          ),
+          child: _notificationGroups.isEmpty
+              ? Text(
+                  'Жодної черги не обрано',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                )
+              : Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: _notificationGroups.map((group) {
+                    final parsed = parseQualifiedGroup(group);
+                    final showBadge = _hasKemAddress ||
+                        _notificationGroups.any((g) =>
+                            parseQualifiedGroup(g).region == DtekRegion.kem);
+                    final label = showBadge
+                        ? AppFormatters.formatGroupBadge(parsed.group,
+                            region: parsed.region)
+                        : AppFormatters.formatGroupName(parsed.group);
+                    final canRemove = _notificationGroups.length > 1;
+                    return InputChip(
+                      key: ValueKey('settings_notif_group_$group'),
+                      label: Text(label),
+                      selected: true,
+                      onDeleted: canRemove
+                          ? () {
+                              setState(() {
+                                _notificationGroups.remove(group);
+                              });
+                              _saveGroups();
+                            }
+                          : null,
+                      onPressed: _openNotificationGroupsPicker,
+                    );
+                  }).toList(),
+                ),
         ),
         const SizedBox(height: 10),
         _buildNotificationSubBlock(
@@ -704,6 +738,59 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ],
     );
+  }
+
+  Future<void> _openNotificationGroupsPicker() async {
+    final knownKem = <String>{..._knownKemGroups};
+    var hasKemAddr = _hasKemAddress;
+    try {
+      final savedAddresses = await AddressStorageService().getAllAddresses();
+      for (final addr in savedAddresses) {
+        if (addr.region == DtekRegion.kem) {
+          hasKemAddr = true;
+          knownKem.addAll(addr.groups.where((g) => g.isNotEmpty));
+        }
+      }
+    } catch (_) {}
+    try {
+      final lastKnown = await HistoryService().getLastKnownSchedules();
+      for (final key in lastKnown.keys) {
+        final parsed = parseQualifiedGroup(key);
+        if (parsed.region == DtekRegion.kem && parsed.group.isNotEmpty) {
+          knownKem.add(parsed.group);
+        }
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    _hasKemAddress = hasKemAddr;
+    _knownKemGroups = ParserService.sortGroupIds(knownKem);
+
+    final initialRegion = _notificationGroups.any(
+            (g) => parseQualifiedGroup(g).region == DtekRegion.kem) ||
+        _hasKemAddress
+        ? DtekRegion.kem
+        : DtekRegion.krem;
+    final selected = await QueuePickerSheet.showMulti(
+      context,
+      initialRegion: initialRegion,
+      selectedQualified: _notificationGroups,
+      kremGroups: ParserService.allGroups,
+      kemGroups: _knownKemGroups,
+      title: 'Черги для сповіщень',
+    );
+    if (selected == null || !mounted) return;
+    setState(() {
+      _notificationGroups = selected;
+      final kemSet = {..._knownKemGroups};
+      for (final g in selected) {
+        final parsed = parseQualifiedGroup(g);
+        if (parsed.region == DtekRegion.kem && parsed.group.isNotEmpty) {
+          kemSet.add(parsed.group);
+        }
+      }
+      _knownKemGroups = ParserService.sortGroupIds(kemSet);
+    });
+    await _saveGroups();
   }
 
   Widget _buildNotificationSubBlock({

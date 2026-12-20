@@ -1,3 +1,4 @@
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html_parser;
@@ -49,14 +50,21 @@ class EmergencyStatusParser {
       RegExp(r'район|частин|окрем|громад|населен|вулиц|адрес|локаль');
 
   static final _whole = RegExp(
-      r'(?:всій|усій|всю|усю)\s+област|(?:всіх|усіх)\s+(?:район|громад)');
+      r'(?:всій|усій|всю|усю)\s+област|(?:всіх|усіх)\s+(?:район|громад)|'
+      r'(?:всьому|усьому)\s+києв|по\s+києву|'
+      r'(?:всьому|усьому)\s+міст|по\s+місту');
   static final _uncertain = RegExp(r'можлив|можуть|може');
 
-  static bool? parse(String html) => parseObservation(html, 1)?.active;
+  static bool? parse(String html, {DtekRegion region = DtekRegion.krem}) =>
+      parseObservation(html, 1, region: region)?.active;
 
   /// A readable operational modal is evidence even when its wording changes.
   /// A challenge, empty modal or incomplete page is still unknown.
-  static EmergencyObservation? parseObservation(String html, int observedAt) {
+  static EmergencyObservation? parseObservation(
+    String html,
+    int observedAt, {
+    DtekRegion region = DtekRegion.krem,
+  }) {
     if (html.isEmpty ||
         RegExp(r'_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\.')
             .hasMatch(html)) {
@@ -103,6 +111,7 @@ class EmergencyStatusParser {
     }
     if (states.length == 1) {
       return EmergencyObservation(states.single, observedAt,
+          region: region,
           confirmed: true,
           isPossible: states.single && possible,
           noticeText: texts.join('\n\n'));
@@ -117,7 +126,8 @@ class EmergencyStatusParser {
             RegExp(r'</html\s*>', caseSensitive: false).hasMatch(html) &&
             RegExp(r'DisconSchedule\.fact\s*=').hasMatch(html);
     return complete
-        ? EmergencyObservation(false, observedAt, confirmed: true)
+        ? EmergencyObservation(false, observedAt,
+            region: region, confirmed: true)
         : null;
   }
 }

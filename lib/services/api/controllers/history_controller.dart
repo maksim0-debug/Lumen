@@ -28,12 +28,13 @@ class HistoryController {
 
       final resolution = await ApiHelpers.resolveGroup(request);
       if (!resolution.isValid) {
-        return ApiResponse.badRequest(resolution.error!, code: 'INVALID_GROUP');
+        return ApiResponse.badRequest(resolution.error!,
+            code: resolution.errorCode);
       }
       final group = resolution.group!;
 
-      final versions =
-          await _historyService.getVersionsForDate(targetDate, group);
+      final versions = await _historyService.getVersionsForDate(
+          targetDate, resolution.qualifiedGroup);
 
       final dateOnlyStr =
           "${targetDate.year}-${targetDate.month.toString().padLeft(2, '0')}-${targetDate.day.toString().padLeft(2, '0')}";
@@ -64,6 +65,7 @@ class HistoryController {
 
       final data = {
         'date': dateOnlyStr,
+        'region': resolution.region.id,
         'group': group,
         'versions_count': versionsData.length,
         'versions': versionsData,

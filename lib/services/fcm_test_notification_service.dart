@@ -1,6 +1,7 @@
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/dtek_region.dart';
 import 'app_logger.dart';
 import 'fcm_event_guard.dart';
 import 'notification_service.dart';
@@ -42,10 +43,14 @@ class FcmTestNotificationService {
       final explicitAudience = data['testAudience'];
       // Older workers used a group envelope for the global emergency topic.
       final eventId = data['eventId'];
+      final isKemEvent = data['region'] == DtekRegion.kem.id ||
+          (eventId is String && eventId.startsWith('kem:'));
       final audience = explicitAudience ??
           (data['group'] == 'EMERGENCY' ||
                   (eventId is String &&
-                      eventId.startsWith('emergency_alerts:test:'))
+                      (eventId.startsWith('emergency_alerts:test:') ||
+                          eventId.startsWith('kem_emergency_alerts:test:') ||
+                          eventId.startsWith('kem:kem_emergency_alerts:test:')))
               ? 'emergency'
               : 'group');
       final prefs = await _preferences();
@@ -56,14 +61,27 @@ class FcmTestNotificationService {
       } else if (audience == 'group') {
         final group = data['group'];
         final dayType = data['dayType'] ?? 'today';
-        if (group is! String ||
-            !ParserService.allGroups.contains(group) ||
-            !['today', 'tomorrow'].contains(dayType)) {
+        if (group is! String || !['today', 'tomorrow'].contains(dayType)) {
           AppLogger.w('Ignoring invalid group test push', tag: 'FCM');
           return true;
         }
+        final parsed = parseQualifiedGroup(group);
+        final region = isKemEvent
+            ? DtekRegion.kem
+            : DtekRegion.tryParse(data['region'] as String?) ?? parsed.region;
+        final validGroup = region == DtekRegion.kem
+            ? isValidGroupId(parsed.group)
+            : ParserService.allGroups.contains(parsed.group);
+        if (!validGroup) {
+          AppLogger.w('Ignoring invalid group test push', tag: 'FCM');
+          return true;
+        }
+        final qualifiedGroup = qualifyGroup(region, parsed.group);
         enabled = PreferencesHelper.getActiveNotificationGroups(prefs)
-                .contains(group) &&
+                .any((entry) {
+                  final e = parseQualifiedGroup(entry);
+                  return qualifyGroup(e.region, e.group) == qualifiedGroup;
+                }) &&
             (prefs.getBool(dayType == 'tomorrow'
                     ? 'notify_tomorrow_schedule'
                     : 'notify_schedule_change') ??

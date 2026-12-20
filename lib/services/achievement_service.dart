@@ -3,6 +3,7 @@ import 'dart:async';
 import '../models/achievement.dart';
 import '../models/power_event.dart';
 import '../models/schedule_status.dart';
+import 'address_storage_service.dart';
 import 'app_logger.dart';
 import 'history_service.dart';
 import 'power_monitor_service.dart';
@@ -518,13 +519,18 @@ class AchievementService {
     } catch (_) {}
   }
 
-  // ── 👶 Громадянин (вибір групи) ──
+  // ── 👶 Громадянин (вибір групи або збереженої адреси) ──
   Future<void> _checkCitizen() async {
     if (await isUnlocked('citizen')) return;
     try {
       final prefs = await PreferencesHelper.getSafeInstance();
       final group = prefs.getString('selected_group');
       if (group != null && group.isNotEmpty) {
+        await _unlock('citizen');
+        return;
+      }
+      final addresses = await AddressStorageService().getAllAddresses();
+      if (addresses.isNotEmpty) {
         await _unlock('citizen');
       }
     } catch (_) {}

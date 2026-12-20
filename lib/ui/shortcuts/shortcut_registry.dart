@@ -386,17 +386,18 @@ class AppKeyboardShortcuts {
             ShortcutHelpItem(
               actionName: 'Наступна черга',
               keyLabels: ['Ctrl + ↑', 'Ctrl + Num 8', ']'],
-              description: 'Перемикає чергу вперед: 1.1 → 1.2 → 2.1 тощо',
+              description: 'Перемикає чергу вперед у межах активного регіону',
             ),
             ShortcutHelpItem(
               actionName: 'Попередня черга',
               keyLabels: ['Ctrl + ↓', 'Ctrl + Num 2', '['],
-              description: 'Перемикає чергу назад: 2.1 → 1.2 → 1.1 тощо',
+              description: 'Перемикає чергу назад у межах активного регіону',
             ),
             ShortcutHelpItem(
               actionName: 'Швидкий вибір групи',
               keyLabels: ['1', '2', '3', '4', '5', '6'],
-              description: 'GPV1..GPV6 (повторне натискання перемикає .1 ⟷ .2)',
+              description:
+                  'Київська обл.: GPV1..GPV6 (повторне натискання перемикає .1 ⟷ .2)',
             ),
           ],
         ),

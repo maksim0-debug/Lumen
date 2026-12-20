@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../models/dtek_region.dart';
 import '../models/schedule_change_event.dart';
 import 'history_service.dart';
 import 'parser_service.dart';
@@ -18,8 +19,9 @@ class ScheduleNotificationPolicy {
   ScheduleNotificationPolicy(this.rows, {this.notifyPastChanges = false});
 
   Map<String, Object?>? _row(ScheduleChangeEvent event) {
+    final key = event.qualifiedGroup;
     for (final row in rows) {
-      if (row['group_key'] == event.group && row['day_type'] == event.dayType) {
+      if (row['group_key'] == key && row['day_type'] == event.dayType) {
         return row;
       }
     }
@@ -27,9 +29,11 @@ class ScheduleNotificationPolicy {
   }
 
   bool allows(ScheduleChangeEvent event) => _row(event)?['enabled'] == 1;
-  bool needsBaseline(ScheduleChangeEvent event) => rows.any((row) =>
-      row['group_key'] == event.group &&
-      row['baseline_date'] == event.targetDate);
+  bool needsBaseline(ScheduleChangeEvent event) {
+    final key = event.qualifiedGroup;
+    return rows.any((row) =>
+        row['group_key'] == key && row['baseline_date'] == event.targetDate);
+  }
 }
 
 enum ScheduleNotificationObservation { rejected, settled, pending }
@@ -92,8 +96,20 @@ class ScheduleChangeNotificationStore {
       DatabaseExecutor txn, SharedPreferences prefs, DateTime now) async {
     await createSchema(txn);
     final oldRows = await txn.query('schedule_notification_policy');
-    final groups = PreferencesHelper.getActiveNotificationGroups(prefs).toSet();
-    for (final group in ParserService.allGroups) {
+    final groups = PreferencesHelper.getActiveNotificationGroups(prefs)
+        .map((raw) {
+          final parsed = parseQualifiedGroup(raw);
+          return qualifyGroup(parsed.region, parsed.group);
+        })
+        .toSet();
+    final trackedGroups = <String>{
+      ...ParserService.allGroups,
+      ...groups,
+      for (final row in oldRows)
+        if (row['group_key'] is String) row['group_key'] as String,
+    };
+    for (final group in trackedGroups) {
+      final parsed = parseQualifiedGroup(group);
       for (final dayType in ['today', 'tomorrow']) {
         final enabled = groups.contains(group) &&
             (prefs.getBool(dayType == 'today'
@@ -117,7 +133,8 @@ class ScheduleChangeNotificationStore {
               'WHERE group_key=? AND target_date=?',
               [group, date]);
           if (enabled &&
-              !await _seedBaselineIn(txn, group, date, dayType, now)) {
+              !await _seedBaselineIn(
+                  txn, group, date, dayType, now, parsed.region)) {
             baselineDate = date;
           }
         }
@@ -143,9 +160,9 @@ class ScheduleChangeNotificationStore {
   }
 
   Future<bool> _seedBaselineIn(DatabaseExecutor txn, String group, String date,
-      String dayType, DateTime now) async {
+      String dayType, DateTime now, DtekRegion region) async {
     try {
-      return await _readBaselineIn(txn, group, date, dayType, now);
+      return await _readBaselineIn(txn, group, date, dayType, now, region);
     } on FormatException catch (error) {
       AppLogger.w('Cannot use cached notification baseline for $group/$date',
           tag: 'ScheduleNotifications', error: error, persistToHistory: false);
@@ -158,11 +175,23 @@ class ScheduleChangeNotificationStore {
   }
 
   Future<bool> _readBaselineIn(DatabaseExecutor txn, String group, String date,
-      String dayType, DateTime now) async {
+      String dayType, DateTime now, DtekRegion region) async {
     final tables = await txn.rawQuery("SELECT name FROM sqlite_master "
         "WHERE type='table' AND name='dtek_snapshot_state'");
     if (tables.isEmpty) return false;
-    final metadata = await txn.query('dtek_snapshot_state', where: 'id=1');
+    final columns =
+        (await txn.rawQuery('PRAGMA table_info(dtek_snapshot_state)'))
+            .map((col) => col['name'])
+            .toSet();
+    final List<Map<String, Object?>> metadata;
+    if (columns.contains('region')) {
+      metadata = await txn.query('dtek_snapshot_state',
+          where: 'region=?', whereArgs: [region.id]);
+    } else if (region == DtekRegion.krem) {
+      metadata = await txn.query('dtek_snapshot_state', where: 'id=1');
+    } else {
+      return false;
+    }
     if (metadata.isEmpty) return false;
     final row = metadata.single;
     final fingerprint = jsonDecode(row['fingerprint'] as String);
@@ -175,17 +204,19 @@ class ScheduleChangeNotificationStore {
             ? 2
             : null;
     if (index == null) return false;
+    final bareTarget = parseQualifiedGroup(group).group;
     for (final item in fingerprint.skip(2)) {
       if (item is! List || item.length != 3) {
         throw const FormatException('Invalid notification baseline group');
       }
       final entry = item;
-      if (entry[0] != group) continue;
+      if (entry[0] != group && entry[0] != bareTarget) continue;
       final hash = entry[index] as String;
       // Unknown current-day data is not a published baseline.
       if (dayType == 'today' && hash == '9' * 24) return false;
       final event = ScheduleChangeEvent(
-          group: group,
+          region: region,
+          group: bareTarget,
           targetDate: date,
           sourceVersion: row['version'] as int,
           hash: hash,
@@ -217,13 +248,13 @@ class ScheduleChangeNotificationStore {
     if (result != ScheduleNotificationObservation.rejected) {
       await txn.update('schedule_notification_policy', {'baseline_date': null},
           where: 'group_key=? AND baseline_date=?',
-          whereArgs: [event.group, event.targetDate]);
+          whereArgs: [event.qualifiedGroup, event.targetDate]);
     }
     return result;
   }
 
   static List<Object?> _args(ScheduleChangeEvent event) =>
-      [event.group, event.targetDate];
+      [event.qualifiedGroup, event.targetDate];
   static const _where = 'group_key = ? AND target_date = ?';
 
   Future<T> _transaction<T>(Future<T> Function(Transaction) action) async {
@@ -304,7 +335,7 @@ class ScheduleChangeNotificationStore {
         handledHash == event.hash ||
         pastOnlySuppressed;
     final next = <String, Object?>{
-      'group_key': event.group, 'target_date': event.targetDate,
+      'group_key': event.qualifiedGroup, 'target_date': event.targetDate,
       'source_version': event.sourceVersion, 'schedule_hash': event.hash,
       // Content-equivalent republications retain the pending transition.
       'event_key': same && old != null ? old['event_key'] : event.id,
@@ -351,7 +382,7 @@ class ScheduleChangeNotificationStore {
       final row = rows.single;
       final policies = await txn.query('schedule_notification_policy',
           where: 'group_key=? AND day_type=?',
-          whereArgs: [event.group, event.dayType]);
+          whereArgs: [event.qualifiedGroup, event.dayType]);
       final policy = policies.isEmpty ? null : policies.single;
       if (policy != null && policy['enabled'] != 1) return null;
       final pending = row['pending_since'] as int?;
@@ -359,6 +390,7 @@ class ScheduleChangeNotificationStore {
         return null;
       }
       final current = ScheduleChangeEvent(
+          region: event.region,
           group: event.group,
           targetDate: event.targetDate,
           dayType: event.dayType,
@@ -388,7 +420,7 @@ class ScheduleChangeNotificationStore {
         if (claim.generation == null) return true;
         final policies = await txn.query('schedule_notification_policy',
             where: 'group_key=? AND day_type=?',
-            whereArgs: [claim.event.group, claim.event.dayType]);
+            whereArgs: [claim.event.qualifiedGroup, claim.event.dayType]);
         return policies.isNotEmpty &&
             policies.single['enabled'] == 1 &&
             policies.single['generation'] == claim.generation;
@@ -408,7 +440,7 @@ class ScheduleChangeNotificationStore {
       if (claim.generation != null) {
         final policies = await txn.query('schedule_notification_policy',
             where: 'group_key=? AND day_type=?',
-            whereArgs: [claim.event.group, claim.event.dayType]);
+            whereArgs: [claim.event.qualifiedGroup, claim.event.dayType]);
         if (policies.isEmpty ||
             policies.single['enabled'] != 1 ||
             policies.single['generation'] != claim.generation) {

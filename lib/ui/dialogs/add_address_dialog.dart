@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../models/address_models.dart';
+import '../../models/dtek_region.dart';
 import '../../services/address_storage_service.dart';
 import '../../services/dtek_address_service.dart';
 import '../../services/dtek_house_parser.dart';
@@ -17,18 +18,22 @@ class AddedAddressResult {
   });
 }
 
-/// Guided, searchable address picker for DTEK Kyiv Regional Power Grids
-/// (City -> Street -> House -> Optional Label & Notifications).
+/// Guided, searchable address picker for DTEK Kyiv city (KEM) and
+/// Kyiv Oblast (KREM) power grids.
 class AddAddressDialog extends StatefulWidget {
   final DtekAddressService? addressService;
+  final DtekAddressService Function(DtekRegion region)? addressServiceForRegion;
   final String? initialCity;
+  final DtekRegion? initialRegion;
   final List<String> recentCities;
   final String? recentCitiesLabel;
 
   const AddAddressDialog({
     super.key,
     this.addressService,
+    this.addressServiceForRegion,
     this.initialCity,
+    this.initialRegion,
     this.recentCities = const [],
     this.recentCitiesLabel,
   });
@@ -36,7 +41,9 @@ class AddAddressDialog extends StatefulWidget {
   static Future<AddedAddressResult?> show(
     BuildContext context, {
     DtekAddressService? addressService,
+    DtekAddressService Function(DtekRegion region)? addressServiceForRegion,
     String? initialCity,
+    DtekRegion? initialRegion,
     List<String> recentCities = const [],
     String? recentCitiesLabel,
   }) {
@@ -44,7 +51,9 @@ class AddAddressDialog extends StatefulWidget {
       context: context,
       builder: (_) => AddAddressDialog(
         addressService: addressService,
+        addressServiceForRegion: addressServiceForRegion,
         initialCity: initialCity,
+        initialRegion: initialRegion,
         recentCities: recentCities,
         recentCitiesLabel: recentCitiesLabel,
       ),
@@ -58,15 +67,25 @@ class AddAddressDialog extends StatefulWidget {
 enum _AddressStep { city, street, house, confirm }
 
 class _AddAddressDialogState extends State<AddAddressDialog> {
-  late final DtekAddressService _service;
+  static const String _kyivCityLabel = 'м. Київ';
+  static const int _searchLimit = 80;
+
+  late final DtekAddressService _kremService;
+  DtekAddressService? _kemService;
 
   _AddressStep _step = _AddressStep.city;
-  bool _loadingCatalog = true;
+  final Map<DtekRegion, Map<String, List<String>>> _catalogsByRegion = {};
+  final Map<DtekRegion, bool> _loadingRegionCatalog = {
+    DtekRegion.krem: true,
+    DtekRegion.kem: false,
+  };
+  final Map<DtekRegion, String?> _regionCatalogError = {};
+
   bool _loadingHouses = false;
   String? _error;
 
-  Map<String, List<String>> _catalog = const {};
-  List<String> _cities = const [];
+  List<String> _kremCities = const [];
+  DtekRegion _selectedRegion = DtekRegion.krem;
   String? _selectedCity;
   String? _selectedStreet;
   Map<String, HouseOutageStatus> _housesMap = const {};
@@ -79,11 +98,45 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
 
   static const _labelPresets = ['Дім', 'Робота', 'Батьки', 'Дача'];
 
+  DtekAddressService _serviceFor(DtekRegion region) {
+    final factory = widget.addressServiceForRegion;
+    if (factory != null) return factory(region);
+    if (region == DtekRegion.kem) {
+      return _kemService ??= DtekAddressService.forRegion(DtekRegion.kem);
+    }
+    return _kremService;
+  }
+
+  Map<String, List<String>> get _activeCatalog =>
+      _catalogsByRegion[_selectedRegion] ?? const {};
+
+  Map<String, List<String>> get _kremCatalog =>
+      _catalogsByRegion[DtekRegion.krem] ?? const {};
+
+  bool get _loadingKremCatalog => _loadingRegionCatalog[DtekRegion.krem] ?? false;
+
+  bool get _loadingKemCatalog => _loadingRegionCatalog[DtekRegion.kem] ?? false;
+
   @override
   void initState() {
     super.initState();
-    _service = widget.addressService ?? DtekAddressService();
-    _loadCatalog(autoSelectInitialCity: true);
+    _kremService = widget.addressService ??
+        widget.addressServiceForRegion?.call(DtekRegion.krem) ??
+        DtekAddressService();
+    final initialRegion = widget.initialRegion;
+    final initialCity = widget.initialCity?.trim();
+    if (initialRegion == DtekRegion.kem &&
+        initialCity != null &&
+        initialCity.isNotEmpty) {
+      // Lazy-load only KEM when the caller explicitly requested Kyiv city.
+      _selectedRegion = DtekRegion.kem;
+      _selectedCity = _kyivCityLabel;
+      _step = _AddressStep.street;
+      _loadKremCatalog(autoSelectInitialCity: false);
+      _loadKemCatalog();
+    } else {
+      _loadKremCatalog(autoSelectInitialCity: true);
+    }
   }
 
   @override
@@ -118,12 +171,27 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
             (streets.first.trim().isEmpty || streets.first.trim() == '.'));
   }
 
+  static bool _matchesPinnedKyivQuery(String rawQuery) {
+    final ascii = rawQuery
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), ' ');
+    if (ascii.isEmpty) return true;
+    if ('kyiv'.startsWith(ascii) || 'kiev'.startsWith(ascii)) return true;
+    final q = ascii.replaceAll('i', 'і');
+    final stripped = q.replaceFirst(RegExp(r'^м\.\s*'), '').trim();
+    if (stripped.isEmpty) return true;
+    return 'київ'.startsWith(stripped) ||
+        'м. київ'.startsWith(q) ||
+        stripped.contains('київ');
+  }
+
   List<String> _resolvedRecentCities() {
-    if (widget.recentCities.isEmpty || _catalog.isEmpty) return const [];
+    if (widget.recentCities.isEmpty || _kremCatalog.isEmpty) return const [];
     final seen = <String>{};
     final result = <String>[];
     for (final candidate in widget.recentCities) {
-      final matched = _matchCityInCatalog(candidate, _catalog);
+      final matched = _matchCityInCatalog(candidate, _kremCatalog);
       if (matched != null && seen.add(matched)) {
         result.add(matched);
       }
@@ -134,22 +202,27 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
   bool get _canSwitchCityFromBreadcrumb =>
       _step == _AddressStep.street ||
       (_step == _AddressStep.house &&
-          _isSinglePlaceholderInCatalog(_catalog, _selectedCity));
+          _isSinglePlaceholderInCatalog(_activeCatalog, _selectedCity));
 
-  Future<void> _loadCatalog({
+  Future<void> _loadKremCatalog({
     bool forceRefresh = false,
     bool autoSelectInitialCity = false,
   }) async {
     setState(() {
-      _loadingCatalog = true;
-      _error = null;
+      _loadingRegionCatalog[DtekRegion.krem] = true;
+      _regionCatalogError[DtekRegion.krem] = null;
     });
     try {
-      final catalog =
-          await _service.fetchStreetsCatalog(forceRefresh: forceRefresh);
+      final catalog = await _serviceFor(DtekRegion.krem)
+          .fetchStreetsCatalog(forceRefresh: forceRefresh);
       if (!mounted) return;
       final cities = catalog.keys.toList()..sort();
-      final matchedInitial = autoSelectInitialCity
+      _catalogsByRegion[DtekRegion.krem] = catalog;
+
+      final canAutoSelect = autoSelectInitialCity &&
+          widget.initialRegion != DtekRegion.kem &&
+          _step == _AddressStep.city;
+      final matchedInitial = canAutoSelect
           ? _matchCityInCatalog(widget.initialCity, catalog)
           : null;
 
@@ -158,47 +231,89 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
             _isSinglePlaceholderInCatalog(catalog, matchedInitial);
         if (!isPlaceholder) {
           setState(() {
-            _catalog = catalog;
-            _cities = cities;
+            _kremCities = cities;
+            _selectedRegion = DtekRegion.krem;
             _selectedCity = matchedInitial;
             _selectedStreet = null;
             _selectedHouse = null;
             _housesMap = const {};
             _sortedHouses = const [];
             _step = _AddressStep.street;
-            _loadingCatalog = false;
+            _loadingRegionCatalog[DtekRegion.krem] = false;
           });
           return;
         }
         setState(() {
-          _catalog = catalog;
-          _cities = cities;
+          _kremCities = cities;
+          _selectedRegion = DtekRegion.krem;
           _selectedCity = matchedInitial;
-          _loadingCatalog = false;
+          _loadingRegionCatalog[DtekRegion.krem] = false;
         });
-        await _pickCity(matchedInitial);
+        await _pickCity(matchedInitial, region: DtekRegion.krem);
         return;
       }
 
       setState(() {
-        _catalog = catalog;
-        _cities = cities;
-        _loadingCatalog = false;
+        _kremCities = cities;
+        _loadingRegionCatalog[DtekRegion.krem] = false;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _loadingCatalog = false;
-        _error = 'Не вдалося завантажити список населених пунктів ДТЕК.';
+        _loadingRegionCatalog[DtekRegion.krem] = false;
+        _regionCatalogError[DtekRegion.krem] =
+            'Не вдалося завантажити список населених пунктів області.';
       });
     }
   }
 
-  Future<void> _pickCity(String city) async {
-    final streets = _catalog[city] ?? const [];
+  Future<void> _loadKemCatalog({bool forceRefresh = false}) async {
+    if (!forceRefresh &&
+        (_catalogsByRegion[DtekRegion.kem]?.isNotEmpty ?? false)) {
+      return;
+    }
+    setState(() {
+      _loadingRegionCatalog[DtekRegion.kem] = true;
+      _regionCatalogError[DtekRegion.kem] = null;
+    });
+    try {
+      final catalog = await _serviceFor(DtekRegion.kem)
+          .fetchStreetsCatalog(forceRefresh: forceRefresh);
+      if (!mounted) return;
+      setState(() {
+        _catalogsByRegion[DtekRegion.kem] = catalog;
+        _loadingRegionCatalog[DtekRegion.kem] = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingRegionCatalog[DtekRegion.kem] = false;
+        _regionCatalogError[DtekRegion.kem] =
+            'Не вдалося завантажити довідник вулиць м. Києва.';
+      });
+    }
+  }
+
+  List<String> _streetsForSelectedCity() {
+    final catalog = _activeCatalog;
+    final city = _selectedCity;
+    if (city == null) return const [];
+    final exact = catalog[city];
+    if (exact != null) return exact;
+    if (_selectedRegion == DtekRegion.kem && catalog.isNotEmpty) {
+      return catalog.values.first;
+    }
+    return const [];
+  }
+
+  Future<void> _pickCity(
+    String city, {
+    DtekRegion region = DtekRegion.krem,
+  }) async {
     _searchController.clear();
     setState(() {
-      _selectedCity = city;
+      _selectedRegion = region;
+      _selectedCity = region == DtekRegion.kem ? _kyivCityLabel : city;
       _selectedStreet = null;
       _selectedHouse = null;
       _housesMap = const {};
@@ -206,8 +321,15 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
       _error = null;
     });
 
+    if (region == DtekRegion.kem) {
+      setState(() => _step = _AddressStep.street);
+      await _loadKemCatalog();
+      return;
+    }
+
+    final streets = _kremCatalog[city] ?? const [];
     // Some small villages on DTEK have streets == [""] or ["."].
-    if (_isSinglePlaceholderInCatalog(_catalog, city)) {
+    if (_isSinglePlaceholderInCatalog(_kremCatalog, city)) {
       await _pickStreet(streets.isEmpty ? '' : streets.first);
     } else {
       setState(() => _step = _AddressStep.street);
@@ -215,6 +337,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
   }
 
   Future<void> _pickStreet(String street) async {
+    final region = _selectedRegion;
     final city = _selectedCity;
     if (city == null) return;
     _searchController.clear();
@@ -226,12 +349,15 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
       _error = null;
     });
     try {
-      final map = await _service.fetchHousesForStreet(
-        city: city,
+      final map = await _serviceFor(region).fetchHousesForStreet(
+        city: region == DtekRegion.kem
+            ? (DtekRegionConfig.kem.fixedCityName ?? _kyivCityLabel)
+            : city,
         street: street,
       );
       if (!mounted ||
           _step != _AddressStep.house ||
+          _selectedRegion != region ||
           _selectedCity != city ||
           _selectedStreet != street) {
         return;
@@ -248,6 +374,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     } catch (e) {
       if (!mounted ||
           _step != _AddressStep.house ||
+          _selectedRegion != region ||
           _selectedCity != city ||
           _selectedStreet != street) {
         return;
@@ -284,7 +411,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
         case _AddressStep.house:
           _loadingHouses = false;
           final backToCity =
-              _isSinglePlaceholderInCatalog(_catalog, _selectedCity);
+              _isSinglePlaceholderInCatalog(_activeCatalog, _selectedCity);
           if (backToCity) {
             _selectedCity = null;
             _selectedStreet = null;
@@ -301,6 +428,22 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     });
   }
 
+  void _switchFromKyivToOblast() {
+    final query = _searchController.text;
+    setState(() {
+      _selectedRegion = DtekRegion.krem;
+      _selectedCity = null;
+      _selectedStreet = null;
+      _selectedHouse = null;
+      _housesMap = const {};
+      _sortedHouses = const [];
+      _error = null;
+      _step = _AddressStep.city;
+    });
+    _searchController.text = query;
+    _searchController.selection = TextSelection.collapsed(offset: query.length);
+  }
+
   void _submit() {
     final city = _selectedCity;
     final street = _selectedStreet ?? '';
@@ -308,10 +451,13 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     if (city == null) return;
     final status = _housesMap[house];
     final groups = status?.groups ?? const <String>[];
-    final primaryGroup = groups.isNotEmpty ? groups.first : 'GPV2.1';
+    final primaryGroup = groups.isNotEmpty
+        ? groups.first
+        : (_selectedRegion == DtekRegion.krem ? 'GPV2.1' : '');
 
     final address = SavedAddress(
       id: AddressStorageService.generateAddressId(city, street, house),
+      region: _selectedRegion,
       city: city,
       street: street,
       house: house,
@@ -360,11 +506,19 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
               ],
             ),
           ),
-          if (_step == _AddressStep.city && !_loadingCatalog)
+          if (_step == _AddressStep.city && !_loadingKremCatalog)
             IconButton(
               icon: const Icon(Icons.refresh_rounded, size: 20),
               tooltip: 'Оновити довідник ДТЕК',
-              onPressed: () => _loadCatalog(forceRefresh: true),
+              onPressed: () => _loadKremCatalog(forceRefresh: true),
+            ),
+          if (_step == _AddressStep.street &&
+              _selectedRegion == DtekRegion.kem &&
+              !_loadingKemCatalog)
+            IconButton(
+              icon: const Icon(Icons.refresh_rounded, size: 20),
+              tooltip: 'Оновити вулиці м. Києва',
+              onPressed: () => _loadKemCatalog(forceRefresh: true),
             ),
         ],
       ),
@@ -470,35 +624,59 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
   Widget _buildStepBody(BuildContext context) {
     switch (_step) {
       case _AddressStep.city:
-        if (_loadingCatalog) {
-          return _buildLoading('Завантажуємо довідник адрес ДТЕК...');
-        }
-        if (_error != null) {
-          return _buildError(_error!, () => _loadCatalog(forceRefresh: true));
-        }
-        return _buildSearchList(
-          hint: 'Наприклад: Бровари, Бориспіль, Ірпінь...',
-          items: DtekHouseParser.searchNormalized(
-            _cities,
-            _searchController.text,
-            limit: 80,
-          ),
-          icon: Icons.location_city_rounded,
-          onSelect: _pickCity,
-          recentCities: _resolvedRecentCities(),
-        );
+        return _buildCityStep(context);
 
       case _AddressStep.street:
-        final streets = _catalog[_selectedCity] ?? const [];
+        if (_selectedRegion == DtekRegion.kem) {
+          if (_loadingKemCatalog) {
+            return _buildLoading('Завантажуємо вулиці м. Києва...');
+          }
+          final kemError = _regionCatalogError[DtekRegion.kem];
+          if (kemError != null) {
+            return _buildError(
+              kemError,
+              () => _loadKemCatalog(forceRefresh: true),
+            );
+          }
+        }
+        final streets = _streetsForSelectedCity();
+        final query = _searchController.text.trim();
+        final filtered = DtekHouseParser.searchNormalized(
+          streets,
+          _searchController.text,
+          limit: _searchLimit,
+        );
         return _buildSearchList(
           hint: 'Пошук вулиці або провулку...',
-          items: DtekHouseParser.searchNormalized(
-            streets,
-            _searchController.text,
-            limit: 80,
-          ),
+          items: filtered,
           icon: Icons.signpost_outlined,
           onSelect: _pickStreet,
+          footerHint: _selectedRegion == DtekRegion.kem &&
+                  query.isEmpty &&
+                  filtered.length >= _searchLimit
+              ? 'Показано перші $_searchLimit — введіть назву для пошуку'
+              : null,
+          emptyWidget: _selectedRegion == DtekRegion.kem && query.isNotEmpty
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Вулицю не знайдено у м. Києві',
+                      style: TextStyle(color: Colors.grey),
+                    ),
+                    const SizedBox(height: 10),
+                    TextButton.icon(
+                      key: const ValueKey('add_address_switch_to_oblast'),
+                      onPressed: _switchFromKyivToOblast,
+                      icon: const Icon(Icons.map_outlined, size: 17),
+                      label: const Text(
+                        'Не знайшли вулицю? Перевірте Київську область',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
+                )
+              : null,
         );
 
       case _AddressStep.house:
@@ -513,6 +691,179 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
       case _AddressStep.confirm:
         return _buildConfirmStep(context);
     }
+  }
+
+  Widget _buildCityStep(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final query = _searchController.text;
+    final showPinnedKyiv = _matchesPinnedKyivQuery(query);
+    final oblastItems = DtekHouseParser.searchNormalized(
+      _kremCities,
+      query,
+      limit: _searchLimit,
+    );
+    final recentCities = _resolvedRecentCities();
+    final showRecentStrip = recentCities.isNotEmpty && query.trim().isEmpty;
+    final kremError = _regionCatalogError[DtekRegion.krem];
+
+    final entries = <Widget>[];
+    if (showPinnedKyiv) {
+      entries.add(
+        ListTile(
+          key: const ValueKey('add_address_pinned_kyiv'),
+          dense: true,
+          leading: Icon(Icons.location_city_rounded,
+              size: 20, color: colors.primary),
+          title: const Text(
+            _kyivCityLabel,
+            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
+          ),
+          subtitle: Text(
+            DtekRegionConfig.kem.operatorName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+          onTap: () => _pickCity(_kyivCityLabel, region: DtekRegion.kem),
+        ),
+      );
+      entries.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: Row(
+            children: [
+              Text(
+                'Київська область',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Divider(
+                  height: 1,
+                  color: colors.outlineVariant.withValues(alpha: 0.45),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_loadingKremCatalog) {
+      entries.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Text(
+                  'Завантажуємо населені пункти області...',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (kremError != null) {
+      entries.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                kremError,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: colors.error),
+              ),
+              const SizedBox(height: 8),
+              FilledButton.tonalIcon(
+                onPressed: () => _loadKremCatalog(forceRefresh: true),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('Спробувати ще раз'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } else if (oblastItems.isEmpty && !showPinnedKyiv) {
+      entries.add(
+        const Padding(
+          padding: EdgeInsets.symmetric(vertical: 32),
+          child: Center(
+            child: Text(
+              'Нічого не знайдено',
+              style: TextStyle(color: Colors.grey),
+            ),
+          ),
+        ),
+      );
+    } else {
+      for (var i = 0; i < oblastItems.length; i++) {
+        final item = oblastItems[i];
+        entries.add(
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.location_city_rounded, size: 18),
+            title: Text(item, style: const TextStyle(fontSize: 14)),
+            trailing: const Icon(Icons.chevron_right_rounded, size: 18),
+            onTap: () => _pickCity(item, region: DtekRegion.krem),
+          ),
+        );
+        if (i < oblastItems.length - 1) {
+          entries.add(const Divider(height: 1));
+        }
+      }
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _searchController,
+          autofocus: true,
+          decoration: InputDecoration(
+            hintText: 'Наприклад: Київ, Бровари, Бориспіль, Ірпінь...',
+            prefixIcon: const Icon(Icons.search_rounded, size: 20),
+            suffixIcon: _searchController.text.isNotEmpty
+                ? IconButton(
+                    icon: const Icon(Icons.clear_rounded, size: 18),
+                    onPressed: () {
+                      _searchController.clear();
+                      setState(() {});
+                    },
+                  )
+                : null,
+            isDense: true,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        if (showRecentStrip) _buildRecentCitiesStrip(context, recentCities),
+        SizedBox(height: showRecentStrip ? 4 : 8),
+        Expanded(
+          child: ListView(
+            children: entries,
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildLoading(String message) {
@@ -559,11 +910,10 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     required List<String> items,
     required IconData icon,
     required ValueChanged<String> onSelect,
-    List<String> recentCities = const [],
+    String? footerHint,
+    Widget? emptyWidget,
   }) {
-    final showRecentStrip =
-        recentCities.isNotEmpty && _searchController.text.trim().isEmpty;
-
+    final colors = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -587,20 +937,34 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
           ),
           onChanged: (_) => setState(() {}),
         ),
-        if (showRecentStrip) _buildRecentCitiesStrip(context, recentCities),
-        SizedBox(height: showRecentStrip ? 4 : 8),
+        const SizedBox(height: 8),
         Expanded(
           child: items.isEmpty
-              ? const Center(
-                  child: Text(
-                    'Нічого не знайдено',
-                    style: TextStyle(color: Colors.grey),
-                  ),
+              ? Center(
+                  child: emptyWidget ??
+                      const Text(
+                        'Нічого не знайдено',
+                        style: TextStyle(color: Colors.grey),
+                      ),
                 )
               : ListView.separated(
-                  itemCount: items.length,
+                  itemCount: items.length + (footerHint != null ? 1 : 0),
                   separatorBuilder: (_, __) => const Divider(height: 1),
                   itemBuilder: (context, index) {
+                    if (footerHint != null && index == items.length) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        child: Text(
+                          footerHint,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      );
+                    }
                     final item = items[index];
                     return ListTile(
                       dense: true,
@@ -807,7 +1171,9 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
                   )
                 else
                   Text(
-                    'Чергу відключень ДТЕК не вказав (використовуватиметься Група 2.1)',
+                    _selectedRegion == DtekRegion.kem
+                        ? 'Чергу відключень ДТЕК не вказав (адресу буде збережено лише для статусу будинку)'
+                        : 'Чергу відключень ДТЕК не вказав (використовуватиметься Група 2.1)',
                     style: TextStyle(
                         fontSize: 12, color: colors.onSurfaceVariant),
                   ),

@@ -317,8 +317,8 @@ void main() {
       await tester.tap(find.text('Add'));
       await tester.pumpAndSettle();
 
-      // Step 1: City
-      await tester.tap(find.text('м. Київ'));
+      // Step 1: City (select KREM catalog row when legacy mock includes 'м. Київ')
+      await tester.tap(find.text('м. Київ').last);
       await tester.pumpAndSettle();
 
       // Step 2: Street

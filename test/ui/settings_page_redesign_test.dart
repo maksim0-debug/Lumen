@@ -76,7 +76,7 @@ void main() {
     expect(find.text('Приховувати версії без змін'), findsOneWidget);
 
     // Verify "Оповіщення" contents with horizontal sub-cards
-    expect(find.text('Групи для сповіщень'), findsOneWidget);
+    expect(find.text('Черги для сповіщень'), findsOneWidget);
     expect(find.text('До відключення світла'), findsOneWidget);
     expect(find.text('До відновлення світла'), findsOneWidget);
 

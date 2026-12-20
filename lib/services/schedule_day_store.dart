@@ -1,5 +1,6 @@
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import 'schedule_clock.dart';
 
@@ -33,28 +34,47 @@ class ScheduleDayStore {
     }
   }
 
+  /// Normalizes a bare or region-qualified group key for collision-free storage
+  /// (e.g. KREM `'GPV1.1'` stays `'GPV1.1'`, KEM `'GPV1.1'` becomes `'kem:GPV1.1'`).
+  static String normalizeGroupKey(String group, {DtekRegion? region}) {
+    final parsed = parseQualifiedGroup(group);
+    if (parsed.group.isEmpty) {
+      throw const FormatException('Invalid group key');
+    }
+    return qualifyGroup(region ?? parsed.region, parsed.group);
+  }
+
   /// Called inside the caller's transaction for both live ingestion and backfill.
   /// Absence is recorded without manufacturing a schedule_history publication.
   static Future<int?> record(
     DatabaseExecutor db, {
     required String group,
+    DtekRegion? region,
     required String targetDate,
     required String snapshotDate,
     required int version,
     required String updatedAt,
     required DailySchedule schedule,
     required List<Map<String, Object?>> historyRows,
+    Map<String, Object?>? existingObservation,
+    bool preloadedObservation = false,
   }) async {
+    final qualifiedGroup = normalizeGroupKey(group, region: region);
     final code = schedule.scheduleHash;
     if (!_sourceCode.hasMatch(code)) {
       throw const FormatException('Invalid source schedule code');
     }
-    final observations = await db.query('dtek_day_observations',
-        where:
-            'group_key=? AND target_date=? AND snapshot_date=? AND source_version=?',
-        whereArgs: [group, targetDate, snapshotDate, version]);
-    if (observations.isNotEmpty) {
-      final existing = observations.single;
+    final Map<String, Object?>? existing;
+    if (preloadedObservation) {
+      existing = existingObservation;
+    } else {
+      final observations = await db.query('dtek_day_observations',
+          where:
+              'group_key=? AND target_date=? AND snapshot_date=? AND source_version=?',
+          whereArgs: [qualifiedGroup, targetDate, snapshotDate, version]);
+      existing = observations.isEmpty ? null : observations.single;
+    }
+    if (existing != null) {
       if (existing['schedule_code'] != code) {
         throw const FormatException('Conflicting source day observation');
       }
@@ -75,7 +95,7 @@ class ScheduleDayStore {
         historyId ??= row['id'] as int;
       }
       historyId ??= await db.insert('schedule_history', {
-        'group_key': group,
+        'group_key': qualifiedGroup,
         'target_date': targetDate,
         'schedule_code': code,
         'dtek_updated_at': updatedAt,
@@ -83,7 +103,7 @@ class ScheduleDayStore {
     }
 
     await db.insert('dtek_day_observations', {
-      'group_key': group,
+      'group_key': qualifiedGroup,
       'target_date': targetDate,
       'snapshot_date': snapshotDate,
       'source_version': version,
@@ -168,7 +188,7 @@ class ScheduleDayStore {
           !_sourceCode.hasMatch(code)) {
         throw const FormatException('Invalid source observation metadata');
       }
-      final group = value['group_key'] as String;
+      final group = normalizeGroupKey(value['group_key'] as String);
       final rows = await db.query('schedule_history',
           where: 'group_key=? AND target_date=?', whereArgs: [group, target]);
       await record(db,

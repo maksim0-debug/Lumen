@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
 import 'android_outage_notifications.dart';
@@ -44,6 +45,81 @@ class NotificationService {
   static const int emergencyNotificationId =
       immediateGroupNotificationBaseId + 12;
   static const int testNotificationId = immediateGroupNotificationBaseId + 13;
+
+  /// Isolated KEM ID ranges matching `OutageGroupKey.java` exactly.
+  static const int alarmStride = 100000;
+  static const int kemSlotExactLimit = 10000;
+  static const int kemSlotHashBucket = 10000;
+  static const int kemSlotCount = 20000;
+  static const int kemScheduleBaseId = 19000000;
+  static const int kemEmergencyNotificationId = 19100000;
+  static const int kemHouseNotificationBaseId = 19200000;
+  static const int kemMergedReminderBaseId = 19500000;
+  static const int kemAlarmBaseId = 20000000;
+  static const int kemAlarmMaxExclusive =
+      kemAlarmBaseId + kemSlotCount * alarmStride;
+
+  /// Deterministic slot matching `OutageGroupKey.kemSlot` bit-for-bit.
+  static int kemSlotFor(String groupKey) {
+    final parsed = parseQualifiedGroup(groupKey);
+    final qualified = qualifyGroup(DtekRegion.kem, parsed.group);
+    final key = parseGroupKey(parsed.group);
+    if (key == null) {
+      throw ArgumentError.value(groupKey, 'groupKey', 'Invalid KEM group ID');
+    }
+    if (key.minor <= 10) {
+      return (key.major - 1) * 10 + (key.minor - 1);
+    }
+    var hash = 0;
+    for (final unit in qualified.codeUnits) {
+      hash = (31 * hash + unit) & 0xFFFFFFFF;
+    }
+    hash = hash.toSigned(32);
+    // Dart `%` with positive divisor is Euclidean (matches Java Math.floorMod).
+    return kemSlotExactLimit + (hash % kemSlotHashBucket);
+  }
+
+  static int emergencyNotificationIdFor(DtekRegion region) =>
+      region == DtekRegion.kem
+          ? kemEmergencyNotificationId
+          : emergencyNotificationId;
+
+  static int scheduleCardIdFor(String groupKey) {
+    final parsed = parseQualifiedGroup(groupKey);
+    if (parsed.region == DtekRegion.kem) {
+      return kemScheduleBaseId + kemSlotFor(parsed.group);
+    }
+    return immediateGroupNotificationBaseId + getGroupIndex(parsed.group);
+  }
+
+  static int windowsScheduleIdFor(String groupKey,
+      {String dayType = 'today'}) {
+    final parsed = parseQualifiedGroup(groupKey);
+    if (parsed.region == DtekRegion.kem) {
+      final slot = kemSlotFor(parsed.group);
+      return kemScheduleBaseId +
+          slot +
+          (dayType == 'tomorrow' ? kemSlotCount : 0);
+    }
+    return immediateGroupNotificationBaseId +
+        getGroupIndex(parsed.group) +
+        (dayType == 'tomorrow' ? 100 : 0);
+  }
+
+  static int reminderBaseIdFor(String groupKey) {
+    final parsed = parseQualifiedGroup(groupKey);
+    if (parsed.region == DtekRegion.kem) {
+      return kemAlarmBaseId + kemSlotFor(parsed.group) * alarmStride;
+    }
+    final index = ParserService.allGroups.indexOf(parsed.group);
+    if (index < 0) {
+      throw ArgumentError.value(groupKey, 'groupKey', 'Unknown KREM group');
+    }
+    return index * alarmStride;
+  }
+
+  static int reminderOwnerForId(int id) => id ~/ alarmStride;
+
   static const int _test10SecondId = 99991;
   static const int _test1MinuteId = 99993;
   static const String _reminderStateKey = 'scheduled_reminder_state_v1';
@@ -375,10 +451,8 @@ class NotificationService {
       if (notificationId != null) {
         effectiveNotificationId = notificationId;
       } else if (groupName != null && groupName.isNotEmpty) {
-        // Детермінований ID для групи: гарантовано унікальний для кожної групи (9000000..9000011)
-        // та повністю ізольований від запланованих сповіщень (0..1199999). Оновлює попереднє сповіщення цієї групи.
-        effectiveNotificationId =
-            immediateGroupNotificationBaseId + getGroupIndex(groupName);
+        // Disjoint deterministic ID per region+group (KREM 9000000..9000011; KEM 19000000..19019999).
+        effectiveNotificationId = scheduleCardIdFor(groupName);
       } else {
         effectiveNotificationId =
             (DateTime.now().millisecondsSinceEpoch ~/ 1000) & 0x7FFFFFFF;
@@ -439,18 +513,32 @@ class NotificationService {
         await AndroidOutageNotifications.syncPolicy(prefs);
       }
       final activeGroups = PreferencesHelper.getActiveNotificationGroups(prefs);
-      final index =
-          groupName == null ? 0 : ParserService.allGroups.indexOf(groupName);
-      if (index < 0) {
+      final parsedGroup = groupName == null
+          ? (region: DtekRegion.krem, group: ParserService.allGroups.first)
+          : parseQualifiedGroup(groupName);
+      final qualifiedGroup =
+          groupName == null ? null : qualifyGroup(parsedGroup.region, parsedGroup.group);
+      final isKem = parsedGroup.region == DtekRegion.kem;
+      final index = isKem
+          ? kemSlotFor(parsedGroup.group)
+          : (groupName == null
+              ? 0
+              : ParserService.allGroups.indexOf(parsedGroup.group));
+      if (!isKem && index < 0) {
         throw ArgumentError.value(groupName, 'groupName', 'Unknown group');
       }
+      final idBase = isKem
+          ? kemAlarmBaseId + index * alarmStride
+          : index * alarmStride;
+      final ownerKey = idBase ~/ alarmStride;
       final now = _now();
       final reminders = ScheduleReminderPlan.build(
         schedule: fullSchedule,
         day: now,
         groupIndex: index,
+        idBase: idBase,
         androidCards: Platform.isAndroid,
-        titlePrefix: reminderTitlePrefix(groupName, activeGroups),
+        titlePrefix: reminderTitlePrefix(qualifiedGroup, activeGroups),
         preferences: ReminderPreferences(
           off1h: prefs.getBool('notify_1h_before_off') ?? true,
           off30m: prefs.getBool('notify_30m_before_off') ?? true,
@@ -461,10 +549,14 @@ class NotificationService {
       );
       if (Platform.isAndroid) {
         await AndroidOutageNotifications.plan(
-            index, now, fullSchedule.lastUpdatedSource, reminders,
+            isKem ? -1 : index, now, fullSchedule.lastUpdatedSource, reminders,
+            region: parsedGroup.region,
+            groupKey: qualifiedGroup,
             scheduleHash:
                 '${fullSchedule.today.scheduleHash}:${fullSchedule.tomorrow.scheduleHash}');
-        await _retireLegacyReminders(prefs, index, activeGroups);
+        if (!isKem) {
+          await _retireLegacyReminders(prefs, index, activeGroups);
+        }
         return;
       }
       final desired = {for (final reminder in reminders) reminder.id: reminder};
@@ -472,8 +564,18 @@ class NotificationService {
       final pending = await _notificationsPlugin.pendingNotificationRequests();
       final pendingIds = pending.map((request) => request.id).toSet();
       final state = _readReminderState(prefs);
-      final activeIndices =
-          activeGroups.map(ParserService.allGroups.indexOf).toSet();
+      final activeOwnerKeys = <int>{};
+      for (final rawActive in activeGroups) {
+        final parsed = parseQualifiedGroup(rawActive);
+        if (parsed.region == DtekRegion.kem && isValidGroupId(parsed.group)) {
+          activeOwnerKeys.add(
+              (kemAlarmBaseId + kemSlotFor(parsed.group) * alarmStride) ~/
+                  alarmStride);
+        } else {
+          final idx = ParserService.allGroups.indexOf(parsed.group);
+          if (idx >= 0) activeOwnerKeys.add(idx);
+        }
+      }
       (Object, StackTrace)? failure;
       void recordFailure(Object error, StackTrace stack) {
         failure ??= (error, stack);
@@ -483,9 +585,10 @@ class NotificationService {
       for (final request in pending) {
         // Test reminders and other channels have separate ownership.
         if (!_isScheduleReminderId(request.id)) continue;
-        final owner = request.id ~/ 100000;
-        final belongsToGroup = owner == index;
-        final inactiveGroup = cancelExisting && !activeIndices.contains(owner);
+        final owner = request.id ~/ alarmStride;
+        final belongsToGroup = owner == ownerKey;
+        final inactiveGroup =
+            cancelExisting && !activeOwnerKeys.contains(owner);
         if (!belongsToGroup && !inactiveGroup) continue;
         final reminder = belongsToGroup ? desired[request.id] : null;
         if (reminder != null &&
@@ -508,9 +611,9 @@ class NotificationService {
         final id = int.tryParse(key);
         if (id == null || !_isScheduleReminderId(id)) return true;
         if (blockedIds.contains(id)) return false;
-        final owner = id ~/ 100000;
-        if (cancelExisting && !activeIndices.contains(owner)) return true;
-        if (owner != index) return false;
+        final owner = id ~/ alarmStride;
+        if (cancelExisting && !activeOwnerKeys.contains(owner)) return true;
+        if (owner != ownerKey) return false;
         final reminder = desired[id];
         return reminder == null ||
             (!pendingIds.contains(id) && !reminder.time.isAfter(now));
@@ -576,10 +679,16 @@ class NotificationService {
       SharedPreferences prefs, int group, List<String> activeGroups) async {
     final key = 'android_reminder_migrated_$group';
     if (prefs.getBool(key) == true) return;
-    final owners = activeGroups.map(ParserService.allGroups.indexOf).toSet();
+    final owners = activeGroups
+        .where((raw) => parseQualifiedGroup(raw).region == DtekRegion.krem)
+        .map((raw) => ParserService.allGroups.indexOf(parseQualifiedGroup(raw).group))
+        .where((i) => i >= 0)
+        .toSet();
     bool owned(int id) =>
+        id >= 0 &&
+        id < ParserService.allGroups.length * alarmStride &&
         _isScheduleReminderId(id) &&
-        (id ~/ 100000 == group || !owners.contains(id ~/ 100000));
+        (id ~/ alarmStride == group || !owners.contains(id ~/ alarmStride));
     final pending = await _notificationsPlugin.pendingNotificationRequests();
     final active = await _notificationsPlugin.getActiveNotifications();
     final ids = {
@@ -621,8 +730,10 @@ class NotificationService {
   }
 
   static bool _isScheduleReminderId(int id) {
-    if (id < 0 || id >= ParserService.allGroups.length * 100000) return false;
-    final localId = id % 100000;
+    final inKremBand = id >= 0 && id < ParserService.allGroups.length * alarmStride;
+    final inKemBand = id >= kemAlarmBaseId && id < kemAlarmMaxExclusive;
+    if (!inKremBand && !inKemBand) return false;
+    final localId = id % alarmStride;
     final kind = localId % 10;
     final minuteComponent = localId % 1000 - kind;
     return localId ~/ 1000 <= 48 &&
@@ -631,8 +742,8 @@ class NotificationService {
         (minuteComponent == 0 || minuteComponent == 300);
   }
 
-  /// Returns true when multiple notification groups are active so titles can
-  /// disambiguate which group a notification belongs to.
+  /// Returns true when multiple notification groups (or both regions) are active
+  /// so titles can disambiguate which group/region a notification belongs to.
   static Future<bool> shouldIncludeGroupTitle(
       [Future<SharedPreferences> Function()? preferences]) async {
     try {
@@ -647,16 +758,24 @@ class NotificationService {
   }
 
   /// Prefix reminder titles only when multiple notification groups are active.
+  /// Adds a compact region badge when both KREM and KEM groups are active.
   @visibleForTesting
   static String reminderTitlePrefix(
-          String? groupName, List<String> activeGroups) =>
-      groupName != null && activeGroups.length > 1
-          ? '${AppFormatters.formatGroupName(groupName)}: '
-          : '';
+      String? groupName, List<String> activeGroups) {
+    if (groupName == null || activeGroups.length <= 1) return '';
+    final regions = activeGroups
+        .map((g) => parseQualifiedGroup(g).region)
+        .toSet();
+    final label = regions.length > 1
+        ? AppFormatters.formatGroupBadge(groupName, short: true)
+        : AppFormatters.formatGroupName(groupName);
+    return '$label: ';
+  }
 
-  /// Отримати числовий індекс групи (0..11) для детермінованих ID сповіщень.
+  /// Отримати числовий індекс групи (0..11) для детермінованих ID сповіщень KREM.
   static int getGroupIndex(String groupName) {
-    int idx = ParserService.allGroups.indexOf(groupName);
+    final bare = parseQualifiedGroup(groupName).group;
+    int idx = ParserService.allGroups.indexOf(bare);
     return idx >= 0 ? idx : 0;
   }
 

@@ -13,7 +13,8 @@ If you are an AI assistant processing this document to interact with the Lumen A
 - **Primary Data Source**: Use `GET /status?group={GROUP}` for a full snapshot (power + schedule + countdown) in 1 roundtrip.
 - **Real-Time Data**: Connect to `GET /stream` for Server-Sent Events (`event: power_status`, `event: schedule_updated`).
 - **Manual Power Reporting**: Send `POST /power/events` with `{"status": "online"|"offline"}` (body must be under 64KB).
-- **Outage Schedule Groups**: 12 groups total (`GPV1.1` to `GPV6.2`). Default is `GPV2.1`.
+- **Outage Schedule Regions & Groups**: Pass optional `region=krem|kem` (default `krem`). `krem` (Kyiv Oblast) has 12 groups (`GPV1.1`..`GPV6.2`); `kem` (Kyiv city) has dynamic queues (`GPV1.1`..`GPV60.1`). Qualified keys such as `kem:GPV18.1` are also accepted in `group`.
+- **Emergency Status**: `GET /emergency?region=krem|kem` returns the selected region plus a `regions: { krem, kem }` breakdown.
 
 ---
 
@@ -52,7 +53,7 @@ curl -X POST http://127.0.0.1:18080/api/v1/power/events \
 ---
 
 ### 2.3 Workflow 3: Re-fetching Outage Schedules from DTEK
-When you want to verify if DTEK updated Kyiv power outage schedules:
+When you want to verify if DTEK updated Kyiv Oblast or Kyiv city outage schedules:
 ```bash
 curl -X POST "http://127.0.0.1:18080/api/v1/schedule/sync?force=true"
 ```

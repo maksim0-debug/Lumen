@@ -6,6 +6,7 @@ import 'package:path/path.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
 import 'preferences_helper.dart';
@@ -137,6 +138,7 @@ class HistoryService {
       onOpen: (db) async {
         await ScheduleChangeNotificationStore.createSchema(db);
         await ScheduleDayStore.createSchema(db);
+        await ensureSnapshotStateSchema(db);
         await AndroidFetchCoordinator.createSchema(db);
         await AddressStorageService.createSchema(db);
         // Ensure all required tables exist even if imported from legacy/partial backups
@@ -279,34 +281,65 @@ class HistoryService {
     await db.delete('app_logs');
   }
 
+  /// Ensures `dtek_snapshot_state` is keyed per `region` (migrating legacy `id=1` row to `'krem'`).
+  static Future<void> ensureSnapshotStateSchema(DatabaseExecutor db) async {
+    final table = await db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='dtek_snapshot_state'");
+    if (table.isEmpty) {
+      await db.execute('CREATE TABLE IF NOT EXISTS dtek_snapshot_state ('
+          'region TEXT PRIMARY KEY, today_date TEXT NOT NULL, '
+          'version INTEGER NOT NULL, fingerprint TEXT NOT NULL)');
+      return;
+    }
+    final columns = (await db.rawQuery('PRAGMA table_info(dtek_snapshot_state)'))
+        .map((column) => column['name'])
+        .toSet();
+    if (!columns.contains('region')) {
+      await db.execute('CREATE TABLE dtek_snapshot_state_new ('
+          'region TEXT PRIMARY KEY, today_date TEXT NOT NULL, '
+          'version INTEGER NOT NULL, fingerprint TEXT NOT NULL)');
+      await db.execute('INSERT OR REPLACE INTO dtek_snapshot_state_new '
+          '(region, today_date, version, fingerprint) '
+          "SELECT 'krem', today_date, version, fingerprint FROM dtek_snapshot_state");
+      await db.execute('DROP TABLE dtek_snapshot_state');
+      await db.execute(
+          'ALTER TABLE dtek_snapshot_state_new RENAME TO dtek_snapshot_state');
+    }
+  }
+
   /// A fetched snapshot is all-or-nothing; old responses cannot become latest history.
   Future<void> persistSnapshot({
     required Map<String, FullSchedule> schedules,
     required String todayDate,
     required String tomorrowDate,
     required String dtekUpdatedAt,
+    DtekRegion region = DtekRegion.krem,
     Future<void> Function(Transaction)? afterPersist,
   }) async {
     final db = await database;
     final incoming = ScheduleClock.parseVersion(dtekUpdatedAt);
-    final keys = schedules.keys.toList()..sort();
+    final qualifiedSchedules = <String, FullSchedule>{};
+    for (final entry in schedules.entries) {
+      final key = qualifyGroup(region, entry.key);
+      qualifiedSchedules[key] = entry.value;
+    }
+    final keys = qualifiedSchedules.keys.toList()..sort();
     final fingerprint = jsonEncode([
       todayDate,
       tomorrowDate,
       for (final key in keys)
         [
           key,
-          schedules[key]!.today.toEncodedString(),
-          schedules[key]!.tomorrow.toEncodedString()
+          qualifiedSchedules[key]!.today.toEncodedString(),
+          qualifiedSchedules[key]!.tomorrow.toEncodedString()
         ]
     ]);
     await db.transaction((txn) async {
       await ScheduleDayStore.createSchema(txn);
       // Kept separately from editable/imported history so those writers cannot reset the source watermark.
-      await txn.execute('CREATE TABLE IF NOT EXISTS dtek_snapshot_state ('
-          'id INTEGER PRIMARY KEY CHECK (id = 1), today_date TEXT NOT NULL, '
-          'version INTEGER NOT NULL, fingerprint TEXT NOT NULL)');
-      final metadata = await txn.query('dtek_snapshot_state', where: 'id = 1');
+      await ensureSnapshotStateSchema(txn);
+      final metadata = await txn.query('dtek_snapshot_state',
+          where: 'region = ?', whereArgs: [region.id]);
       if (metadata.isNotEmpty) {
         final latest = metadata.single;
         final latestDate = latest['today_date'] as String;
@@ -321,15 +354,50 @@ class HistoryService {
           throw const FormatException('Conflicting DTEK snapshot version');
         }
       }
-      for (final entry in schedules.entries) {
+
+      // Bulk-load existing rows for both target dates to avoid N+1 SELECTs on 60+ queues.
+      final keySet = keys.toSet();
+      final historyByKeyDate = <String, List<Map<String, Object?>>>{};
+      final allHistoryRows = await txn.query('schedule_history',
+          where: 'target_date IN (?, ?)',
+          whereArgs: [todayDate, tomorrowDate],
+          orderBy: 'id DESC');
+      for (final row in allHistoryRows) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !keySet.contains(gk)) continue;
+        historyByKeyDate.putIfAbsent('$gk|$td', () => []).add(row);
+      }
+
+      final observationByKeyDate = <String, Map<String, Object?>>{};
+      final allObservations = await txn.query('dtek_day_observations',
+          where: 'snapshot_date = ? AND source_version = ? AND target_date IN (?, ?)',
+          whereArgs: [todayDate, incoming, todayDate, tomorrowDate]);
+      for (final row in allObservations) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !keySet.contains(gk)) continue;
+        observationByKeyDate['$gk|$td'] = row;
+      }
+
+      final currentByKeyDate = <String, Map<String, Object?>>{};
+      final allCurrentStates = await txn.query('dtek_current_day_state',
+          where: 'target_date IN (?, ?)',
+          whereArgs: [todayDate, tomorrowDate]);
+      for (final row in allCurrentStates) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !keySet.contains(gk)) continue;
+        currentByKeyDate['$gk|$td'] = row;
+      }
+
+      for (final entry in qualifiedSchedules.entries) {
         for (final day in [
           (todayDate, entry.value.today),
           (tomorrowDate, entry.value.tomorrow)
         ]) {
-          final rows = await txn.query('schedule_history',
-              where: 'group_key = ? AND target_date = ?',
-              whereArgs: [entry.key, day.$1],
-              orderBy: 'id DESC');
+          final mapKey = '${entry.key}|${day.$1}';
+          final rows = historyByKeyDate[mapKey] ?? const [];
           // Bootstrap the watermark from source rows, excluding manual/time-only legacy records.
           if (metadata.isEmpty ||
               (metadata.single['today_date'] != todayDate &&
@@ -360,14 +428,14 @@ class HistoryService {
               version: incoming,
               updatedAt: dtekUpdatedAt,
               schedule: day.$2,
-              historyRows: rows);
-          final currentStates = await txn.query('dtek_current_day_state',
-              where: 'group_key=? AND target_date=?',
-              whereArgs: [entry.key, day.$1]);
-          final sameState = currentStates.isNotEmpty &&
-              currentStates.single['snapshot_date'] == todayDate &&
-              currentStates.single['source_version'] == incoming &&
-              currentStates.single['schedule_code'] == day.$2.scheduleHash;
+              historyRows: rows,
+              preloadedObservation: true,
+              existingObservation: observationByKeyDate[mapKey]);
+          final existingCurrent = currentByKeyDate[mapKey];
+          final sameState = existingCurrent != null &&
+              existingCurrent['snapshot_date'] == todayDate &&
+              existingCurrent['source_version'] == incoming &&
+              existingCurrent['schedule_code'] == day.$2.scheduleHash;
           await txn.insert(
               'dtek_current_day_state',
               {
@@ -379,7 +447,7 @@ class HistoryService {
                 'dtek_updated_at': dtekUpdatedAt,
                 'history_id': historyId,
                 'manual_after_id': sameState
-                    ? currentStates.single['manual_after_id']
+                    ? existingCurrent['manual_after_id']
                     : max(historyId ?? 0,
                         rows.isEmpty ? 0 : rows.first['id'] as int),
               },
@@ -389,7 +457,7 @@ class HistoryService {
       await txn.insert(
           'dtek_snapshot_state',
           {
-            'id': 1,
+            'region': region.id,
             'today_date': todayDate,
             'version': incoming,
             'fingerprint': fingerprint,
@@ -404,16 +472,19 @@ class HistoryService {
     required String targetDate,
     required String scheduleCode,
     required String dtekUpdatedAt,
+    DtekRegion? region,
   }) async {
+    final normalizedKey =
+        qualifyGroup(region ?? parseQualifiedGroup(groupKey).region, groupKey);
     final db = await database;
     final inserted = await db.transaction((txn) => _insertArchiveVersion(txn,
-        groupKey: groupKey,
+        groupKey: normalizedKey,
         targetDate: targetDate,
         scheduleCode: scheduleCode,
         dtekUpdatedAt: dtekUpdatedAt));
     if (inserted) {
       AppLogger.d(
-          "Saved new version for $groupKey ($targetDate): $dtekUpdatedAt",
+          "Saved new version for $normalizedKey ($targetDate): $dtekUpdatedAt",
           tag: 'HistoryService');
     }
   }
@@ -530,32 +601,38 @@ class HistoryService {
   Future<String?> getLatestUpdatedAt({
     required String groupKey,
     required String targetDate,
+    DtekRegion? region,
   }) async {
+    final normalizedKey =
+        qualifyGroup(region ?? parseQualifiedGroup(groupKey).region, groupKey);
     final db = await database;
 
-    final latest = await _effectiveLatest(db, groupKey, targetDate);
+    final latest = await _effectiveLatest(db, normalizedKey, targetDate);
     final value = latest?['dtek_updated_at'];
     if (value is String) return value;
     return null;
   }
 
   Future<List<ScheduleVersion>> getVersionsForDate(
-      DateTime date, String groupKey) async {
+      DateTime date, String groupKey,
+      {DtekRegion? region}) async {
+    final normalizedKey =
+        qualifyGroup(region ?? parseQualifiedGroup(groupKey).region, groupKey);
     final db = await database;
     final dateStr =
         "${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
 
     // Always try to migrate first to ensure we have all data (including Today if mixed)
-    await _tryMigrateFromPrefs(date, groupKey);
+    await _tryMigrateFromPrefs(date, normalizedKey);
 
     final List<Map<String, dynamic>> maps = await db.query(
       'schedule_history',
       where: 'group_key = ? AND target_date = ?',
-      whereArgs: [groupKey, dateStr],
+      whereArgs: [normalizedKey, dateStr],
       orderBy: 'id ASC',
     );
 
-    final effectiveLatest = await _effectiveLatest(db, groupKey, dateStr);
+    final effectiveLatest = await _effectiveLatest(db, normalizedKey, dateStr);
     final orderedMaps =
         maps.map((row) => Map<String, dynamic>.of(row)).toList();
     if (await ScheduleDayStore.hasSchema(db)) {
@@ -1048,9 +1125,12 @@ class HistoryService {
     return importedCount;
   }
 
-  Future<Map<String, FullSchedule>> getLastKnownSchedules() async {
+  /// Bulk-loads latest known schedules for all stored groups (zero hardcoded 12-group loop, no N+1).
+  /// When [region] is provided, only keys belonging to that region are returned.
+  Future<Map<String, FullSchedule>> getLastKnownSchedules({
+    DtekRegion? region,
+  }) async {
     final db = await database;
-    final Map<String, FullSchedule> result = {};
     final now = ScheduleClock.now();
     final tomorrow = ScheduleClock.day(now, 1);
 
@@ -1059,54 +1139,161 @@ class HistoryService {
     final tomorrowStr =
         "${tomorrow.year}-${tomorrow.month.toString().padLeft(2, '0')}-${tomorrow.day.toString().padLeft(2, '0')}";
 
-    // Define all groups to iterate over
-    const List<String> allGroups = [
-      "GPV1.1",
-      "GPV1.2",
-      "GPV2.1",
-      "GPV2.2",
-      "GPV3.1",
-      "GPV3.2",
-      "GPV4.1",
-      "GPV4.2",
-      "GPV5.1",
-      "GPV5.2",
-      "GPV6.1",
-      "GPV6.2",
-    ];
+    bool matchesRegion(String groupKey) =>
+        region == null || parseQualifiedGroup(groupKey).region == region;
 
-    for (String group in allGroups) {
-      // 1. Get Today's schedule
-      final todayRow = await _effectiveLatest(db, group, todayStr);
+    final discoveredGroups = <String>{};
+    final hasObservations = await ScheduleDayStore.hasSchema(db);
+
+    final currentStates = <String, Map<String, Object?>>{};
+    if (hasObservations) {
+      final stateRows = await db.query('dtek_current_day_state',
+          where: 'target_date IN (?, ?)', whereArgs: [todayStr, tomorrowStr]);
+      for (final row in stateRows) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !matchesRegion(gk)) continue;
+        discoveredGroups.add(gk);
+        currentStates['$gk|$td'] = row;
+      }
+    }
+
+    final legacyPointers = <String, Map<String, Object?>>{};
+    final hasLegacyPointer = (await db.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dtek_current_schedule'"))
+        .isNotEmpty;
+    if (hasLegacyPointer) {
+      final pointerRows = await db.query('dtek_current_schedule',
+          where: 'target_date IN (?, ?)', whereArgs: [todayStr, tomorrowStr]);
+      for (final row in pointerRows) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !matchesRegion(gk)) continue;
+        discoveredGroups.add(gk);
+        legacyPointers['$gk|$td'] = row;
+      }
+    }
+
+    final historyByKeyDate = <String, List<Map<String, dynamic>>>{};
+    final historyRows = await db.query('schedule_history',
+        where: 'target_date IN (?, ?)',
+        whereArgs: [todayStr, tomorrowStr],
+        orderBy: 'id DESC');
+    for (final row in historyRows) {
+      final gk = row['group_key'] as String?;
+      final td = row['target_date'] as String?;
+      if (gk == null || td == null || !matchesRegion(gk)) continue;
+      discoveredGroups.add(gk);
+      historyByKeyDate.putIfAbsent('$gk|$td', () => []).add(row);
+    }
+
+    final latestObservationByKeyDate = <String, Map<String, Object?>>{};
+    if (hasObservations) {
+      final obsRows = await db.query('dtek_day_observations',
+          where: 'target_date IN (?, ?)',
+          whereArgs: [todayStr, tomorrowStr],
+          orderBy: 'snapshot_date DESC, source_version DESC');
+      for (final row in obsRows) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !matchesRegion(gk)) continue;
+        discoveredGroups.add(gk);
+        latestObservationByKeyDate.putIfAbsent('$gk|$td', () => row);
+      }
+    }
+
+    Map<String, dynamic>? resolveEffective(String group, String date) {
+      final mapKey = '$group|$date';
+      final rows = historyByKeyDate[mapKey] ?? const [];
+
+      final current = currentStates[mapKey];
+      if (current != null) {
+        final manualAfterId = current['manual_after_id'] as int? ?? 0;
+        for (final row in rows) {
+          final id = row['id'] as int? ?? 0;
+          final updatedAt = row['dtek_updated_at'];
+          if (id > manualAfterId &&
+              updatedAt is String &&
+              updatedAt.endsWith('(Manual)')) {
+            return row;
+          }
+          if (id <= manualAfterId) break;
+        }
+        return ScheduleDayStore.historyRow(current);
+      }
+
+      final pointer = legacyPointers[mapKey];
+      if (pointer != null) {
+        final sourceId = pointer['history_id'] as int;
+        for (final row in rows) {
+          final id = row['id'] as int? ?? 0;
+          final updatedAt = row['dtek_updated_at'];
+          if (id == sourceId ||
+              (id > sourceId &&
+                  updatedAt is String &&
+                  updatedAt.endsWith('(Manual)'))) {
+            return row;
+          }
+        }
+      }
+
+      final candidates = List<Map<String, dynamic>>.of(rows);
+      final latestObs = latestObservationByKeyDate[mapKey];
+      if (latestObs != null) {
+        final observation = ScheduleDayStore.historyRow(latestObs);
+        if (rows.isEmpty ||
+            ScheduleDayStore.sourceVersion(rows.first['dtek_updated_at']) !=
+                null) {
+          return observation;
+        }
+        candidates.add(observation);
+      }
+      if (candidates.isEmpty) return null;
+      var latest = candidates.first;
+      int? version(Map<String, dynamic> row) =>
+          ScheduleDayStore.sourceVersion(row['dtek_updated_at']);
+      final firstVersion = version(latest);
+      if (firstVersion != null) {
+        var best = firstVersion;
+        for (final row in candidates.skip(1)) {
+          final candidate = version(row);
+          if (candidate != null && candidate > best) {
+            latest = row;
+            best = candidate;
+          }
+        }
+      }
+      return latest;
+    }
+
+    final sortedGroups = discoveredGroups.toList()..sort(compareGroupIds);
+    final result = <String, FullSchedule>{};
+    for (final group in sortedGroups) {
+      final todayRow = resolveEffective(group, todayStr);
       DailySchedule todaySchedule = DailySchedule.empty();
-      // Using a local var for lastUpdated to avoid conflict if I used it elsewhere
       String lastUpdatedText = "Немає (Offline/Cache)";
 
       if (todayRow != null) {
-        final map = todayRow;
-        final code = map['schedule_code'];
+        final code = todayRow['schedule_code'];
         todaySchedule =
             DailySchedule.fromEncodedString(code is String ? code : '');
-        final timestamp = map['dtek_updated_at'];
+        final timestamp = todayRow['dtek_updated_at'];
         lastUpdatedText = timestamp is String ? timestamp : 'Невідомо';
       }
 
-      // 2. Get Tomorrow's schedule
-      final tomorrowRow = await _effectiveLatest(db, group, tomorrowStr);
+      final tomorrowRow = resolveEffective(group, tomorrowStr);
       DailySchedule tomorrowSchedule = DailySchedule.empty();
       if (tomorrowRow != null) {
-        final map = tomorrowRow;
-        final code = map['schedule_code'];
+        final code = tomorrowRow['schedule_code'];
         tomorrowSchedule =
             DailySchedule.fromEncodedString(code is String ? code : '');
       }
 
-      // If we found at least something, add to result
       if (!todaySchedule.isEmpty || !tomorrowSchedule.isEmpty) {
         result[group] = FullSchedule(
           today: todaySchedule,
           tomorrow: tomorrowSchedule,
-          lastUpdatedSource: lastUpdatedText, // This will be the "cache" time
+          lastUpdatedSource: lastUpdatedText,
         );
       }
     }

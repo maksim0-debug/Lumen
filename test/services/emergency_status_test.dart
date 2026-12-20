@@ -496,7 +496,9 @@ void main() {
     await service.acknowledge(active);
 
     // Verify in DB that notified_at is updated:
-    final row = (await db.query('emergency_status', where: 'id = 1')).single;
+    final row = (await db.query('emergency_status',
+            where: 'region = ?', whereArgs: ['krem']))
+        .single;
     expect(row['notified_at'], active.changedAt);
 
     // deliverNotification should now return false and show 0 notifications:
@@ -564,12 +566,15 @@ void main() {
           'claim_version': active.changedAt,
           'claim_until': claimUntil,
         },
-        where: 'id = 1');
+        where: 'region = ?',
+        whereArgs: ['krem']);
 
     // A rendered banner is a valid receipt even if an OS display owns a lease.
     expect(await service.acknowledge(active), true);
 
-    final row = (await db.query('emergency_status', where: 'id = 1')).single;
+    final row = (await db.query('emergency_status',
+            where: 'region = ?', whereArgs: ['krem']))
+        .single;
     expect(row['notified_at'], active.changedAt);
     expect(row['claim_version'], active.changedAt);
     expect(row['claim_until'], claimUntil);

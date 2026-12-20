@@ -2,6 +2,9 @@ import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' show join;
+import '../models/address_models.dart';
+import '../models/dtek_region.dart';
+import 'address_storage_service.dart';
 import 'app_logger.dart';
 
 class PreferencesHelper {
@@ -37,11 +40,81 @@ class PreferencesHelper {
   }
 
   /// Отримати список активних груп сповіщень з безпечним значенням за замовчуванням.
+  /// Preserves legacy KREM bare keys (`'GPV2.1'`) and accepts qualified KEM keys (`'kem:GPV18.1'`).
   static List<String> getActiveNotificationGroups(SharedPreferences prefs) {
-    final groups = prefs.getStringList('notification_groups') ?? [];
+    final groups = (prefs.getStringList('notification_groups') ?? [])
+        .map((g) => g.trim())
+        .where((g) => g.isNotEmpty)
+        .toList();
     if (groups.isNotEmpty) return groups;
-    final selected = prefs.getString('selected_group') ?? 'GPV2.1';
-    return [selected];
+    final selected = prefs.getString('selected_group')?.trim();
+    if (selected != null && selected.isNotEmpty) {
+      final explicitRegion =
+          DtekRegion.tryParse(prefs.getString('selected_region'));
+      if (explicitRegion != null) {
+        return [qualifyGroup(explicitRegion, selected)];
+      }
+      return [selected];
+    }
+    return const ['GPV2.1'];
+  }
+
+  /// Returns the set of [DtekRegion]s actively tracked by the user.
+  ///
+  /// For Oblast-only users this returns `{DtekRegion.krem}` so background/sync
+  /// loops incur zero network or battery overhead for Kyiv city.
+  static Set<DtekRegion> getActiveRegions(
+    SharedPreferences prefs, {
+    Iterable<SavedAddress> savedAddresses = const [],
+    String? currentGroup,
+  }) {
+    final regions = <DtekRegion>{};
+    for (final group in getActiveNotificationGroups(prefs)) {
+      regions.add(parseQualifiedGroup(group).region);
+    }
+    for (final address in savedAddresses) {
+      regions.add(address.region);
+    }
+    final explicitRegion =
+        DtekRegion.tryParse(prefs.getString('selected_region'));
+    if (explicitRegion != null) {
+      regions.add(explicitRegion);
+    }
+    final selectedGroup = prefs.getString('selected_group')?.trim();
+    if (selectedGroup != null && selectedGroup.isNotEmpty) {
+      regions.add(parseQualifiedGroup(selectedGroup).region);
+    }
+    if (currentGroup != null && currentGroup.trim().isNotEmpty) {
+      regions.add(parseQualifiedGroup(currentGroup).region);
+    }
+    if (regions.isEmpty) {
+      regions.add(DtekRegion.krem);
+    }
+    return regions;
+  }
+
+  /// Convenience async resolver combining preferences and saved SQLite addresses.
+  static Future<Set<DtekRegion>> resolveActiveRegions({
+    SharedPreferences? prefs,
+    Iterable<SavedAddress>? savedAddresses,
+    String? currentGroup,
+  }) async {
+    final resolvedPrefs = prefs ?? await getSafeInstance();
+    var addresses = savedAddresses;
+    if (addresses == null) {
+      try {
+        addresses = await AddressStorageService().getAllAddresses();
+      } catch (error) {
+        AppLogger.w('Cannot read saved addresses for active regions',
+            tag: 'PreferencesHelper', error: error, persistToHistory: false);
+        addresses = const [];
+      }
+    }
+    return getActiveRegions(
+      resolvedPrefs,
+      savedAddresses: addresses,
+      currentGroup: currentGroup,
+    );
   }
 
   /// Otrimaty ekzemplyar SharedPreferences bezpechno.

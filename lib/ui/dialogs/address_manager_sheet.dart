@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/address_models.dart';
+import '../../models/dtek_region.dart';
 import '../../services/parser_service.dart';
 import '../../services/schedule_clock.dart';
 import '../../utils/app_formatters.dart';
 import '../state/home_notifier.dart';
 import 'add_address_dialog.dart';
+import 'queue_picker_sheet.dart';
 
 /// Unified Address & Group Switcher sheet ("Мої адреси").
 /// Allows switching between saved addresses, adding/renaming/favoriting/deleting
@@ -80,7 +82,7 @@ class AddressManagerSheet extends ConsumerWidget {
                           : () => notifier.refreshAllSavedAddresses(),
                     ),
                   FilledButton.tonalIcon(
-                    onPressed: () => _openAddAddress(context, notifier),
+                    onPressed: () => _openAddAddress(context, state, notifier),
                     icon: const Icon(Icons.add_rounded, size: 18),
                     label: const Text('Додати'),
                   ),
@@ -94,7 +96,7 @@ class AddressManagerSheet extends ConsumerWidget {
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 children: [
                   if (state.savedAddresses.isEmpty)
-                    _buildEmptyState(context, notifier)
+                    _buildEmptyState(context, state, notifier)
                   else ...[
                     ...state.savedAddresses.map((address) {
                       final isSelected = state.activeAddress?.id == address.id;
@@ -104,6 +106,7 @@ class AddressManagerSheet extends ConsumerWidget {
                         address: address,
                         status: status,
                         isSelected: isSelected,
+                        showRegionBadge: state.showRegionBadge,
                         now: now,
                         notifier: notifier,
                       );
@@ -111,7 +114,7 @@ class AddressManagerSheet extends ConsumerWidget {
                   ],
                   const SizedBox(height: 16),
                   Text(
-                    'Перегляд за групою (без адреси)',
+                    'Перегляд за чергою (без адреси)',
                     style: TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
@@ -119,22 +122,61 @@ class AddressManagerSheet extends ConsumerWidget {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: ParserService.allGroups.map((group) {
-                      final selected = state.activeAddress == null &&
-                          state.currentGroup == group;
-                      return ChoiceChip(
-                        label: Text(AppFormatters.formatGroupName(group)),
-                        selected: selected,
-                        onSelected: (_) async {
-                          await notifier.clearActiveAddress();
-                          await notifier.changeGroup(group);
-                          if (context.mounted) Navigator.of(context).pop();
-                        },
-                      );
-                    }).toList(),
+                  Material(
+                    color: state.activeAddress == null
+                        ? colors.primary.withValues(alpha: 0.10)
+                        : colors.onSurface.withValues(alpha: 0.04),
+                    borderRadius: BorderRadius.circular(12),
+                    child: ListTile(
+                      key: const ValueKey('address_manager_open_queue_picker'),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(
+                          color: state.activeAddress == null
+                              ? colors.primary.withValues(alpha: 0.5)
+                              : colors.outlineVariant.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      leading: Icon(Icons.bolt_rounded, color: colors.primary),
+                      title: Text(
+                        state.activeAddress == null &&
+                                state.currentGroup.isNotEmpty
+                            ? (state.showRegionBadge
+                                ? AppFormatters.formatGroupBadge(
+                                    state.currentGroup,
+                                    region: state.currentRegion,
+                                  )
+                                : AppFormatters.formatGroupName(
+                                    state.currentGroup))
+                            : 'Обрати чергу вручну',
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        'Київська обл. або м. Київ (пошук)',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () async {
+                        final selected = await QueuePickerSheet.showSingle(
+                          context,
+                          initialRegion: state.currentRegion,
+                          currentGroup: state.currentGroup,
+                          kremGroups: ParserService.allGroups,
+                          kemGroups:
+                              state.availableGroupsForRegion(DtekRegion.kem),
+                        );
+                        if (selected == null) return;
+                        await notifier.clearActiveAddress();
+                        await notifier.changeGroup(
+                          selected.bareGroup,
+                          region: selected.region,
+                        );
+                        if (context.mounted) Navigator.of(context).pop();
+                      },
+                    ),
                   ),
                 ],
               ),
@@ -147,6 +189,7 @@ class AddressManagerSheet extends ConsumerWidget {
 
   Future<void> _openAddAddress(
     BuildContext context,
+    HomeState state,
     HomeNotifier notifier,
   ) async {
     final defaults = await notifier.resolveAddAddressCityDefaults();
@@ -154,9 +197,11 @@ class AddressManagerSheet extends ConsumerWidget {
     final recentLabel = defaults.hasSavedCities
         ? (defaults.recentCities.length == 1 ? 'Ваше місто' : 'Ваші міста')
         : 'Нещодавно обране';
+    final initialRegion = state.activeAddress?.region ?? defaults.initialRegion ?? DtekRegion.krem;
     final result = await AddAddressDialog.show(
       context,
       initialCity: defaults.initialCity,
+      initialRegion: initialRegion,
       recentCities: defaults.recentCities,
       recentCitiesLabel: recentLabel,
     );
@@ -170,7 +215,11 @@ class AddressManagerSheet extends ConsumerWidget {
     }
   }
 
-  Widget _buildEmptyState(BuildContext context, HomeNotifier notifier) {
+  Widget _buildEmptyState(
+    BuildContext context,
+    HomeState state,
+    HomeNotifier notifier,
+  ) {
     final colors = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.all(20),
@@ -195,7 +244,7 @@ class AddressManagerSheet extends ConsumerWidget {
           ),
           const SizedBox(height: 14),
           FilledButton.icon(
-            onPressed: () => _openAddAddress(context, notifier),
+            onPressed: () => _openAddAddress(context, state, notifier),
             icon: const Icon(Icons.add_location_alt_outlined),
             label: const Text('Додати першу адресу'),
           ),
@@ -209,6 +258,7 @@ class AddressManagerSheet extends ConsumerWidget {
     required SavedAddress address,
     required HouseOutageStatus? status,
     required bool isSelected,
+    required bool showRegionBadge,
     required DateTime now,
     required HomeNotifier notifier,
   }) {
@@ -282,6 +332,32 @@ class AddressManagerSheet extends ConsumerWidget {
                               ),
                             ),
                           ),
+                          if (showRegionBadge) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: address.region == DtekRegion.kem
+                                    ? colors.primary.withValues(alpha: 0.14)
+                                    : colors.onSurface.withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                DtekRegionConfig.forRegion(address.region)
+                                    .shortBadge,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: address.region == DtekRegion.kem
+                                      ? colors.primary
+                                      : colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                       const SizedBox(height: 2),

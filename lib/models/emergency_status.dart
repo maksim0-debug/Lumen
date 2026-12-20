@@ -1,5 +1,8 @@
+import 'dtek_region.dart';
+
 /// A timestamped observation of the current DTEK emergency notice.
 class EmergencyObservation {
+  final DtekRegion region;
   final bool active;
   final int observedAt;
   final bool confirmed;
@@ -7,7 +10,10 @@ class EmergencyObservation {
   final String noticeText;
 
   const EmergencyObservation(this.active, this.observedAt,
-      {this.confirmed = false, this.isPossible = false, this.noticeText = ''});
+      {this.region = DtekRegion.krem,
+      this.confirmed = false,
+      this.isPossible = false,
+      this.noticeText = ''});
 
   static const maxAge = Duration(minutes: 15);
 
@@ -18,6 +24,7 @@ class EmergencyObservation {
 
   Map<String, Object> toTransport() => {
         'schemaVersion': 1,
+        if (region != DtekRegion.krem) 'region': region.id,
         'active': active,
         'observedAt': observedAt,
         'confirmed': confirmed,
@@ -28,6 +35,7 @@ class EmergencyObservation {
 
 /// Unknown and stale observations must never be presented as a cancellation.
 class EmergencyStatus {
+  final DtekRegion region;
   final bool? active;
   final int observedAt;
   final int changedAt;
@@ -37,7 +45,8 @@ class EmergencyStatus {
   final String noticeText;
 
   const EmergencyStatus(
-      {this.active,
+      {this.region = DtekRegion.krem,
+      this.active,
       this.observedAt = 0,
       this.changedAt = 0,
       this.seenAt = 0,
@@ -72,6 +81,7 @@ class EmergencyStatus {
       final first = cancellationSince;
       if (first == null || time - first > confirmationWindow.inMilliseconds) {
         return EmergencyStatus(
+            region: region,
             active: active,
             observedAt: observedAt,
             changedAt: changedAt,
@@ -82,6 +92,7 @@ class EmergencyStatus {
       }
       if (time - first < cancellationDelay.inMilliseconds) {
         return EmergencyStatus(
+            region: region,
             active: active,
             observedAt: observedAt,
             changedAt: changedAt,
@@ -92,6 +103,7 @@ class EmergencyStatus {
       }
     }
     return EmergencyStatus(
+        region: observation.region,
         active: observation.active,
         observedAt: time,
         seenAt: time,
@@ -104,6 +116,7 @@ class EmergencyStatus {
   }
 
   Map<String, Object?> toJson() => {
+        if (region != DtekRegion.krem) 'region': region.id,
         'active': active,
         'observedAt': observedAt,
         'changedAt': changedAt,
@@ -130,6 +143,7 @@ class EmergencyStatus {
       throw const FormatException('Invalid emergency status');
     }
     return EmergencyStatus(
+        region: DtekRegion.fromId(data['region'] as String?),
         active: data['active'] as bool,
         observedAt: data['observedAt'] as int,
         changedAt: data['changedAt'] as int,
@@ -143,6 +157,7 @@ class EmergencyStatus {
 class EmergencyPush {
   final EmergencyObservation observation;
   final int expiresAt;
+  DtekRegion get region => observation.region;
   const EmergencyPush(this.observation, this.expiresAt);
 
   static bool isEmergency(Map<String, dynamic> data) =>
@@ -177,7 +192,14 @@ class EmergencyPush {
     if (data['noticeText'] != null && data['noticeText'] is! String) {
       return null;
     }
+    final rawRegion = data['region'];
+    if (rawRegion != null &&
+        (rawRegion is! String || DtekRegion.tryParse(rawRegion) == null)) {
+      return null;
+    }
+    final region = DtekRegion.fromId(rawRegion as String?);
     final observation = EmergencyObservation(active, observedAt,
+        region: region,
         confirmed: true,
         isPossible: active && (possible == true || possible == 'true'),
         noticeText: data['noticeText'] as String? ?? '');

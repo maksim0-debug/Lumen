@@ -23,10 +23,22 @@ class OpenApiSpecs {
                 'Returns current real power state, today\'s schedule, countdown timer, and DTEK emergency outage status (emergency) in a single unified payload.',
             'parameters': [
               {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                },
+                'description':
+                    'DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)'
+              },
+              {
                 'name': 'group',
                 'in': 'query',
                 'schema': {'type': 'string'},
-                'description': 'GPV group key (e.g. GPV2.1)'
+                'description':
+                    'GPV group key (e.g. GPV2.1, or qualified kem:GPV18.1)'
               }
             ],
             'responses': {
@@ -39,7 +51,19 @@ class OpenApiSpecs {
           'get': {
             'summary': 'Current DTEK emergency outage status',
             'description':
-                'Returns current DTEK emergency outage notice status (inactive, active, possible, or unknown when stale/unobserved), freshness state, notice text, and UTC ISO8601 timestamps.',
+                'Returns current DTEK emergency outage notice status (inactive, active, possible, or unknown when stale/unobserved) for the selected region plus a per-region breakdown (`regions.krem`, `regions.kem`).',
+            'parameters': [
+              {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                },
+                'description': 'Target DTEK region'
+              }
+            ],
             'responses': {
               '200': {
                 'description': 'OK',
@@ -53,6 +77,10 @@ class OpenApiSpecs {
                         'data': {
                           'type': 'object',
                           'properties': {
+                            'region': {
+                              'type': 'string',
+                              'enum': ['krem', 'kem']
+                            },
                             'is_active': {'type': 'boolean'},
                             'is_fresh': {'type': 'boolean'},
                             'is_possible': {'type': 'boolean'},
@@ -257,10 +285,22 @@ class OpenApiSpecs {
             'summary': 'Today\'s outage schedule',
             'parameters': [
               {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                },
+                'description':
+                    'DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)'
+              },
+              {
                 'name': 'group',
                 'in': 'query',
                 'schema': {'type': 'string'},
-                'description': 'GPV group key (e.g. GPV2.1)'
+                'description':
+                    'GPV group key (e.g. GPV2.1, or qualified kem:GPV18.1)'
               }
             ],
             'responses': {
@@ -274,10 +314,22 @@ class OpenApiSpecs {
             'summary': 'Tomorrow\'s outage schedule',
             'parameters': [
               {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                },
+                'description':
+                    'DTEK region: krem (Kyiv Oblast, default) or kem (Kyiv city)'
+              },
+              {
                 'name': 'group',
                 'in': 'query',
                 'schema': {'type': 'string'},
-                'description': 'GPV group key (e.g. GPV2.1)'
+                'description':
+                    'GPV group key (e.g. GPV2.1, or qualified kem:GPV18.1)'
               }
             ],
             'responses': {
@@ -296,7 +348,17 @@ class OpenApiSpecs {
                 'in': 'path',
                 'required': true,
                 'schema': {'type': 'string'},
-                'description': 'GPV group identifier (e.g. GPV2.1, GPV1.2)'
+                'description':
+                    'GPV group identifier (e.g. GPV2.1, GPV1.2, or kem:GPV18.1)'
+              },
+              {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                }
               }
             ],
             'responses': {
@@ -310,6 +372,15 @@ class OpenApiSpecs {
             'summary': 'Countdown to next scheduled outage or restoration',
             'parameters': [
               {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                }
+              },
+              {
                 'name': 'group',
                 'in': 'query',
                 'schema': {'type': 'string'}
@@ -317,15 +388,28 @@ class OpenApiSpecs {
             ],
             'responses': {
               '200': {'description': 'OK'},
-              '400': {'description': 'Invalid group provided'}
+              '400': {'description': 'Invalid group or region provided'}
             }
           }
         },
         '/schedule/groups': {
           'get': {
-            'summary': 'Overview of all 12 GPV groups',
+            'summary':
+                'Overview of GPV groups for a region (12 for krem, dynamic cached set for kem)',
+            'parameters': [
+              {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                }
+              }
+            ],
             'responses': {
-              '200': {'description': 'OK'}
+              '200': {'description': 'OK'},
+              '400': {'description': 'Invalid region provided'}
             }
           }
         },
@@ -352,6 +436,15 @@ class OpenApiSpecs {
                 'name': 'date',
                 'in': 'query',
                 'schema': {'type': 'string'}
+              },
+              {
+                'name': 'region',
+                'in': 'query',
+                'schema': {
+                  'type': 'string',
+                  'enum': ['krem', 'kem'],
+                  'default': 'krem'
+                }
               },
               {
                 'name': 'group',

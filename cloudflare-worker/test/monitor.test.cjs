@@ -267,7 +267,8 @@ test('partial client migration delivery persists completed audience through rest
   const restarted = new ScheduleMonitor({ storage: s.storage }, s.env);
   await restarted.alarm();
   assert.equal(s.record().groups['state_GPV2.1'].pending, undefined);
-  assert.deepEqual(sent.at(-1).deliveredModes, ['legacy', 'client']);
+  assert.deepEqual(sent.at(-1).deliveredModes, ['legacy']);
+  assert.ok(s.record().groups['state_GPV2.1'].lastNotifiedAt);
 });
 test('missing credentials retain an outbox and report failure', async () => {
   const s = setup(); s.env.FIREBASE_SERVICE_ACCOUNT = ''; await s.send(fixture());
@@ -412,12 +413,14 @@ test('cron accepts emergency-only success but warns on report errors and deliver
   const warnings = [];
   let status = 'emergency_only';
   let errors = [];
-  global.fetch = async () => new Response('<div id="modal-attention">Введені екстрені відключення</div>');
+  global.fetch = async url => String(url).includes('yasno.ua')
+    ? new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    : new Response('<div id="modal-attention">Введені екстрені відключення</div>');
   console.warn = (...args) => warnings.push(args.join(' '));
   console.log = () => {};
   const env = { SCHEDULE_MONITOR: {
     idFromName: name => name,
-    get: () => ({ fetch: async () => Response.json({ status, errors }) }),
+    get: name => ({ fetch: async () => Response.json({ status: name === 'dtek-kem' ? 'stale_snapshot' : status, errors }) }),
   } };
   try {
     for (const expected of ['success', 'dry_run_success', 'emergency_only', 'stale_snapshot', 'bot_challenge_detected']) {
@@ -425,15 +428,15 @@ test('cron accepts emergency-only success but warns on report errors and deliver
       errors = ['stale_snapshot', 'bot_challenge_detected'].includes(expected) ? ['Expected upstream response'] : [];
       await worker.scheduled({}, env, {});
     }
-    assert.deepEqual(warnings, []);
+    assert.deepEqual(warnings.filter(w => w.includes('(krem)')), []);
     errors = ['Emergency delivery failed'];
     status = 'emergency_only';
     await worker.scheduled({}, env, {});
-    assert.equal(warnings.length, 1);
+    assert.equal(warnings.filter(w => w.includes('(krem)')).length, 1);
     errors = [];
     status = 'delivery_pending';
     await worker.scheduled({}, env, {});
-    assert.equal(warnings.length, 2);
+    assert.equal(warnings.filter(w => w.includes('(krem)')).length, 2);
   } finally {
     global.fetch = originalFetch;
     console.warn = originalWarn;
@@ -507,13 +510,16 @@ test('journal pages retain A B A, metadata-only publications and immutable retry
   await s.send(fixture());
   outcome = { success: false, error: 'transient', retryable: true };
   await s.send(fixture('06.10.2026 11:00', 'no'));
-  // Group keys contain a dot and the retry must retain its original publication.
-  const frozen = structuredClone(s.record().groups['state_GPV1.1'].pending.options.snapshot);
+  // Group keys contain a dot; pending stores only a journal reference (no embedded snapshot bloat).
+  const pendingRef = structuredClone(s.record().groups['state_GPV1.1'].pending.snapshotRef);
+  assert.equal(s.record().groups['state_GPV1.1'].pending.options.snapshot, undefined);
+  assert.equal(pendingRef.sequence, 2);
   await s.send(fixture('06.10.2026 12:00', 'no'));
-  assert.equal(s.record().groups['state_GPV1.1'].pending.options.snapshot.sequence, 2);
-  assert.deepEqual(s.record().groups['state_GPV1.1'].pending.options.snapshot, frozen);
+  assert.deepEqual(s.record().groups['state_GPV1.1'].pending.snapshotRef, pendingRef);
   outcome = { success: true, messageId: 'ok' };
   await s.send(fixture('06.10.2026 13:00', 'yes'));
+  // Retry resolved the original immutable sequence-2 snapshot from the journal.
+  assert.equal(sent.find(m => m.sourceVersion === parseUpdateTime('06.10.2026 11:00')).snapshot.sequence, 2);
   const first = await (await s.monitor.fetch(new Request('https://internal/api/v1/publications?limit=2'))).json();
   assert.equal(first.hasMore, true);
   assert.deepEqual(first.publications.map(p => p.sequence), [1, 2]);
@@ -560,7 +566,8 @@ test('global snapshot outbox survives transient failures and retries after resta
   const s = setup();
   snapshotOutcome = { success: false, retryable: true, error: 'FCM offline' };
   assert.equal((await s.send(fixture())).status, 'delivery_pending');
-  assert.equal(s.record().pendingSnapshot.options.snapshot.sequence, 1);
+  assert.equal(s.record().pendingSnapshot.snapshotRef.sequence, 1);
+  assert.equal(s.record().pendingSnapshot.options.snapshot, undefined);
   const latest = await (await s.monitor.fetch(new Request('https://internal/api/v1/snapshot'))).json();
   assert.equal(latest.snapshot.sequence, 1);
   assert.equal(latest.lastCheckedAt, now);
@@ -594,7 +601,8 @@ test('new global publication replaces pending delivery while journal retains bot
   snapshotOutcome = { success: false, retryable: true, error: 'offline' };
   await s.send(fixture());
   await s.send(fixture('06.10.2026 11:00', 'no'));
-  assert.equal(s.record().pendingSnapshot.options.snapshot.sequence, 2);
+  assert.equal(s.record().pendingSnapshot.snapshotRef.sequence, 2);
+  assert.equal(s.record().pendingSnapshot.options.snapshot, undefined);
   assert.equal(sent.length, 12); // Urgent group alerts are independent.
   snapshotOutcome = { success: false, retryable: false, error: 'permanent' };
   now = s.record().pendingSnapshot.nextAttemptAt + 1;

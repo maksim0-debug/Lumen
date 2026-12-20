@@ -335,8 +335,11 @@ extension _ParserTransport on ParserService {
         if (!context.active) {
           return const _ParserHttpAttempt(_HttpDisposition.unavailable);
         }
-        if (bytes.length + chunk.length > 2 * 1024 * 1024) {
-          throw const FormatException('DTEK response exceeds 2 MiB');
+        final maxBytes = regionConfig.maxHtmlBytes;
+        if (bytes.length + chunk.length > maxBytes) {
+          throw FormatException(
+            'DTEK response exceeds ${maxBytes ~/ (1024 * 1024)} MiB',
+          );
         }
         bytes.addAll(chunk);
         receivedBytes = bytes.length;
@@ -376,7 +379,8 @@ extension _ParserTransport on ParserService {
         return const _ParserHttpAttempt(_HttpDisposition.challenge);
       }
       final json = extractJsonFromHtml(html);
-      if (json.isEmpty && EmergencyStatusParser.parse(html) == null) {
+      if (json.isEmpty &&
+          EmergencyStatusParser.parse(html, region: region) == null) {
         context.reason = 'http_data_missing';
         await _parserLog(
             'Парсер HTTP: HTML отримано, але дані графіків '
@@ -777,7 +781,9 @@ extension _ParserTransport on ParserService {
               json = html == null ? '' : extractJsonFromHtml(html);
             }
             if (json.isNotEmpty ||
-                (html != null && EmergencyStatusParser.parse(html) != null)) {
+                (html != null &&
+                    EmergencyStatusParser.parse(html, region: region) !=
+                        null)) {
               // Runtime data may appear later. Poll for changes, but do not
               // repeatedly persist an identical status-only/invalid payload.
               if (parsedJson == json && parsedHtml == html) {

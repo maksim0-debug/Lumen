@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/services/android_fetch_diagnostics.dart';
+import 'package:lumen/models/dtek_region.dart';
 import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/services/background_service.dart';
 import 'package:lumen/services/notification_service.dart';
@@ -60,7 +61,11 @@ class _Widgets implements WidgetService {
   int updates = 0;
   _Widgets({this.failure});
   @override
-  Future<void> updateWidget(Map<String, FullSchedule> schedules) async {
+  Future<void> updateWidget(
+    Map<String, FullSchedule> schedules, {
+    Set<String> prioritizedGroups = const {},
+    List<String> alerts = const [],
+  }) async {
     updates++;
     received = schedules;
     if (failure != null) throw failure!;
@@ -75,7 +80,8 @@ class _FakeEmergencyStatusService extends Fake
   final EmergencyStatus status;
   _FakeEmergencyStatusService(this.status);
   @override
-  Future<EmergencyStatus> read() async => status;
+  Future<EmergencyStatus> read({DtekRegion region = DtekRegion.krem}) async =>
+      status;
 }
 
 class _FakeEmergencyNotificationService extends Fake

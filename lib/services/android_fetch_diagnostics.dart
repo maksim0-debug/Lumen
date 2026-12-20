@@ -208,7 +208,7 @@ class AndroidFetchDiagnostics with WidgetsBindingObserver {
       'DTEK response exceeds 2 MiB': 'response_size_limit',
     };
     if (reasons.containsKey(message)) return reasons[message]!;
-    if (message.startsWith('Incomplete schedule for GPV')) {
+    if (message.startsWith('Incomplete schedule for ')) {
       return 'incomplete_group';
     }
     if (message.startsWith('Invalid hour ')) return 'invalid_hour';

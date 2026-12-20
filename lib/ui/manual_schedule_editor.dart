@@ -2,12 +2,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../models/dtek_region.dart';
 import '../models/schedule_status.dart';
 import '../services/app_logger.dart';
 import '../services/history_service.dart';
 import '../services/parser_service.dart';
 import '../services/preferences_helper.dart';
 import '../utils/app_formatters.dart';
+import 'dialogs/queue_picker_sheet.dart';
 import 'dialogs/shortcut_help_dialog.dart';
 import 'shortcuts/app_intents.dart';
 import 'shortcuts/keyboard_shortcut_wrapper.dart';
@@ -22,8 +24,12 @@ class ManualScheduleEditor extends StatefulWidget {
 
 class _ManualScheduleEditorState extends State<ManualScheduleEditor> {
   DateTime _selectedDate = DateTime.now();
+  DtekRegion _selectedRegion = DtekRegion.krem;
   String _selectedGroup = 'GPV1.1'; // Default, will update in initState
+  List<String> _knownKemGroups = const [];
   List<LightStatus> _schedule = List.filled(24, LightStatus.unknown);
+
+  String get _qualifiedGroup => qualifyGroup(_selectedRegion, _selectedGroup);
   bool _isLoading = true;
   bool _isDirty = false;
   final TextEditingController _importController = TextEditingController();
@@ -43,11 +49,34 @@ class _ManualScheduleEditorState extends State<ManualScheduleEditor> {
   Future<void> _loadInitialData() async {
     final prefs = await PreferencesHelper.getSafeInstance();
     final savedGroup = prefs.getString('selected_group');
-    if (savedGroup != null && ParserService.allGroups.contains(savedGroup)) {
-      _selectedGroup = savedGroup;
+    if (savedGroup != null && savedGroup.isNotEmpty) {
+      final parsed = parseQualifiedGroup(savedGroup);
+      if (parsed.region == DtekRegion.kem && isValidGroupId(parsed.group)) {
+        _selectedRegion = DtekRegion.kem;
+        _selectedGroup = parsed.group;
+      } else if (parsed.region == DtekRegion.krem &&
+          ParserService.allGroups.contains(parsed.group)) {
+        _selectedRegion = DtekRegion.krem;
+        _selectedGroup = parsed.group;
+      } else {
+        _selectedRegion = DtekRegion.krem;
+        _selectedGroup = ParserService.allGroups.first;
+      }
     } else {
+      _selectedRegion = DtekRegion.krem;
       _selectedGroup = ParserService.allGroups.first;
     }
+
+    try {
+      final lastKnown = await HistoryService().getLastKnownSchedules();
+      final kem = lastKnown.keys
+          .map(parseQualifiedGroup)
+          .where((p) => p.region == DtekRegion.kem && p.group.isNotEmpty)
+          .map((p) => p.group)
+          .toSet();
+      if (_selectedRegion == DtekRegion.kem) kem.add(_selectedGroup);
+      _knownKemGroups = ParserService.sortGroupIds(kem);
+    } catch (_) {}
 
     await _fetchSchedule();
   }
@@ -57,7 +86,7 @@ class _ManualScheduleEditorState extends State<ManualScheduleEditor> {
 
     try {
       final versions = await HistoryService()
-          .getVersionsForDate(_selectedDate, _selectedGroup);
+          .getVersionsForDate(_selectedDate, _qualifiedGroup);
 
       if (versions.isNotEmpty) {
         // Use the latest version
@@ -119,7 +148,7 @@ class _ManualScheduleEditorState extends State<ManualScheduleEditor> {
           "${DateFormat('dd.MM.yyyy HH:mm:ss').format(now)} (Manual)";
 
       await HistoryService().persistVersion(
-        groupKey: _selectedGroup,
+        groupKey: _qualifiedGroup,
         targetDate: dateStr,
         scheduleCode: scheduleCode,
         dtekUpdatedAt: updateTimeStr,
@@ -405,28 +434,52 @@ class _ManualScheduleEditorState extends State<ManualScheduleEditor> {
               const Text("Група: ", style: TextStyle(fontSize: 16)),
               const SizedBox(width: 8),
               Expanded(
-                child: DropdownButton<String>(
-                  value: _selectedGroup,
-                  isExpanded: true,
-                  items: ParserService.allGroups.map((g) {
-                    return DropdownMenuItem(
-                      value: g,
-                      child: Text(AppFormatters.formatGroupName(g)),
+                child: OutlinedButton(
+                  key: const ValueKey('manual_editor_queue_picker'),
+                  onPressed: () async {
+                    final selected = await QueuePickerSheet.showSingle(
+                      context,
+                      initialRegion: _selectedRegion,
+                      currentGroup: _selectedGroup,
+                      kremGroups: ParserService.allGroups,
+                      kemGroups: _knownKemGroups,
                     );
-                  }).toList(),
-                  onChanged: (val) async {
-                    if (val != null && val != _selectedGroup) {
-                      if (_isDirty) {
-                        final discard = await _confirmDiscardChanges();
-                        if (!discard) return;
-                      }
-                      if (!mounted) return;
-                      setState(() {
-                        _selectedGroup = val;
-                      });
-                      _fetchSchedule();
+                    if (selected == null) return;
+                    if (selected.region == _selectedRegion &&
+                        selected.bareGroup == _selectedGroup) {
+                      return;
                     }
+                    if (_isDirty) {
+                      final discard = await _confirmDiscardChanges();
+                      if (!discard) return;
+                    }
+                    if (!mounted) return;
+                    setState(() {
+                      _selectedRegion = selected.region;
+                      _selectedGroup = selected.bareGroup;
+                      if (selected.region == DtekRegion.kem &&
+                          !_knownKemGroups.contains(selected.bareGroup)) {
+                        _knownKemGroups = ParserService.sortGroupIds(
+                            [..._knownKemGroups, selected.bareGroup]);
+                      }
+                    });
+                    _fetchSchedule();
                   },
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          _selectedRegion == DtekRegion.kem
+                              ? AppFormatters.formatGroupBadge(_selectedGroup,
+                                  region: DtekRegion.kem)
+                              : AppFormatters.formatGroupName(_selectedGroup),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const Icon(Icons.arrow_drop_down, size: 20),
+                    ],
+                  ),
                 ),
               ),
             ],

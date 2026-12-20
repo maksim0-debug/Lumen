@@ -1,25 +1,35 @@
 import 'package:flutter/material.dart';
 
+import '../../../models/dtek_region.dart';
+
 class EmergencyAlertBanner extends StatelessWidget {
   final bool isActive;
   final bool isStale;
   final bool isPossible;
   final String noticeText;
   final VoidCallback? onLongPress;
+  final DtekRegion? region;
 
-  const EmergencyAlertBanner(
-      {super.key,
-      required this.isActive,
-      this.isStale = false,
-      this.isPossible = false,
-      this.noticeText = '',
-      this.onLongPress});
+  const EmergencyAlertBanner({
+    super.key,
+    required this.isActive,
+    this.isStale = false,
+    this.isPossible = false,
+    this.noticeText = '',
+    this.onLongPress,
+    this.region,
+  });
 
   void _showNotice(BuildContext context) {
+    final title = switch (region) {
+      DtekRegion.kem => 'Повідомлення ДТЕК (Київ)',
+      DtekRegion.krem => 'Повідомлення ДТЕК (Київська обл.)',
+      null => 'Повідомлення ДТЕК',
+    };
     showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Повідомлення ДТЕК'),
+        title: Text(title),
         scrollable: true,
         content: SizedBox(width: 480, child: SelectableText(noticeText)),
         actions: [

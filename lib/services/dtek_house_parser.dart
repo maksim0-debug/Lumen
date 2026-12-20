@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../models/address_models.dart';
+import '../models/dtek_region.dart';
 import 'parser_service.dart';
 
 /// Pure, deterministic parser for DTEK Kyiv Regional Power Grids address catalog,
@@ -82,23 +83,50 @@ class DtekHouseParser {
     return null;
   }
 
-  /// Extracts `DisconSchedule.streets = { "<city>": ["<street>", ...] }` from HTML.
-  static Map<String, List<String>> extractStreetsCatalogFromHtml(String html) {
-    final literal = _extractJsAssignmentObject(html, 'DisconSchedule.streets');
+  /// Extracts `DisconSchedule.streets` from HTML.
+  ///
+  /// Supports both KREM's nested city map (`{ "<city>": ["<street>", ...] }`)
+  /// and KEM's flat street array (`["<street>", ...]`, wrapped under
+  /// [fixedCityName]).
+  static Map<String, List<String>> extractStreetsCatalogFromHtml(
+    String html, {
+    String? fixedCityName,
+  }) {
+    final literal = _extractJsAssignmentLiteral(html, 'DisconSchedule.streets');
     if (literal.isEmpty) return const {};
     try {
       final decoded = jsonDecode(literal);
-      return parseStreetsMap(decoded);
+      return parseStreetsMap(decoded, fixedCityName: fixedCityName);
     } catch (_) {
       return const {};
     }
   }
 
-  /// Parses `streets` map from either `DisconSchedule.streets` or `/ua/ajax` `getStreets`.
-  static Map<String, List<String>> parseStreetsMap(Object? raw) {
-    final Object? source = raw is Map && raw['streets'] is Map
+  /// Parses `streets` from either `DisconSchedule.streets` or `/ua/ajax`
+  /// `getStreets`. Supports both nested city maps and flat street arrays
+  /// (wrapped under [fixedCityName], defaulting to `'м. Київ'` for arrays).
+  static Map<String, List<String>> parseStreetsMap(
+    Object? raw, {
+    String? fixedCityName,
+  }) {
+    final Object? source = raw is Map && raw.containsKey('streets')
         ? raw['streets']
         : raw;
+    if (source is List) {
+      final city = (fixedCityName?.trim().isNotEmpty == true)
+          ? fixedCityName!.trim()
+          : (DtekRegionConfig.kem.fixedCityName ?? 'м. Київ');
+      final streets = <String>[];
+      for (final item in source) {
+        if (item == null) continue;
+        final text = item.toString();
+        if (text.trim().isNotEmpty) {
+          streets.add(text);
+        }
+      }
+      if (streets.isEmpty) return const {};
+      return {city: List.unmodifiable(streets)};
+    }
     if (source is! Map) return const {};
     final catalog = <String, List<String>>{};
     for (final entry in source.entries) {
@@ -169,14 +197,17 @@ class DtekHouseParser {
   }
 
   /// Normalizes DTEK `sub_type_reason` array into valid Lumen group keys (`GPVx.y`).
-  static List<String> normalizeGroups(Object? rawReasons) {
+  static List<String> normalizeGroups(
+    Object? rawReasons, {
+    DtekRegion region = DtekRegion.krem,
+  }) {
     if (rawReasons is! List) return const [];
     final seen = <String>{};
     final result = <String>[];
     for (final item in rawReasons) {
       final raw = item?.toString().trim() ?? '';
       if (raw.isEmpty) continue;
-      final normalized = _normalizeGroupKey(raw);
+      final normalized = _normalizeGroupKey(raw, region: region);
       if (normalized != null && seen.add(normalized)) {
         result.add(normalized);
       }
@@ -184,13 +215,25 @@ class DtekHouseParser {
     return List.unmodifiable(result);
   }
 
-  static String? _normalizeGroupKey(String raw) {
+  static String? _normalizeGroupKey(
+    String raw, {
+    DtekRegion region = DtekRegion.krem,
+  }) {
     final upper = raw.toUpperCase().replaceAll(' ', '');
-    if (ParserService.allGroups.contains(upper)) return upper;
-    final match = RegExp(r'([1-6]\.[12])').firstMatch(upper);
+    if (region == DtekRegion.krem) {
+      if (ParserService.allGroups.contains(upper)) return upper;
+      final match = RegExp(r'([1-6]\.[12])').firstMatch(upper);
+      if (match != null) {
+        final candidate = 'GPV${match.group(1)}';
+        if (ParserService.allGroups.contains(candidate)) return candidate;
+      }
+      return null;
+    }
+    if (isValidGroupId(upper)) return upper;
+    final match = RegExp(r'(?:GPV)?([1-9]\d{0,2}\.[1-9]\d?)').firstMatch(upper);
     if (match != null) {
       final candidate = 'GPV${match.group(1)}';
-      if (ParserService.allGroups.contains(candidate)) return candidate;
+      if (isValidGroupId(candidate)) return candidate;
     }
     return null;
   }
@@ -259,6 +302,7 @@ class DtekHouseParser {
     Map<String, dynamic> response, {
     required String city,
     required String street,
+    DtekRegion region = DtekRegion.krem,
     String cekText = '',
     int? fetchedAt,
   }) {
@@ -283,7 +327,7 @@ class DtekHouseParser {
       final subType = value['sub_type']?.toString().trim() ?? '';
       final startDate = value['start_date']?.toString().trim() ?? '';
       final endDate = value['end_date']?.toString().trim() ?? '';
-      final groups = normalizeGroups(value['sub_type_reason']);
+      final groups = normalizeGroups(value['sub_type_reason'], region: region);
       final hasVoluntarily = _isTruthy(value['voluntarily']);
       final hasCek = _isTruthy(value['cek']);
 
@@ -307,6 +351,7 @@ class DtekHouseParser {
       );
 
       parsed[house] = HouseOutageStatus(
+        region: region,
         city: city,
         street: street,
         house: house,
@@ -473,11 +518,13 @@ class DtekHouseParser {
     return true;
   }
 
-  static String _extractJsAssignmentObject(String html, String symbol) {
+  static String _extractJsAssignmentLiteral(String html, String symbol) {
     final pattern = RegExp('${RegExp.escape(symbol)}\\s*=\\s*');
     for (final match in pattern.allMatches(html)) {
       final start = match.end;
-      if (start >= html.length || html[start] != '{') continue;
+      if (start >= html.length) continue;
+      final opener = html[start];
+      if (opener != '{' && opener != '[') continue;
       var depth = 0;
       var quoted = false;
       var escaped = false;
@@ -493,9 +540,9 @@ class DtekHouseParser {
           }
         } else if (c == '"') {
           quoted = true;
-        } else if (c == '{') {
+        } else if (c == '{' || c == '[') {
           depth++;
-        } else if (c == '}') {
+        } else if (c == '}' || c == ']') {
           depth--;
           if (depth == 0) {
             return html.substring(start, i + 1);

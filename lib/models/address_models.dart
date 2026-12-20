@@ -4,6 +4,7 @@ import 'package:timezone/timezone.dart' as tz;
 
 import '../services/schedule_clock.dart';
 import '../utils/app_formatters.dart';
+import 'dtek_region.dart';
 
 /// Classification of the live house-level outage status reported by DTEK.
 enum HouseOutageKind {
@@ -52,6 +53,7 @@ enum HouseOutageKind {
 @immutable
 class SavedAddress {
   final String id;
+  final DtekRegion region;
   final String city;
   final String street;
   final String house;
@@ -65,6 +67,7 @@ class SavedAddress {
 
   const SavedAddress({
     required this.id,
+    this.region = DtekRegion.krem,
     required this.city,
     required this.street,
     required this.house,
@@ -78,8 +81,14 @@ class SavedAddress {
   });
 
   /// Stable logical key identifying the physical address independent of label.
-  String get addressKey =>
-      '${city.trim().toLowerCase()}|${street.trim().toLowerCase()}|${house.trim().toLowerCase()}';
+  ///
+  /// Legacy KREM keeps the original `city|street|house` format for full
+  /// backward compatibility; KEM prefixes with `kem|`.
+  String get addressKey {
+    final base =
+        '${city.trim().toLowerCase()}|${street.trim().toLowerCase()}|${house.trim().toLowerCase()}';
+    return region == DtekRegion.krem ? base : '${region.id}|$base';
+  }
 
   bool get hasStreet => street.trim().isNotEmpty && street.trim() != '.';
   bool get hasHouse => house.trim().isNotEmpty && house.trim() != '-';
@@ -112,13 +121,25 @@ class SavedAddress {
       return preferredGroup;
     }
     if (groups.isNotEmpty) return groups.first;
-    return preferredGroup.isNotEmpty ? preferredGroup : 'GPV2.1';
+    if (preferredGroup.isNotEmpty) return preferredGroup;
+    return DtekRegionConfig.forRegion(region).defaultGroup ?? '';
   }
+
+  /// Cross-region qualified identifier for [primaryGroup] (empty if none).
+  String get qualifiedPrimaryGroup {
+    final primary = primaryGroup;
+    return primary.isEmpty ? '' : qualifyGroup(region, primary);
+  }
+
+  /// Cross-region qualified identifiers for all assigned [groups].
+  List<String> get qualifiedGroups =>
+      List.unmodifiable(groups.map((g) => qualifyGroup(region, g)));
 
   bool get isMultiGroup => groups.length > 1;
 
   SavedAddress copyWith({
     String? id,
+    DtekRegion? region,
     String? city,
     String? street,
     String? house,
@@ -132,6 +153,7 @@ class SavedAddress {
   }) {
     return SavedAddress(
       id: id ?? this.id,
+      region: region ?? this.region,
       city: city ?? this.city,
       street: street ?? this.street,
       house: house ?? this.house,
@@ -145,8 +167,9 @@ class SavedAddress {
     );
   }
 
-  Map<String, Object?> toDbRow() => {
+  Map<String, Object?> toDbRow({bool includeRegion = false}) => {
         'id': id,
+        if (includeRegion) 'region': region.id,
         'city': city,
         'street': street,
         'house': house,
@@ -160,15 +183,19 @@ class SavedAddress {
       };
 
   factory SavedAddress.fromDbRow(Map<String, Object?> row) {
+    final region = DtekRegion.fromId(row['region'] as String?);
     final rawGroups = row['groups_json'] as String? ?? '[]';
     final decoded = jsonDecode(rawGroups);
     final groups = decoded is List
         ? decoded.whereType<String>().where((g) => g.isNotEmpty).toList()
         : <String>[];
     final preferred = row['preferred_group'] as String? ??
-        (groups.isNotEmpty ? groups.first : 'GPV2.1');
+        (groups.isNotEmpty
+            ? groups.first
+            : (DtekRegionConfig.forRegion(region).defaultGroup ?? ''));
     return SavedAddress(
       id: row['id'] as String,
+      region: region,
       city: row['city'] as String,
       street: row['street'] as String? ?? '',
       house: row['house'] as String? ?? '',
@@ -187,6 +214,7 @@ class SavedAddress {
       identical(this, other) ||
       other is SavedAddress &&
           id == other.id &&
+          region == other.region &&
           city == other.city &&
           street == other.street &&
           house == other.house &&
@@ -201,6 +229,7 @@ class SavedAddress {
   @override
   int get hashCode => Object.hash(
         id,
+        region,
         city,
         street,
         house,
@@ -217,6 +246,7 @@ class SavedAddress {
 /// Live house-level outage observation parsed from DTEK `/ua/ajax` `getHomeNum`.
 @immutable
 class HouseOutageStatus {
+  final DtekRegion region;
   final String city;
   final String street;
   final String house;
@@ -236,6 +266,7 @@ class HouseOutageStatus {
   static const Duration freshness = Duration(minutes: 30);
 
   const HouseOutageStatus({
+    this.region = DtekRegion.krem,
     required this.city,
     required this.street,
     required this.house,
@@ -350,6 +381,7 @@ class HouseOutageStatus {
   }
 
   Map<String, Object?> toJson() => {
+        'region': region.id,
         'city': city,
         'street': street,
         'house': house,
@@ -373,6 +405,7 @@ class HouseOutageStatus {
         ? rawGroups.whereType<String>().where((g) => g.isNotEmpty).toList()
         : <String>[];
     return HouseOutageStatus(
+      region: DtekRegion.fromId(json['region'] as String?),
       city: json['city'] as String? ?? '',
       street: json['street'] as String? ?? '',
       house: json['house'] as String? ?? '',
@@ -395,6 +428,7 @@ class HouseOutageStatus {
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is HouseOutageStatus &&
+          region == other.region &&
           city == other.city &&
           street == other.street &&
           house == other.house &&
@@ -413,6 +447,7 @@ class HouseOutageStatus {
 
   @override
   int get hashCode => Object.hash(
+        region,
         city,
         street,
         house,

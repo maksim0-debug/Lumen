@@ -23,6 +23,31 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
         private const val ACTION_MIDNIGHT_UPDATE = "ACTION_MIDNIGHT_UPDATE"
     }
 
+    protected open fun resolveGroupKey(context: Context, appWidgetId: Int): String? = groupName
+
+    protected open fun formatHeader(
+        context: Context,
+        appWidgetId: Int,
+        groupKey: String,
+        hasData: Boolean
+    ): String {
+        val displayGroup = groupKey.replace("GPV", "")
+        return if (hasData) "Група $displayGroup" else "Гр. $displayGroup (Немає даних)"
+    }
+
+    protected open fun formatUnconfiguredHeader(context: Context): String =
+        context.getString(R.string.widget_pick_queue)
+
+    protected open fun openTargetIntent(
+        context: Context,
+        appWidgetId: Int,
+        groupKey: String?
+    ): Intent = Intent(context, MainActivity::class.java).apply {
+        action = Intent.ACTION_MAIN
+        addCategory(Intent.CATEGORY_LAUNCHER)
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
@@ -89,23 +114,47 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    private fun updateAppWidget(
+    internal fun updateAppWidget(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int
     ) {
         try {
             val widgetData = HomeWidgetPlugin.getData(context)
-            
-            val selectedGroup = groupName
+            val views = RemoteViews(context.packageName, R.layout.widget_schedule)
+
+            val selectedGroup = resolveGroupKey(context, appWidgetId)
+            if (selectedGroup.isNullOrEmpty()) {
+                views.setTextViewText(R.id.widget_group_name, formatUnconfiguredHeader(context))
+                views.setTextViewText(R.id.widget_update_time, "--:--")
+                views.setViewVisibility(R.id.widget_refresh_button, View.GONE)
+                views.setViewVisibility(R.id.widget_loading_bar, View.GONE)
+                views.removeAllViews(R.id.widget_grid)
+                val configureIntent = openTargetIntent(context, appWidgetId, null)
+                val pendingIntent = PendingIntent.getActivity(
+                    context,
+                    appWidgetId,
+                    configureIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
+                views.setOnClickPendingIntent(R.id.widget_group_name, pendingIntent)
+                views.setOnClickPendingIntent(R.id.widget_grid, pendingIntent)
+                appWidgetManager.updateAppWidget(appWidgetId, views)
+                return
+            }
+
             var scheduleKey = "schedule_$selectedGroup"
-            
+
             // Date Check
             val lastUpdateDateStr = widgetData.getString("last_update_date", "")
             val calendar = Calendar.getInstance(java.util.TimeZone.getTimeZone("Europe/Kiev"))
-            val todayStr = "${calendar.get(Calendar.YEAR)}-${calendar.get(Calendar.MONTH) + 1}-${calendar.get(Calendar.DAY_OF_MONTH)}"
-            
-            if (lastUpdateDateStr != todayStr && lastUpdateDateStr != "") {
+            val currentDate = "%04d-%02d-%02d".format(
+                calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH) + 1,
+                calendar.get(Calendar.DAY_OF_MONTH))
+            val unpaddedTodayStr = "${calendar.get(Calendar.YEAR)}-${calendar.get(Calendar.MONTH) + 1}-${calendar.get(Calendar.DAY_OF_MONTH)}"
+
+            if (lastUpdateDateStr != currentDate && lastUpdateDateStr != unpaddedTodayStr && lastUpdateDateStr != "") {
                 // It's a new day! Try to use tomorrow's schedule
                 val tomorrowKey = "schedule_tomorrow_$selectedGroup"
                 val tomorrowSchedule = widgetData.getString(tomorrowKey, "")
@@ -119,22 +168,23 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
             val snapshotRaw = widgetData.getString("schedule_snapshot", null)
             if (snapshotRaw != null) {
                 val snapshot = JSONObject(snapshotRaw)
-                val currentDate = "%04d-%02d-%02d".format(
-                    calendar.get(Calendar.YEAR), calendar.get(Calendar.MONTH) + 1,
-                    calendar.get(Calendar.DAY_OF_MONTH))
                 val pair = snapshot.getJSONObject("groups").optJSONArray(selectedGroup)
                 scheduleString = when (currentDate) {
                     snapshot.getString("todayDate") -> pair?.optString(0) ?: "9".repeat(24)
                     snapshot.getString("tomorrowDate") -> pair?.optString(1) ?: "9".repeat(24)
                     else -> "9".repeat(24)
                 }
-                lastUpdate = snapshot.getString("sourceUpdatedAt").substringAfterLast(' ')
+                val regionKey = if (selectedGroup.startsWith("kem:")) "kem" else "krem"
+                val regionUpdated = snapshot.optJSONObject("regionUpdatedAt")?.optString(regionKey, "")
+                lastUpdate = if (!regionUpdated.isNullOrEmpty()) {
+                    regionUpdated
+                } else {
+                    snapshot.getString("sourceUpdatedAt").substringAfterLast(' ')
+                }
             }
 
-            val views = RemoteViews(context.packageName, R.layout.widget_schedule)
-
-            val displayGroup = selectedGroup.replace("GPV", "")
-            views.setTextViewText(R.id.widget_group_name, "Група $displayGroup")
+            val hasSchedule = scheduleString.isNotEmpty() && scheduleString.length >= 24
+            views.setTextViewText(R.id.widget_group_name, formatHeader(context, appWidgetId, selectedGroup, hasSchedule))
             views.setTextViewText(R.id.widget_update_time, lastUpdate)
 
             // Manual refresh runs visibly in the app; never persist a spinner.
@@ -153,11 +203,11 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
 
             views.removeAllViews(R.id.widget_grid)
 
-            if (scheduleString.isNotEmpty() && scheduleString.length >= 24) {
+            if (hasSchedule) {
                 var charIndex = 0
                 for (row in 0 until 4) {
                     val rowView = RemoteViews(context.packageName, R.layout.widget_row)
-                    
+
                     for (col in 0 until 6) {
                         if (charIndex >= 24) break
                         val charCode = scheduleString[charIndex]
@@ -170,7 +220,7 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
                         val colorOn = Color.parseColor("#66BB6A")   // Green
                         val colorOff = Color.parseColor("#EF5350")  // Red
                         val colorMaybe = Color.parseColor("#BDBDBD") // Grey
-                        
+
                         var leftColor = Color.GRAY
                         var rightColor = Color.GRAY
 
@@ -190,23 +240,18 @@ abstract class BaseLightScheduleWidgetProvider : AppWidgetProvider() {
                     }
                     views.addView(R.id.widget_grid, rowView)
                 }
-            } else {
-                views.setTextViewText(R.id.widget_group_name, "Гр. $displayGroup (Немає даних)")
             }
 
             // Open App Intent
-            val launchIntent = Intent(context, MainActivity::class.java)
-            launchIntent.action = Intent.ACTION_MAIN
-            launchIntent.addCategory(Intent.CATEGORY_LAUNCHER)
-            launchIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            
+            val launchIntent = openTargetIntent(context, appWidgetId, selectedGroup)
+
             val pendingIntent = PendingIntent.getActivity(
                 context,
                 appWidgetId,
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            
+
             views.setOnClickPendingIntent(R.id.widget_root, pendingIntent)
             views.setOnClickPendingIntent(R.id.widget_group_name, pendingIntent)
             views.setOnClickPendingIntent(R.id.widget_grid, pendingIntent)

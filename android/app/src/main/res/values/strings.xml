@@ -3,4 +3,14 @@
     <string name="app_name">Люмен</string>
     <string name="widget_description">Графік відключень світла</string>
     <string name="widget_refresh_description">Відкрити застосунок і перевірити графік</string>
+    <string name="configurable_widget_label">Люмен · Черга (Київ / Обл.)</string>
+    <string name="configurable_widget_description">Графік відключень для обраної черги Києва або Київської області</string>
+    <string name="widget_pick_queue">Оберіть чергу</string>
+    <string name="widget_config_title">Налаштування віджета</string>
+    <string name="widget_config_subtitle">Оберіть чергу (доступно: %1$d)</string>
+    <string name="widget_config_fallback_hint">Синхронізуйте графік у застосунку, щоб побачити черги Києва</string>
+    <string name="widget_config_label_hint">Власна назва (необов\'язково)</string>
+    <string name="widget_config_search_hint">Пошук: 18.1, Київ або Обл.</string>
+    <string name="widget_config_empty">Черги не знайдено</string>
+    <string name="widget_config_cancel">Скасувати</string>
 </resources>

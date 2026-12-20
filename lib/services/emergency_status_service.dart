@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
 import 'history_service.dart';
 import 'app_logger.dart';
 
 /// SQLite transactions serialize foreground/background writers across isolates.
 /// No SharedPreferences cache is used for operational state.
+/// State is partitioned strictly per [DtekRegion] so Kyiv and Oblast never collide.
 class EmergencyStatusService {
   static final _instance = EmergencyStatusService._();
   factory EmergencyStatusService() => _instance;
@@ -17,7 +19,10 @@ class EmergencyStatusService {
   final _schemaInitializations = Expando<Future<void>>();
   final _changes = StreamController<EmergencyStatus>.broadcast();
   Stream<EmergencyStatus> get changes => _changes.stream;
-  EmergencyStatus _latest = const EmergencyStatus();
+  final Map<DtekRegion, EmergencyStatus> _latestByRegion = {};
+
+  EmergencyStatus _latestFor(DtekRegion region) =>
+      _latestByRegion[region] ?? EmergencyStatus(region: region);
 
   Future<Database> _open() async {
     final database = await _database();
@@ -38,61 +43,115 @@ class EmergencyStatusService {
 
   Future<void> _initializeSchema(Database database) =>
       database.transaction((transaction) async {
-        await transaction
-            .execute('CREATE TABLE IF NOT EXISTS emergency_status ('
-                'id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL, '
-                'notified_at INTEGER NOT NULL DEFAULT 0, '
-                'claim_version INTEGER NOT NULL DEFAULT 0, '
-                'claim_until INTEGER NOT NULL DEFAULT 0)');
-        final columns =
-            (await transaction.rawQuery('PRAGMA table_info(emergency_status)'))
-                .map((column) => column['name'])
-                .toSet();
-        for (final name in ['claim_version', 'claim_until']) {
-          if (!columns.contains(name)) {
-            await transaction.execute(
-                'ALTER TABLE emergency_status ADD COLUMN $name INTEGER NOT NULL DEFAULT 0');
-          }
-        }
+        await ensureSchema(transaction);
       });
 
-  EmergencyStatus _decode(List<Map<String, Object?>> rows) {
-    if (rows.isEmpty) return const EmergencyStatus();
+  static Future<void> ensureSchema(DatabaseExecutor executor) async {
+    final table = await executor.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='emergency_status'");
+    if (table.isEmpty) {
+      await executor.execute('CREATE TABLE IF NOT EXISTS emergency_status ('
+          'region TEXT PRIMARY KEY, payload TEXT NOT NULL, '
+          'notified_at INTEGER NOT NULL DEFAULT 0, '
+          'claim_version INTEGER NOT NULL DEFAULT 0, '
+          'claim_until INTEGER NOT NULL DEFAULT 0)');
+      return;
+    }
+    final columns =
+        (await executor.rawQuery('PRAGMA table_info(emergency_status)'))
+            .map((column) => column['name'])
+            .toSet();
+    if (!columns.contains('region')) {
+      final hasClaimVersion = columns.contains('claim_version');
+      final hasClaimUntil = columns.contains('claim_until');
+      await executor.execute('CREATE TABLE emergency_status_new ('
+          'region TEXT PRIMARY KEY, payload TEXT NOT NULL, '
+          'notified_at INTEGER NOT NULL DEFAULT 0, '
+          'claim_version INTEGER NOT NULL DEFAULT 0, '
+          'claim_until INTEGER NOT NULL DEFAULT 0)');
+      await executor.execute('INSERT OR REPLACE INTO emergency_status_new '
+          '(region, payload, notified_at, claim_version, claim_until) '
+          "SELECT 'krem', payload, notified_at, "
+          '${hasClaimVersion ? 'claim_version' : '0'}, '
+          '${hasClaimUntil ? 'claim_until' : '0'} '
+          'FROM emergency_status');
+      await executor.execute('DROP TABLE emergency_status');
+      await executor.execute(
+          'ALTER TABLE emergency_status_new RENAME TO emergency_status');
+      return;
+    }
+    for (final name in ['claim_version', 'claim_until']) {
+      if (!columns.contains(name)) {
+        await executor.execute(
+            'ALTER TABLE emergency_status ADD COLUMN $name INTEGER NOT NULL DEFAULT 0');
+      }
+    }
+  }
+
+  EmergencyStatus _decode(List<Map<String, Object?>> rows, DtekRegion region) {
+    if (rows.isEmpty) return EmergencyStatus(region: region);
     try {
-      return EmergencyStatus.fromJson(
+      final parsed = EmergencyStatus.fromJson(
           jsonDecode(rows.single['payload'] as String) as Map<String, dynamic>);
+      if (parsed.region == region) return parsed;
+      return EmergencyStatus(
+        region: region,
+        active: parsed.active,
+        observedAt: parsed.observedAt,
+        changedAt: parsed.changedAt,
+        seenAt: parsed.seenAt,
+        cancellationSince: parsed.cancellationSince,
+        isPossible: parsed.isPossible,
+        noticeText: parsed.noticeText,
+      );
     } catch (error) {
       AppLogger.w(
           'Invalid cached emergency state; awaiting a fresh observation',
           tag: 'Emergency',
           error: error);
-      return const EmergencyStatus();
+      return EmergencyStatus(region: region);
     }
   }
 
-  Future<EmergencyStatus> read() async {
+  Future<EmergencyStatus> read({DtekRegion region = DtekRegion.krem}) async {
     try {
       final database = await _open();
-      final stored =
-          _decode(await database.query('emergency_status', where: 'id = 1'));
-      if (stored.seenAt >= _latest.seenAt) _latest = stored;
+      final stored = _decode(
+        await database.query('emergency_status',
+            where: 'region = ?', whereArgs: [region.id]),
+        region,
+      );
+      final current = _latestFor(region);
+      if (stored.seenAt >= current.seenAt) {
+        _latestByRegion[region] = stored;
+      }
     } catch (error) {
       AppLogger.w('Cannot read emergency state; retaining the last observation',
           tag: 'Emergency', error: error);
     }
-    return _latest;
+    return _latestFor(region);
+  }
+
+  Future<Map<DtekRegion, EmergencyStatus>> readAll() async {
+    final result = <DtekRegion, EmergencyStatus>{};
+    for (final region in DtekRegion.values) {
+      result[region] = await read(region: region);
+    }
+    return Map.unmodifiable(result);
   }
 
   Future<EmergencyStatus> observe(EmergencyObservation observation,
       {int? now}) async {
+    final region = observation.region;
     EmergencyStatus result;
     try {
       final database = await _open();
       result = await database.transaction((transaction) async {
-        final rows =
-            await transaction.query('emergency_status', where: 'id = 1');
-        final stored = _decode(rows);
-        final previous = stored.seenAt >= _latest.seenAt ? stored : _latest;
+        final rows = await transaction.query('emergency_status',
+            where: 'region = ?', whereArgs: [region.id]);
+        final stored = _decode(rows, region);
+        final cached = _latestFor(region);
+        final previous = stored.seenAt >= cached.seenAt ? stored : cached;
         final next = previous.accept(
             observation, now ?? DateTime.now().millisecondsSinceEpoch);
         if (!identical(previous, next)) {
@@ -104,10 +163,11 @@ class EmergencyStatusService {
             values['notified_at'] = next.changedAt;
           }
           if (rows.isEmpty) {
-            await transaction.insert('emergency_status', {'id': 1, ...values});
+            await transaction
+                .insert('emergency_status', {'region': region.id, ...values});
           } else {
             await transaction.update('emergency_status', values,
-                where: 'id = 1');
+                where: 'region = ?', whereArgs: [region.id]);
           }
         }
         return next;
@@ -117,10 +177,12 @@ class EmergencyStatusService {
           'Cannot persist emergency state; retaining it for this session',
           tag: 'Emergency',
           error: error);
-      result = _latest.accept(
+      result = _latestFor(region).accept(
           observation, now ?? DateTime.now().millisecondsSinceEpoch);
     }
-    if (result.seenAt >= _latest.seenAt) _latest = result;
+    if (result.seenAt >= _latestFor(region).seenAt) {
+      _latestByRegion[region] = result;
+    }
     _changes.add(result);
     return result;
   }
@@ -128,12 +190,15 @@ class EmergencyStatusService {
   /// A short lease deduplicates isolates without holding a DB transaction while
   /// awaiting OS APIs. Failed displays release it; a crashed isolate expires it.
   Future<bool> deliverNotification(
-      EmergencyStatus status, Future<void> Function() show) async {
+      EmergencyStatus status, Future<void> Function() show,
+      {DtekRegion? region}) async {
+    final targetRegion = region ?? status.region;
     final database = await _open();
     final claimedUntil = DateTime.now().millisecondsSinceEpoch + 30000;
     final claimed = await database.transaction((transaction) async {
-      final rows = await transaction.query('emergency_status', where: 'id = 1');
-      final current = _decode(rows);
+      final rows = await transaction.query('emergency_status',
+          where: 'region = ?', whereArgs: [targetRegion.id]);
+      final current = _decode(rows, targetRegion);
       if (rows.isEmpty ||
           current.active != status.active ||
           current.changedAt != status.changedAt ||
@@ -145,13 +210,13 @@ class EmergencyStatusService {
       }
       await transaction.update('emergency_status',
           {'claim_version': status.changedAt, 'claim_until': claimedUntil},
-          where: 'id = 1');
+          where: 'region = ?', whereArgs: [targetRegion.id]);
       return true;
     });
     if (!claimed) return false;
     var displayed = false;
     try {
-      final current = await read();
+      final current = await read(region: targetRegion);
       if (current.changedAt != status.changedAt ||
           current.active != status.active) {
         return false;
@@ -159,7 +224,9 @@ class EmergencyStatusService {
       // UI may have rendered the same status after the claim was acquired.
       // Recheck its durable receipt before starting the external OS call.
       final receipts = await database.query('emergency_status',
-          columns: ['notified_at'], where: 'id = 1');
+          columns: ['notified_at'],
+          where: 'region = ?',
+          whereArgs: [targetRegion.id]);
       if (receipts.isEmpty ||
           status.changedAt <= (receipts.single['notified_at'] as int)) {
         return false;
@@ -173,21 +240,29 @@ class EmergencyStatusService {
       await database.rawUpdate(
           'UPDATE emergency_status SET '
           'notified_at = MAX(notified_at, ?), claim_version = 0, claim_until = 0 '
-          'WHERE id = 1 AND claim_version = ? AND claim_until = ?',
-          [displayed ? status.changedAt : 0, status.changedAt, claimedUntil]);
+          'WHERE region = ? AND claim_version = ? AND claim_until = ?',
+          [
+            displayed ? status.changedAt : 0,
+            targetRegion.id,
+            status.changedAt,
+            claimedUntil
+          ]);
     }
   }
 
   /// Acknowledges an emergency status that was already observed and displayed
   /// to the user (e.g. in active UI). Marks [notified_at] to prevent subsequent
   /// duplicate or delayed notifications for the same status transition.
-  Future<bool> acknowledge(EmergencyStatus status) async {
+  Future<bool> acknowledge(EmergencyStatus status,
+      {DtekRegion? region}) async {
     if (status.changedAt <= 0) return false;
+    final targetRegion = region ?? status.region;
     final database = await _open();
     return database.transaction((transaction) async {
-      final rows = await transaction.query('emergency_status', where: 'id = 1');
+      final rows = await transaction.query('emergency_status',
+          where: 'region = ?', whereArgs: [targetRegion.id]);
       if (rows.isEmpty) return false;
-      final current = _decode(rows);
+      final current = _decode(rows, targetRegion);
       final now = DateTime.now().millisecondsSinceEpoch;
       if (current.changedAt != status.changedAt ||
           current.active != status.active ||
@@ -203,7 +278,8 @@ class EmergencyStatusService {
       await transaction.update(
         'emergency_status',
         {'notified_at': status.changedAt},
-        where: 'id = 1',
+        where: 'region = ?',
+        whereArgs: [targetRegion.id],
       );
       return true;
     });

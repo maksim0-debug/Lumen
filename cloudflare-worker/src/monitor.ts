@@ -1,13 +1,20 @@
-import { acceptEmergency, EMERGENCY_MAX_AGE, EMERGENCY_TOPIC, readEmergencyObservation, retryDelay, type EmergencyState } from './emergency';
+import { acceptEmergency, EMERGENCY_MAX_AGE, readEmergencyObservation, retryDelay, type EmergencyObservation, type EmergencyState } from './emergency';
 import { formatScheduleNotification } from './diff';
-import { FcmMessageOptions, getServiceAccount, groupToTopic, sendFcmTopicNotification } from './fcm';
-import { ALL_GROUPS, calendarDate, nextCalendarDate, parseSnapshot, parseUpdateTime,
-  PayloadError, ScheduleDay, ScheduleSnapshot } from './schedule';
+import { FcmMessageOptions, getServiceAccount, groupToTopic, sendFcmTopicNotification, type SnapshotReference } from './fcm';
+import { getRegionConfig, isValidGroupId, isValidRegionId, parseRegionParam, type RegionId } from './region';
+import {
+  ALL_GROUPS, calendarDate, nextCalendarDate, parseSnapshotForRegion, parseUpdateTime,
+  PayloadError, ScheduleDay, ScheduleSnapshot,
+} from './schedule';
 import type { Env } from './index';
-import { compactSnapshot, JOURNAL_LIMIT, publicationKey, SNAPSHOT_TOPIC, validateCompactSnapshot, type CompactSnapshot } from './snapshot';
+import {
+  compactSnapshot, compactSnapshotV2, JOURNAL_LIMIT, publicationKey,
+  validateAnyCompactSnapshot, type AnyCompactSnapshot,
+} from './snapshot';
 
 export interface MonitoringReport {
   timestamp: string;
+  region?: RegionId;
   status: string;
   source: string;
   dryRun: boolean;
@@ -23,8 +30,19 @@ export interface MonitoringReport {
   scheduleStatus?: string;
   warnings?: string[];
 }
+export interface MonitorProcessInput {
+  html?: string;
+  snapshot?: ScheduleSnapshot;
+  emergency?: EmergencyObservation;
+  source: string;
+  dryRun: boolean;
+  observedAt?: number;
+  region?: RegionId;
+  warnings?: string[];
+}
 interface PendingMessage {
   options: FcmMessageOptions;
+  snapshotRef?: SnapshotReference;
   calendarDate: string;
   attempts: number;
   nextAttemptAt: number;
@@ -44,26 +62,37 @@ interface GroupState {
 }
 interface MonitorState {
   schemaVersion: 1;
+  region?: RegionId;
   groups: Record<string, GroupState>;
   snapshot?: { calendarDate: string; version: number; fingerprint: string };
   emergency?: EmergencyState;
   pendingEmergency?: PendingMessage;
-  publication?: CompactSnapshot;
+  publication?: AnyCompactSnapshot;
   pendingSnapshot?: PendingMessage;
   lastScheduleCheck?: number;
 }
 const STORAGE_KEY = 'monitor-v1';
 
-function report(source: string, dryRun: boolean): MonitoringReport {
-  return { timestamp: new Date().toISOString(), status: dryRun ? 'dry_run_success' : 'success', source,
-    dryRun, checkedGroups: 0, changesDetected: [], notificationsSent: [], notificationsPlanned: [],
-    suppressedFlaps: [], errors: [] };
+function report(source: string, dryRun: boolean, region: RegionId): MonitoringReport {
+  return {
+    timestamp: new Date().toISOString(),
+    ...(region !== 'krem' ? { region } : {}),
+    status: dryRun ? 'dry_run_success' : 'success',
+    source,
+    dryRun,
+    checkedGroups: 0,
+    changesDetected: [],
+    notificationsSent: [],
+    notificationsPlanned: [],
+    suppressedFlaps: [],
+    errors: [],
+  };
 }
 function keyFor(group: string, dayType: string): string {
   return `state_${dayType === 'tomorrow' ? 'tomorrow_' : ''}${group}`;
 }
 
-/** One global writer: serialize across network awaits as well as storage operations. */
+/** One writer per regional Durable Object: serialize across network awaits and storage writes. */
 export class ScheduleMonitor {
   private tail: Promise<void> = Promise.resolve();
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {}
@@ -74,30 +103,51 @@ export class ScheduleMonitor {
     return result;
   }
 
+  private async resolveStoredSnapshot(ref: SnapshotReference | undefined, fallback?: AnyCompactSnapshot): Promise<AnyCompactSnapshot | undefined> {
+    if (!ref) return fallback;
+    if (fallback && fallback.journalId === ref.journalId && fallback.sequence === ref.sequence) return fallback;
+    const loaded = await this.state.storage.get<AnyCompactSnapshot>(publicationKey(ref.sequence));
+    if (loaded && loaded.journalId === ref.journalId && loaded.sequence === ref.sequence) return loaded;
+    return undefined;
+  }
+
   async fetch(request: Request): Promise<Response> {
     // Readers use a consistent storage transaction, independent of FCM network
     // delivery. A slow group send cannot stall every client's recovery API.
     if (request.method === 'GET') return this.readPublications(new URL(request.url));
     return this.enqueue(async () => {
-      const input = await request.json() as { html: string; source: string; dryRun: boolean; observedAt?: number };
-      const result = report(input.source, input.dryRun);
+      const input = await request.json() as MonitorProcessInput;
+      const region: RegionId = isValidRegionId(input.region) ? input.region : 'krem';
+      const regionConfig = getRegionConfig(region);
+      const result = report(input.source, input.dryRun, region);
+      if (input.warnings?.length) result.warnings = [...input.warnings];
       try {
-        let snapshot: ScheduleSnapshot | undefined;
+        let snapshot: ScheduleSnapshot | undefined = input.snapshot;
         let scheduleError: unknown;
-        try { snapshot = parseSnapshot(input.html); } catch (error) { scheduleError = error; }
-        const stored = await this.load(snapshot);
+        if (!snapshot && typeof input.html === 'string') {
+          try { snapshot = parseSnapshotForRegion(input.html, region); } catch (error) { scheduleError = error; }
+        } else if (!snapshot && !input.emergency) {
+          scheduleError = new PayloadError('No schedule payload provided', 'no_data_extracted');
+        }
+        const stored = await this.load(region);
         let next = structuredClone(stored);
+        next.region = region;
+        const stagedPublications: AnyCompactSnapshot[] = [];
         if (snapshot) {
-          try { this.acceptSnapshot(next, stored, snapshot, result); }
-          catch (error) {
+          try {
+            const pub = this.acceptSnapshot(next, stored, snapshot, result, region);
+            if (pub) stagedPublications.push(pub);
+          } catch (error) {
             scheduleError = error;
             next = structuredClone(stored);
+            next.region = region;
             result.changesDetected = [];
             result.notificationsPlanned = [];
             result.errors = [];
           }
         }
-        const observation = readEmergencyObservation(input.html, input.observedAt);
+        const observation = input.emergency
+          ?? (typeof input.html === 'string' ? readEmergencyObservation(input.html, input.observedAt) : undefined);
         if (observation) {
           const emergency = acceptEmergency(stored.emergency, observation);
           // A retry of an already accepted observation is successful too. It
@@ -114,18 +164,35 @@ export class ScheduleMonitor {
               const label = `emergency_${emergency.active ? 'started' : 'cancelled'}`;
               result.changesDetected.push(label);
               result.notificationsPlanned.push(label);
-              next.pendingEmergency = { calendarDate: calendarDate(), attempts: 0,
-                nextAttemptAt: Date.now(), options: {
-                  topic: EMERGENCY_TOPIC, group: 'EMERGENCY', changeType: 'emergency_alert',
-                  title: emergency.active ? (emergency.isPossible ? 'Можливі екстрені відключення' : 'Екстрені відключення') : 'Екстрені відключення скасовано',
-                  body: emergency.active ? (emergency.isPossible ? 'ДТЕК повідомляє про можливі або локальні відключення. Перевірте повідомлення на сайті ДТЕК.' : 'ДТЕК повідомляє про екстрені відключення. Можливі відхилення від графіків.')
-                    : 'ДТЕК повідомляє про скасування екстрених відключень.',
-                  isEmergency: emergency.active, observedAt: emergency.observedAt,
+              const regionScope = region === 'kem' ? ' у Києві' : '';
+              const title = emergency.active
+                ? (emergency.isPossible ? `Можливі екстрені відключення${regionScope}` : `Екстрені відключення${regionScope}`)
+                : `Екстрені відключення скасовано${regionScope}`;
+              const body = emergency.active
+                ? (emergency.isPossible
+                    ? `ДТЕК повідомляє про можливі або локальні відключення${regionScope}. Перевірте повідомлення на сайті ДТЕК.`
+                    : `ДТЕК повідомляє про екстрені відключення${regionScope}. Можливі відхилення від графіків.`)
+                : `ДТЕК повідомляє про скасування екстрених відключень${regionScope}.`;
+              next.pendingEmergency = {
+                calendarDate: calendarDate(),
+                attempts: 0,
+                nextAttemptAt: Date.now(),
+                options: {
+                  topic: regionConfig.emergencyTopic,
+                  collapseKey: regionConfig.emergencyCollapseKey,
+                  region,
+                  group: 'EMERGENCY',
+                  changeType: 'emergency_alert',
+                  title,
+                  body,
+                  isEmergency: emergency.active,
+                  observedAt: emergency.observedAt,
                   isPossible: emergency.isPossible ?? false,
                   noticeText: emergency.noticeText,
                   expiresAt: emergency.observedAt + EMERGENCY_MAX_AGE,
-                  eventId: `emergency:${emergency.changedAt}:${emergency.active}`,
-                } };
+                  eventId: `${regionConfig.eventPrefix}emergency:${emergency.changedAt}:${emergency.active}`,
+                },
+              };
             }
           }
         }
@@ -134,15 +201,15 @@ export class ScheduleMonitor {
           const message = scheduleError instanceof Error ? scheduleError.message : String(scheduleError);
           if (result.emergencyProcessed) {
             result.status = input.dryRun ? 'dry_run_success' : 'emergency_only';
-            result.warnings = [message];
+            result.warnings = [...(result.warnings ?? []), message];
           } else {
             result.status = result.scheduleStatus;
             result.errors.push(message);
           }
         }
         if (!input.dryRun && (!scheduleError || result.emergencyProcessed)) {
-          await this.persist(next);
-          await this.deliver(next, result);
+          await this.persist(next, stagedPublications);
+          await this.deliver(next, result, region);
         }
       } catch (error) {
         result.status = error instanceof PayloadError ? error.status : 'storage_error';
@@ -152,7 +219,14 @@ export class ScheduleMonitor {
     });
   }
 
-  private acceptSnapshot(next: MonitorState, stored: MonitorState, snapshot: ScheduleSnapshot, result: MonitoringReport): void {
+  private acceptSnapshot(
+    next: MonitorState,
+    stored: MonitorState,
+    snapshot: ScheduleSnapshot,
+    result: MonitoringReport,
+    region: RegionId,
+  ): AnyCompactSnapshot | undefined {
+    const regionConfig = getRegionConfig(region);
     result.dtekUpdateStr = snapshot.updateStr;
     const initialized = Object.keys(stored.groups).length > 0 || stored.snapshot !== undefined;
     const today = snapshot.days[0].calendarDate;
@@ -170,45 +244,77 @@ export class ScheduleMonitor {
         stored.snapshot.fingerprint !== fingerprint) {
       throw new PayloadError('Different snapshots have the same DTEK update time', 'conflicting_version');
     }
-    for (const day of snapshot.days) this.acceptDay(next, day, snapshot, result, initialized);
+    const alertedGroups: string[] = [];
+    for (const day of snapshot.days) {
+      this.acceptDay(next, day, snapshot, result, initialized, region, alertedGroups);
+    }
     if (result.errors.length) throw new PayloadError(result.errors.join('; '), 'conflicting_version');
     if (!snapshot.days.some(day => day.dayType === 'tomorrow')) {
-      for (const group of ALL_GROUPS) delete next.groups[keyFor(group, 'tomorrow')];
+      for (const key of Object.keys(next.groups)) {
+        if (key.startsWith('state_tomorrow_')) delete next.groups[key];
+      }
     }
     next.snapshot = { calendarDate: today, version: snapshot.updateAt, fingerprint };
     next.lastScheduleCheck = Date.now();
     if (!stored.publication || stored.snapshot?.calendarDate !== today ||
         stored.snapshot.version !== snapshot.updateAt || stored.snapshot.fingerprint !== fingerprint) {
-      const publication = compactSnapshot(snapshot, stored.publication?.journalId ?? crypto.randomUUID(),
-        (stored.publication?.sequence ?? 0) + 1);
-      for (const group of Object.values(next.groups)) {
-        const options = group.pending?.options;
-        if (options?.sourceVersion === publication.sourceVersion) {
-          publication.alerts |= 1 << (ALL_GROUPS.indexOf(options.group) * 2 + (options.dayType === 'tomorrow' ? 1 : 0));
+      const journalId = stored.publication?.journalId ?? crypto.randomUUID();
+      const sequence = (stored.publication?.sequence ?? 0) + 1;
+      const publication: AnyCompactSnapshot = region === 'kem'
+        ? compactSnapshotV2(snapshot, region, journalId, sequence, alertedGroups)
+        : compactSnapshot(snapshot, journalId, sequence);
+      if (publication.v === 1) {
+        for (const group of Object.values(next.groups)) {
+          const options = group.pending?.options;
+          if (options?.sourceVersion === publication.sourceVersion) {
+            publication.alerts |= 1 << (ALL_GROUPS.indexOf(options.group) * 2 + (options.dayType === 'tomorrow' ? 1 : 0));
+          }
         }
       }
+      const snapshotRef: SnapshotReference = { journalId: publication.journalId, sequence: publication.sequence };
       next.publication = publication;
-      next.pendingSnapshot = { calendarDate: today, attempts: 0, nextAttemptAt: Date.now(), options: {
-        topic: SNAPSHOT_TOPIC, group: 'ALL', changeType: 'schedule_snapshot', title: '', body: '',
-        snapshot: publication, eventId: `${publication.journalId}:${publication.sequence}`,
-      } };
-      for (const group of Object.values(next.groups)) {
-        const options = group.pending?.options;
-        if (options && options.sourceVersion === publication.sourceVersion && !options.snapshot) {
-          options.snapshot = publication;
+      next.pendingSnapshot = {
+        calendarDate: today,
+        attempts: 0,
+        nextAttemptAt: Date.now(),
+        snapshotRef,
+        options: {
+          topic: regionConfig.snapshotTopic,
+          collapseKey: regionConfig.snapshotCollapseKey,
+          region,
+          group: 'ALL',
+          changeType: 'schedule_snapshot',
+          title: '',
+          body: '',
+          snapshotRef,
+          eventId: `${regionConfig.eventPrefix}${publication.journalId}:${publication.sequence}`,
+        },
+      };
+      // Store only a journal reference on pending per-group messages to avoid O(N^2) DO state amplification.
+      if (regionConfig.legacyGroupFanout) {
+        for (const group of Object.values(next.groups)) {
+          const pending = group.pending;
+          if (pending && pending.options.sourceVersion === publication.sourceVersion && !pending.snapshotRef) {
+            pending.snapshotRef = snapshotRef;
+          }
         }
       }
+      return publication;
     }
+    return undefined;
   }
 
   private async readPublications(url: URL): Promise<Response> {
+    const requestedRegion = parseRegionParam(url.searchParams.get('region'));
+    const headers = { 'Cache-Control': 'no-store' };
+    if (!requestedRegion) return Response.json({ error: 'Invalid region' }, { status: 400, headers });
     return this.state.storage.transaction(async storage => {
       const stored = await storage.get<MonitorState>(STORAGE_KEY);
       const latest = stored?.publication;
-      if (latest) validateCompactSnapshot(latest);
-      const headers = { 'Cache-Control': 'no-store' };
+      if (latest) validateAnyCompactSnapshot(latest);
       if (url.pathname === '/api/v1/snapshot') {
         return Response.json({
+          ...(requestedRegion !== 'krem' ? { region: requestedRegion } : {}),
           snapshot: latest ?? null,
           lastCheckedAt: stored?.lastScheduleCheck ?? null,
           emergency: stored?.emergency ?? null,
@@ -226,30 +332,42 @@ export class ScheduleMonitor {
         (url.searchParams.has('journalId') && url.searchParams.get('journalId') !== latest?.journalId);
       const gap = reset || (after !== 0 && after < oldest - 1) || (after === 0 && oldest > 1);
       const start = reset ? oldest : Math.max(oldest, after + 1);
-      const entries = latest ? await storage.list<CompactSnapshot>({
+      const entries = latest ? await storage.list<AnyCompactSnapshot>({
         prefix: 'publication:', start: publicationKey(start), limit: limit + 1,
-      }) : new Map<string, CompactSnapshot>();
+      }) : new Map<string, AnyCompactSnapshot>();
       const publications = [...entries.values()].slice(0, limit);
-      return Response.json({ journalId: latest?.journalId ?? null, publications, gap, reset,
-        oldestSequence: latest ? oldest : 0, latestSequence: latest?.sequence ?? 0,
-        nextAfter: publications.at(-1)?.sequence ?? (reset ? 0 : after), hasMore: entries.size > limit,
+      return Response.json({
+        ...(requestedRegion !== 'krem' ? { region: requestedRegion } : {}),
+        journalId: latest?.journalId ?? null,
+        publications,
+        gap,
+        reset,
+        oldestSequence: latest ? oldest : 0,
+        latestSequence: latest?.sequence ?? 0,
+        nextAfter: publications.at(-1)?.sequence ?? (reset ? 0 : after),
+        hasMore: entries.size > limit,
       }, { headers });
     });
   }
 
-  private async load(_snapshot?: ScheduleSnapshot): Promise<MonitorState> {
+  private async load(region: RegionId): Promise<MonitorState> {
     const stored = await this.state.storage.get<MonitorState>(STORAGE_KEY);
     if (stored) {
       if (stored.schemaVersion !== 1 || !stored.groups || typeof stored.groups !== 'object') {
         throw new Error('Unsupported or corrupt monitor state');
       }
-      if (stored.publication) validateCompactSnapshot(stored.publication);
+      const effectiveRegion: RegionId = isValidRegionId(stored.region) ? stored.region : region;
+      if (stored.publication) validateAnyCompactSnapshot(stored.publication);
       if (stored.snapshot && (!Number.isSafeInteger(stored.snapshot.version) || stored.snapshot.version < 0 ||
           !/^\d{4}-\d{2}-\d{2}$/.test(stored.snapshot.calendarDate) || typeof stored.snapshot.fingerprint !== 'string')) {
         throw new Error('Corrupt snapshot metadata');
       }
       for (const [key, group] of Object.entries(stored.groups)) {
-        if (!ALL_GROUPS.some(g => key === keyFor(g, 'today') || key === keyFor(g, 'tomorrow')) ||
+        const bareGroup = key.replace(/^state_(tomorrow_)?/, '');
+        const keyValid = key.startsWith('state_') && (effectiveRegion === 'kem'
+          ? isValidGroupId(bareGroup)
+          : ALL_GROUPS.some(g => key === keyFor(g, 'today') || key === keyFor(g, 'tomorrow')));
+        if (!keyValid ||
             !group || !/^\d+$/.test(group.dateKey) || !/^\d{4}-\d{2}-\d{2}$/.test(group.calendarDate) ||
             !/^[0-4]{24}$/.test(group.todayHash) || !Number.isSafeInteger(group.version) || group.version < 0 ||
             !Number.isFinite(group.outageMinutes) || group.outageMinutes < 0 || group.outageMinutes > 1440 ||
@@ -260,7 +378,7 @@ export class ScheduleMonitor {
             !Number.isFinite(group.pending.nextAttemptAt) || !group.pending.options ||
             !['today', 'tomorrow'].includes(group.pending.options.dayType ?? '') ||
             group.pending.calendarDate !== group.calendarDate || group.pending.options.scheduleHash !== group.todayHash ||
-            group.pending.options.group !== key.replace(/^state_(tomorrow_)?/, '') ||
+            group.pending.options.group !== bareGroup ||
             typeof group.pending.options.eventId !== 'string')) throw new Error('Corrupt notification outbox');
       }
       const emergency = stored.emergency;
@@ -274,8 +392,9 @@ export class ScheduleMonitor {
         throw new Error('Corrupt emergency state');
       }
       const pending = stored.pendingEmergency;
+      const expectedEmergencyTopic = getRegionConfig(effectiveRegion).emergencyTopic;
       if (pending && (!emergency || pending.options?.changeType !== 'emergency_alert' ||
-          pending.options.topic !== EMERGENCY_TOPIC || typeof pending.options.isEmergency !== 'boolean' ||
+          pending.options.topic !== expectedEmergencyTopic || typeof pending.options.isEmergency !== 'boolean' ||
           !Number.isSafeInteger(pending.options.observedAt) || !Number.isSafeInteger(pending.options.expiresAt) ||
           pending.options.observedAt! <= 0 || pending.options.expiresAt! <= pending.options.observedAt! ||
           pending.options.expiresAt! - pending.options.observedAt! > EMERGENCY_MAX_AGE ||
@@ -288,8 +407,8 @@ export class ScheduleMonitor {
       return stored;
     }
     const groups: Record<string, GroupState> = {};
-    {
-      // Import KV once; never write it again, eliminating competing KV writers.
+    if (getRegionConfig(region).legacyKvImport) {
+      // Import KV once for KREM; never write it again, eliminating competing KV writers.
       await Promise.all(['today', 'tomorrow'].flatMap(dayType => ALL_GROUPS.map(async group => {
         const key = keyFor(group, dayType);
         const raw = await this.env.SCHEDULE_KV.get(key);
@@ -309,10 +428,19 @@ export class ScheduleMonitor {
           dtekUpdateStr: update, source: 'legacy_kv', updatedAt: String(legacy.updatedAt ?? '') };
       })));
     }
-    return { schemaVersion: 1, groups };
+    return { schemaVersion: 1, region, groups };
   }
 
-  private acceptDay(stored: MonitorState, day: ScheduleDay, snapshot: ScheduleSnapshot, result: MonitoringReport, initialized: boolean): void {
+  private acceptDay(
+    stored: MonitorState,
+    day: ScheduleDay,
+    snapshot: ScheduleSnapshot,
+    result: MonitoringReport,
+    initialized: boolean,
+    region: RegionId,
+    alertedGroups: string[],
+  ): void {
+    const regionConfig = getRegionConfig(region);
     for (const schedule of day.groups) {
       const { group, hash, outageMinutes } = schedule;
       const key = keyFor(group, day.dayType);
@@ -342,32 +470,39 @@ export class ScheduleMonitor {
         const published = !sameDay;
         const label = `${group} (${day.dayType}${published ? ' published' : ''})`;
         result.changesDetected.push(label);
-        result.notificationsPlanned.push(label);
-        const formatted = formatScheduleNotification({
-          group,
-          dayType: day.dayType,
-          currentHash: hash,
-          previousHash: published ? undefined : previous?.todayHash,
-          published,
-          recoveryFallback: !published && Boolean(previous?.pending || previous?.deliveryFailed),
-        });
-        const options: FcmMessageOptions = {
-          topic: groupToTopic(group, day.dayType), group, dayType: day.dayType,
-          title: formatted.title,
-          body: formatted.body,
-          changeType: published ? 'tomorrow_published' : day.dayType === 'tomorrow' ? 'tomorrow_schedule_updated' : 'schedule_updated',
-          scheduleHash: hash, outageMinutes,
-          eventId: `${group}:${day.calendarDate}:${snapshot.updateAt}:${hash}`,
-          targetDate: day.calendarDate,
-          sourceVersion: snapshot.updateAt,
-        };
-        next.pending = { options, calendarDate: day.calendarDate, attempts: 0, nextAttemptAt: Date.now() };
+        alertedGroups.push(group);
+        if (regionConfig.legacyGroupFanout) {
+          result.notificationsPlanned.push(label);
+          const formatted = formatScheduleNotification({
+            group,
+            dayType: day.dayType,
+            currentHash: hash,
+            previousHash: published ? undefined : previous?.todayHash,
+            published,
+            recoveryFallback: !published && Boolean(previous?.pending || previous?.deliveryFailed),
+          });
+          const options: FcmMessageOptions = {
+            topic: groupToTopic(group, day.dayType, false, region),
+            region,
+            group,
+            dayType: day.dayType,
+            title: formatted.title,
+            body: formatted.body,
+            changeType: published ? 'tomorrow_published' : day.dayType === 'tomorrow' ? 'tomorrow_schedule_updated' : 'schedule_updated',
+            scheduleHash: hash,
+            outageMinutes,
+            eventId: `${regionConfig.eventPrefix}${group}:${day.calendarDate}:${snapshot.updateAt}:${hash}`,
+            targetDate: day.calendarDate,
+            sourceVersion: snapshot.updateAt,
+          };
+          next.pending = { options, calendarDate: day.calendarDate, attempts: 0, nextAttemptAt: Date.now() };
+        }
       }
       stored.groups[key] = next;
     }
   }
 
-  private async persist(stored: MonitorState): Promise<void> {
+  private async persist(stored: MonitorState, stagedPublications: AnyCompactSnapshot[] = []): Promise<void> {
     const pending = [
       ...(stored.pendingSnapshot ? [stored.pendingSnapshot.nextAttemptAt] : []),
       ...Object.values(stored.groups).flatMap(g => g.pending ? [g.pending.nextAttemptAt] : []),
@@ -376,7 +511,14 @@ export class ScheduleMonitor {
     ];
     await this.state.storage.transaction(async transaction => {
       await transaction.put(STORAGE_KEY, stored);
-      if (stored.publication) {
+      for (const publication of stagedPublications) {
+        const key = publicationKey(publication.sequence);
+        if (!await transaction.get(key)) await transaction.put(key, publication);
+        if (publication.sequence > JOURNAL_LIMIT) {
+          await transaction.delete(publicationKey(publication.sequence - JOURNAL_LIMIT));
+        }
+      }
+      if (stored.publication && stagedPublications.length === 0) {
         const key = publicationKey(stored.publication.sequence);
         if (!await transaction.get(key)) await transaction.put(key, stored.publication);
         if (stored.publication.sequence > JOURNAL_LIMIT) {
@@ -388,13 +530,25 @@ export class ScheduleMonitor {
     });
   }
 
-  private async deliverSnapshot(stored: MonitorState, result: MonitoringReport): Promise<void> {
+  private async deliverSnapshot(stored: MonitorState, result: MonitoringReport, region: RegionId): Promise<void> {
     const account = getServiceAccount(this.env.FIREBASE_SERVICE_ACCOUNT);
     if (stored.pendingSnapshot && stored.pendingSnapshot.nextAttemptAt <= Date.now()) {
       const message = stored.pendingSnapshot;
-      const outcome = account ? await sendFcmTopicNotification(account, message.options)
+      const snapshot = region === 'kem'
+        ? undefined
+        : await this.resolveStoredSnapshot(message.snapshotRef, stored.publication);
+      const sendOptions: FcmMessageOptions = {
+        ...message.options,
+        region,
+        ...(message.snapshotRef ? { snapshotRef: message.snapshotRef } : {}),
+        ...(snapshot ? { snapshot } : {}),
+      };
+      const outcome = account ? await sendFcmTopicNotification(account, sendOptions)
         : { success: false, error: 'FIREBASE_SERVICE_ACCOUNT is missing or invalid' };
       if (outcome.success || outcome.retryable === false) {
+        if (outcome.success && region === 'kem') {
+          result.notificationsSent.push(`SNAPSHOT -> ${message.options.topic} (${outcome.messageId})`);
+        }
         delete stored.pendingSnapshot;
         if (!outcome.success) {
           result.errors.push(`snapshot: ${outcome.error}`);
@@ -407,10 +561,10 @@ export class ScheduleMonitor {
     }
   }
 
-  private async deliver(stored: MonitorState, result: MonitoringReport): Promise<void> {
+  private async deliver(stored: MonitorState, result: MonitoringReport, region: RegionId): Promise<void> {
     const account = getServiceAccount(this.env.FIREBASE_SERVICE_ACCOUNT);
     // Synchronization must not add a network timeout before urgent alerts.
-    const snapshotDelivery = this.deliverSnapshot(stored, result);
+    const snapshotDelivery = this.deliverSnapshot(stored, result, region);
     if (stored.pendingEmergency && (stored.pendingEmergency.options.expiresAt! <= Date.now() ||
         stored.pendingEmergency.options.isEmergency !== stored.emergency?.active ||
         (stored.pendingEmergency.options.isPossible ?? false) !== (stored.emergency?.isPossible ?? false) ||
@@ -434,36 +588,44 @@ export class ScheduleMonitor {
         }
       }
     }
-    const pending = Object.entries(stored.groups).filter(([, g]) => g.pending);
-    for (let start = 0; start < pending.length; start += 4) {
-      await Promise.all(pending.slice(start, start + 4).map(async ([, group]) => {
-        const message = group.pending!;
-        const today = calendarDate();
-        const expected = message.options.dayType === 'tomorrow' ? nextCalendarDate(today) : today;
-        if (message.calendarDate !== expected) { delete group.pending; return; }
-        if (message.nextAttemptAt > Date.now()) return;
-        const outcome = account ? await sendFcmTopicNotification(account, message.options)
-          : { success: false, error: 'FIREBASE_SERVICE_ACCOUNT is missing or invalid' };
-        if ('deliveredModes' in outcome && outcome.deliveredModes) {
-          message.options.deliveredModes = outcome.deliveredModes;
-        }
-        if (outcome.success) {
-          result.notificationsSent.push(`${message.options.group} -> ${message.options.topic} (${outcome.messageId})`);
-          group.lastNotifiedAt = new Date().toISOString();
-          delete group.deliveryFailed;
-          delete group.pending;
-        } else {
-          result.errors.push(`${message.options.group}: ${outcome.error}`);
-          if (outcome.retryable === false) {
-            delete group.pending;
-            group.deliveryFailed = true;
-            result.status = 'delivery_failed';
-          } else {
-            message.attempts++;
-            message.nextAttemptAt = Date.now() + retryDelay(message.attempts);
+    if (getRegionConfig(region).legacyGroupFanout) {
+      const pending = Object.entries(stored.groups).filter(([, g]) => g.pending);
+      for (let start = 0; start < pending.length; start += 4) {
+        await Promise.all(pending.slice(start, start + 4).map(async ([, group]) => {
+          const message = group.pending!;
+          const today = calendarDate();
+          const expected = message.options.dayType === 'tomorrow' ? nextCalendarDate(today) : today;
+          if (message.calendarDate !== expected) { delete group.pending; return; }
+          if (message.nextAttemptAt > Date.now()) return;
+          const snapshot = await this.resolveStoredSnapshot(message.snapshotRef, stored.publication);
+          const sendOptions: FcmMessageOptions = {
+            ...message.options,
+            region,
+            ...(snapshot ? { snapshot } : {}),
+          };
+          const outcome = account ? await sendFcmTopicNotification(account, sendOptions)
+            : { success: false, error: 'FIREBASE_SERVICE_ACCOUNT is missing or invalid' };
+          if ('deliveredModes' in outcome && outcome.deliveredModes) {
+            message.options.deliveredModes = outcome.deliveredModes;
           }
-        }
-      }));
+          if (outcome.success) {
+            result.notificationsSent.push(`${message.options.group} -> ${message.options.topic} (${outcome.messageId})`);
+            group.lastNotifiedAt = new Date().toISOString();
+            delete group.deliveryFailed;
+            delete group.pending;
+          } else {
+            result.errors.push(`${message.options.group}: ${outcome.error}`);
+            if (outcome.retryable === false) {
+              delete group.pending;
+              group.deliveryFailed = true;
+              result.status = 'delivery_failed';
+            } else {
+              message.attempts++;
+              message.nextAttemptAt = Date.now() + retryDelay(message.attempts);
+            }
+          }
+        }));
+      }
     }
     await snapshotDelivery;
     await this.persist(stored);
@@ -472,8 +634,10 @@ export class ScheduleMonitor {
 
   async alarm(): Promise<void> {
     await this.enqueue(async () => {
-      const stored = await this.load();
-      await this.deliver(stored, report('retry_alarm', false));
+      const existing = await this.state.storage.get<MonitorState>(STORAGE_KEY);
+      const region: RegionId = isValidRegionId(existing?.region) ? existing.region : 'krem';
+      const stored = await this.load(region);
+      await this.deliver(stored, report('retry_alarm', false, region), region);
     });
   }
 }
