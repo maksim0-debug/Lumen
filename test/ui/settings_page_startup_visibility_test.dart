@@ -17,8 +17,8 @@ void main() {
     AppInfoService.setMockPackageInfo(PackageInfo(
       appName: 'Lumen',
       packageName: 'lumen',
-      version: '1.4.0',
-      buildNumber: '15',
+      version: '1.7.0',
+      buildNumber: '21',
     ));
     binding.defaultBinaryMessenger.setMockMethodCallHandler(
         WindowsStartupService.channel, (_) async => 'disabled');

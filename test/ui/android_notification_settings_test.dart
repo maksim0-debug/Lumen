@@ -26,8 +26,8 @@ void main() {
       PackageInfo(
         appName: 'Lumen',
         packageName: 'lumen',
-        version: '1.5.0',
-        buildNumber: '15',
+        version: '1.7.0',
+        buildNumber: '21',
         buildSignature: '',
       ),
     );
