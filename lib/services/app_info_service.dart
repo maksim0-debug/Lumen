@@ -51,7 +51,7 @@ class AppInfoService {
     }
   }
 
-  /// Returns the formatted application version string (e.g. "1.7.0+21" or "1.7.0").
+  /// Returns the formatted application version string (e.g. "1.7.1+22" or "1.7.1").
   static Future<String> getAppVersion() async {
     final info = await getPackageInfo();
     final ver = info.version;
