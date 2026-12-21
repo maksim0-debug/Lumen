@@ -35,6 +35,209 @@ class DtekHouseParser {
   static final RegExp _prefixStripPattern = RegExp(
       r'^(?:м\.|с\.|смт\.?|с-ще|сел\.|вул\.|пров\.|просп\.|пр-т|бульв\.|б-р|пл\.|наб\.|шосе|туп\.|узвіз|ж/м|с/т|ст\.|масив)\s*',
       caseSensitive: false);
+  static const String _cyr = r'а-яіїєґ';
+  static final RegExp _whitespacePattern = RegExp(r'\s+');
+  static final RegExp _naturalSplitPattern = RegExp(r'\d+|\D+');
+  static final RegExp _settlementDotSpacingPattern = RegExp(
+      r'^(м|с|смт|сел|хут|х|ст)\.\s*',
+      caseSensitive: false);
+  static final RegExp _standardSettlementPrefixPattern = RegExp(
+      r'^(?:м\.|с\.|смт\.?|с-ще|сел\.|хут\.|х\.|ст\.)\s*\S',
+      caseSensitive: false);
+  static final RegExp _adminCityPattern = RegExp(
+      '(?:^|[^$_cyr])(?:тг|тт|отг|с/р)(?:\$|[^$_cyr])'
+      '|(?:^|[^$_cyr])(?:громад(?:а|и|і|у|ою|ам|ами|ах)?|територіальн[$_cyr]*|сільськ[$_cyr]*\\s+рад[$_cyr]*)(?:\$|[^$_cyr])',
+      caseSensitive: false);
+  static final RegExp _colonTechCodePattern = RegExp(r'^:\S+');
+  static final RegExp _leadingZeroCodePattern = RegExp(r'^0\d+$');
+
+  /// Major Kyiv Oblast cities and urban settlements (~15k+ population,
+  /// ordered descending by official Derzhstat 2022 figures / verified data).
+  static const List<String> majorKyivOblastCitiesByPopulation = [
+    'м. Біла Церква',
+    'м. Бровари',
+    'м. Ірпінь',
+    'м. Бориспіль',
+    'м. Фастів',
+    'м. Вишневе',
+    'м. Буча',
+    'м. Васильків',
+    'м. Боярка',
+    'м. Обухів',
+    'м. Вишгород',
+    'м. Переяслав',
+    'с. Софіївська Борщагівка',
+    'м. Славутич',
+    'м. Яготин',
+    'с-ще Коцюбинське',
+    'с-ще Гостомель',
+    'м. Березань',
+    'м. Богуслав',
+    'м. Сквира',
+    'м. Українка',
+  ];
+
+  static final Map<String, int> _majorCityRank = {
+    for (var i = 0; i < majorKyivOblastCitiesByPopulation.length; i++)
+      _normalizeSearchText(majorKyivOblastCitiesByPopulation[i]): i,
+  };
+
+  static const String _ukrainianAlphabet =
+      'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
+  static final Map<int, int> _ukrainianOrder = {
+    for (var i = 0; i < _ukrainianAlphabet.length; i++)
+      _ukrainianAlphabet.codeUnitAt(i): i,
+  };
+
+  /// Returns `true` when [street] is a synthetic DTEK placeholder rather than
+  /// a real street name (e.g. `""`, `"."`, `"Без вулиці"`, `"вул. Невизначена"`).
+  static bool isPlaceholderStreet(String street) =>
+      isPlaceholderStreetName(street);
+
+  /// Returns `true` when [streets] is empty or contains only placeholders.
+  static bool hasOnlyPlaceholderStreets(Iterable<String> streets) =>
+      streets.every(isPlaceholderStreet);
+
+  /// Returns `true` when [city] refers to Kyiv city itself (`"м. Київ"`, `"Київ"`).
+  static bool isKyivCityEntry(String city) {
+    final normalized = _normalizeSearchText(city);
+    if (normalized == 'київ') return true;
+    if (!normalized.startsWith('м.')) return false;
+    return normalized.substring(2).trim() == 'київ';
+  }
+
+  /// Returns `true` for virtual/administrative buckets (`* ТГ`, `тг *`,
+  /// `сільська рада`, `с/р`) or entries lacking a standard settlement prefix.
+  static bool isAdministrativeOrNonStandardCity(String city) {
+    return _isAdministrativeNormalized(_normalizeSearchText(city));
+  }
+
+  static bool _isAdministrativeNormalized(String normalized) {
+    return _adminCityPattern.hasMatch(normalized) ||
+        !_standardSettlementPrefixPattern.hasMatch(normalized);
+  }
+
+  static String _normalizeMajorCityKey(String normalized) {
+    return normalized.replaceFirstMapped(
+      _settlementDotSpacingPattern,
+      (m) => '${m.group(1)}. ',
+    );
+  }
+
+  static int? _majorCityRankForNormalized(String normalized) {
+    return _majorCityRank[normalized] ??
+        _majorCityRank[_normalizeMajorCityKey(normalized)];
+  }
+
+  /// Assigns a deterministic display tier for a Kyiv Oblast catalog entry:
+  /// - `0`: Major city (`>= ~15k` pop), ordered by population descending.
+  /// - `1`: Standard settlement with at least one real street.
+  /// - `2`: Standard settlement containing only placeholder streets.
+  /// - `3`: Virtual/administrative or non-standard entry with real street(s).
+  /// - `4`: Virtual/administrative or non-standard entry with only placeholders.
+  static int citySortTier(String city, List<String> streets) {
+    final normalized = _normalizeSearchText(city);
+    return _citySortTierNormalized(normalized, streets);
+  }
+
+  static int _citySortTierNormalized(String normalized, List<String> streets) {
+    if (_majorCityRankForNormalized(normalized) != null) return 0;
+    final isAdmin = _isAdministrativeNormalized(normalized);
+    final onlyPlaceholders = hasOnlyPlaceholderStreets(streets);
+    if (!isAdmin && !onlyPlaceholders) return 1;
+    if (!isAdmin && onlyPlaceholders) return 2;
+    if (isAdmin && !onlyPlaceholders) return 3;
+    return 4;
+  }
+
+  /// Sorts Kyiv Oblast settlements by [citySortTier] (major cities first by
+  /// population descending, regular settlements alphabetically, TG/admin last).
+  static List<String> sortOblastCities(Map<String, List<String>> catalog) {
+    // Precompute normalization, tier, and major rank once (O(N)) rather than
+    // repeating RegExp normalization O(N log N) times inside the comparator.
+    final keyed = catalog.entries.map((entry) {
+      final normalized = _normalizeSearchText(entry.key);
+      final majorRank = _majorCityRankForNormalized(normalized);
+      final tier = majorRank != null
+          ? 0
+          : _citySortTierNormalized(normalized, entry.value);
+      return (
+        key: entry.key,
+        normalized: normalized,
+        tier: tier,
+        majorRank: majorRank ?? -1,
+      );
+    }).toList();
+
+    keyed.sort((a, b) {
+      final tierCmp = a.tier.compareTo(b.tier);
+      if (tierCmp != 0) return tierCmp;
+      if (a.tier == 0) {
+        final rankCmp = a.majorRank.compareTo(b.majorRank);
+        if (rankCmp != 0) return rankCmp;
+        return a.key.compareTo(b.key);
+      }
+      return _compareUkrainianNormalized(a.normalized, b.normalized, a.key, b.key);
+    });
+    return keyed.map((e) => e.key).toList(growable: false);
+  }
+
+  /// Stably moves placeholder streets to the end while keeping real streets first.
+  static List<String> sortStreetsWithPlaceholdersLast(
+    Iterable<String> streets,
+  ) {
+    final real = <String>[];
+    final placeholders = <String>[];
+    for (final street in streets) {
+      if (isPlaceholderStreet(street)) {
+        placeholders.add(street);
+      } else {
+        real.add(street);
+      }
+    }
+    real.addAll(placeholders);
+    return real;
+  }
+
+  /// Returns `true` for raw DTEK substation/feeder/object codes such as
+  /// `:0082`, `:0040`, or zero-padded identifiers like `0112`, `0007`, `0414`.
+  static bool isTechnicalHouseCode(String house) {
+    final trimmed = house.trim();
+    if (trimmed.isEmpty) return false;
+    return _colonTechCodePattern.hasMatch(trimmed) ||
+        _leadingZeroCodePattern.hasMatch(trimmed);
+  }
+
+  /// Formats a DTEK house or technical object key for user-facing lists.
+  static String formatHouseDisplayLabel(String house) {
+    final trimmed = house.trim();
+    if (isPlaceholderHouseValue(trimmed)) return 'Без номера будинку';
+    if (isTechnicalHouseCode(trimmed)) return trimmed;
+    return 'Буд. $trimmed';
+  }
+
+  static int _compareUkrainianNormalized(
+    String na,
+    String nb,
+    String rawA,
+    String rawB,
+  ) {
+    final minLen = na.length < nb.length ? na.length : nb.length;
+    for (var i = 0; i < minLen; i++) {
+      final ca = na.codeUnitAt(i);
+      final cb = nb.codeUnitAt(i);
+      if (ca == cb) continue;
+      final oa = _ukrainianOrder[ca];
+      final ob = _ukrainianOrder[cb];
+      if (oa != null && ob != null) return oa.compareTo(ob);
+      if (oa != null) return 1;
+      if (ob != null) return -1;
+      return ca.compareTo(cb);
+    }
+    final lenCmp = na.length.compareTo(nb.length);
+    if (lenCmp != 0) return lenCmp;
+    return rawA.compareTo(rawB);
+  }
 
   /// Extracts the `<meta name="csrf-token" content="...">` token from DTEK HTML.
   static String? extractCsrfToken(String html) {
@@ -310,6 +513,10 @@ class DtekHouseParser {
       throw const FormatException('DTEK getHomeNum returned result != true');
     }
     final data = response['data'];
+    // DTEK's PHP backend encodes empty house collections as `[]`.
+    if (data is List && data.isEmpty) {
+      return const {};
+    }
     if (data is! Map) {
       throw const FormatException('DTEK getHomeNum response missing data map');
     }
@@ -370,7 +577,7 @@ class DtekHouseParser {
       );
     }
 
-    return parsed;
+    return Map.unmodifiable(parsed);
   }
 
   /// Looks up a house in a parsed `getHomeNum` map with exact match first,
@@ -395,6 +602,10 @@ class DtekHouseParser {
     return null;
   }
 
+  /// Normalizes a house number or search query by stripping whitespace,
+  /// lowercasing, and mapping Latin homoglyphs (`A`, `B`, `C`, ...) to Cyrillic.
+  static String normalizeHouseQuery(String value) => _normalizeHouseKey(value);
+
   static String _normalizeHouseKey(String value) {
     // Normalize Latin homoglyphs to Cyrillic so user typing "10A" finds "10А".
     const replacements = {
@@ -411,7 +622,7 @@ class DtekHouseParser {
       't': 'т',
       'x': 'х',
     };
-    final lower = value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+    final lower = value.trim().toLowerCase().replaceAll(_whitespacePattern, '');
     final buffer = StringBuffer();
     for (var i = 0; i < lower.length; i++) {
       final ch = lower[i];
@@ -443,7 +654,7 @@ class DtekHouseParser {
   }
 
   static List<String> _splitNatural(String value) {
-    return RegExp(r'\d+|\D+')
+    return _naturalSplitPattern
         .allMatches(value.trim())
         .map((m) => m.group(0)!)
         .toList();
@@ -456,6 +667,7 @@ class DtekHouseParser {
     String query, {
     int limit = 60,
   }) {
+    if (limit <= 0) return const [];
     final cleanQuery = _normalizeSearchText(query);
     if (cleanQuery.isEmpty) {
       return items.take(limit).toList();
@@ -504,7 +716,7 @@ class DtekHouseParser {
         .replaceAll('’', "'")
         .replaceAll('`', "'")
         .replaceAll('ʼ', "'")
-        .replaceAll(RegExp(r'\s+'), ' ');
+        .replaceAll(_whitespacePattern, ' ');
   }
 
   static bool _isTruthy(Object? value) {

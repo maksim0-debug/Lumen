@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/address_models.dart';
 import '../../models/dtek_region.dart';
+import '../../services/dtek_house_parser.dart';
 import '../../services/parser_service.dart';
 import '../../services/schedule_clock.dart';
 import '../../utils/app_formatters.dart';
@@ -194,8 +195,11 @@ class AddressManagerSheet extends ConsumerWidget {
   ) async {
     final defaults = await notifier.resolveAddAddressCityDefaults();
     if (!context.mounted) return;
+    final oblastRecentCount = defaults.recentCities
+        .where((city) => !DtekHouseParser.isKyivCityEntry(city))
+        .length;
     final recentLabel = defaults.hasSavedCities
-        ? (defaults.recentCities.length == 1 ? 'Ваше місто' : 'Ваші міста')
+        ? (oblastRecentCount <= 1 ? 'Ваше місто' : 'Ваші міста')
         : 'Нещодавно обране';
     final initialRegion = state.activeAddress?.region ?? defaults.initialRegion ?? DtekRegion.krem;
     final result = await AddAddressDialog.show(

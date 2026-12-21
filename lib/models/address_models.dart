@@ -6,6 +6,31 @@ import '../services/schedule_clock.dart';
 import '../utils/app_formatters.dart';
 import 'dtek_region.dart';
 
+final RegExp _whitespaceCollapsePattern = RegExp(r'\s+');
+final RegExp _placeholderHouseDashPattern = RegExp(r'^[\-—–]+$');
+
+final RegExp _placeholderStreetPattern = RegExp(
+  r'^(?:[.\-—–_?]*|(?:(?:вул\.\s*|(?:вул|вулиця)\s+))?(?:без\s+вулиці|без\s+назви|невизначена|вулиця\s+невизначена|безіменна|відсутня|б/н|б/в|не\s+вказано|не\s+вказана))$',
+  caseSensitive: false,
+);
+
+/// Returns `true` for synthetic DTEK street placeholders such as `""`, `"."`,
+/// `"Без вулиці"`, `"вул. Без назви"`, `"вул. Невизначена"`, or `"вул. Безіменна"`.
+bool isPlaceholderStreetName(String street) {
+  final normalized = street
+      .trim()
+      .toLowerCase()
+      .replaceAll('i', 'і')
+      .replaceAll(_whitespaceCollapsePattern, ' ');
+  return _placeholderStreetPattern.hasMatch(normalized);
+}
+
+/// Returns `true` when [house] is empty or a dash placeholder (`"-"`, `"—"`, `"–"`).
+bool isPlaceholderHouseValue(String house) {
+  final trimmed = house.trim();
+  return trimmed.isEmpty || _placeholderHouseDashPattern.hasMatch(trimmed);
+}
+
 /// Classification of the live house-level outage status reported by DTEK.
 enum HouseOutageKind {
   /// DTEK reports no active outage for this house (power expected ON).
@@ -90,8 +115,8 @@ class SavedAddress {
     return region == DtekRegion.krem ? base : '${region.id}|$base';
   }
 
-  bool get hasStreet => street.trim().isNotEmpty && street.trim() != '.';
-  bool get hasHouse => house.trim().isNotEmpty && house.trim() != '-';
+  bool get hasStreet => !isPlaceholderStreetName(street);
+  bool get hasHouse => !isPlaceholderHouseValue(house);
 
   String get shortAddress {
     final parts = <String>[];
