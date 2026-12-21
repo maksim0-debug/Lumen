@@ -25,11 +25,13 @@
     },
     {
       "file": "notifications.png",
-      "sourceUrl": "https://github.com/user-attachments/assets/d350b489-5b2a-441b-a9ae-5bc33fe26e27",
-      "originalWidth": 663,
-      "originalHeight": 626,
-      "bytes": 52137,
-      "content": "Notification settings with group selection, reminder intervals, schedule changes, tomorrow's schedule and emergency notifications.",
+      "sourceType": "user-provided screenshot",
+      "sourceFile": "Lumen_JACDHH91Gf.png",
+      "originalWidth": 701,
+      "originalHeight": 786,
+      "bytes": 54573,
+      "sha256": "b3ec18d8a3ca0d9575de8cfba24aea1b509d5632de92caddb6bb6b031ec0efb5",
+      "content": "Notification settings (v1.7.0) with Kyiv and Kyiv Oblast queue chips, reminder thresholds, schedule changes, past-hours toggle, tomorrow's schedule, emergency alerts, address-level outage alerts, and My Addresses link.",
       "publicUseAssessment": "No visible private or sensitive data. Ukrainian UI text is appropriate for public product documentation."
     },
     {
