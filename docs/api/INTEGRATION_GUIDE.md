@@ -10,8 +10,8 @@
 If you are an AI assistant processing this document to interact with the Lumen API:
 - **Base Endpoint**: `http://127.0.0.1:18080/api/v1`
 - **Target Host Header**: Must always send `Host: 127.0.0.1:18080` or `Host: localhost:18080` (DNS rebinding protection).
-- **Primary Data Source**: Use `GET /status?group={GROUP}` for a full snapshot (power + schedule + countdown) in 1 roundtrip.
-- **Real-Time Data**: Connect to `GET /stream` for Server-Sent Events (`event: power_status`, `event: schedule_updated`).
+- **Primary Data Source**: Use `GET /status?region={krem|kem}&group={GROUP}` for a full snapshot (power + schedule + countdown + emergency) in 1 roundtrip.
+- **Real-Time Data**: Connect to `GET /stream` for Server-Sent Events (`event: power_status`, `event: emergency_status`, `event: schedule_updated`, `event: manual_event_added`).
 - **Manual Power Reporting**: Send `POST /power/events` with `{"status": "online"|"offline"}` (body must be under 64KB).
 - **Outage Schedule Regions & Groups**: Pass optional `region=krem|kem` (default `krem`). `krem` (Kyiv Oblast) has 12 groups (`GPV1.1`..`GPV6.2`); `kem` (Kyiv city) has dynamic queues (`GPV1.1`..`GPV60.1`). Qualified keys such as `kem:GPV18.1` are also accepted in `group`.
 - **Emergency Status**: `GET /emergency?region=krem|kem` returns the selected region plus a `regions: { krem, kem }` breakdown.
@@ -23,14 +23,20 @@ If you are an AI assistant processing this document to interact with the Lumen A
 ### 2.1 Workflow 1: Single-Call Dashboard Polling
 Instead of querying multiple endpoints, fetch everything needed for a dashboard widget in a single request:
 ```bash
-curl -s http://127.0.0.1:18080/api/v1/status?group=GPV2.1
+# Kyiv Oblast (default region=krem):
+curl -s "http://127.0.0.1:18080/api/v1/status?group=GPV2.1"
+
+# Kyiv city (region=kem, or qualified group=kem:GPV18.1):
+curl -s "http://127.0.0.1:18080/api/v1/status?region=kem&group=GPV18.1"
 ```
 Key fields to extract:
+- `data.region`: `"krem"` | `"kem"`
 - `data.power.state`: `"online"` | `"offline"` | `"unknown"`
 - `data.power.duration_minutes`: Duration in minutes in current state.
 - `data.countdown.minutes_remaining`: Minutes until next state change.
 - `data.countdown.target_status`: Scheduled next state (`"on"` or `"off"`).
 - `data.schedule_today.total_outage_hours`: Scheduled outage hours today.
+- `data.emergency.state`: `"active"` | `"possible"` | `"inactive"` | `"unknown"`
 
 ---
 
@@ -244,6 +250,8 @@ def handle_event(event: str, data: dict):
         print(f"✅ Connected to Lumen. Active clients: {data.get('active_clients')}")
     elif event == "power_status":
         print(f"⚡ Power status changed: {data.get('state').upper()} (reason: {data.get('reason')})")
+    elif event == "emergency_status":
+        print(f"🚨 Emergency ({data.get('region')}): {data.get('state')} (active={data.get('is_active')})")
     elif event == "schedule_updated":
         print(f"📅 DTEK Schedule updated for {data.get('groups_count')} groups")
     elif event == "manual_event_added":
@@ -330,7 +338,12 @@ curl -s "http://127.0.0.1:18080/api/v1/power/events?limit=5&sort=desc" | jq .dat
 curl -s "http://127.0.0.1:18080/api/v1/analytics/records?mode=real&group=GPV2.1" | jq .data
 ```
 
-### 6.5 Export Database Backup for Date Range
+### 6.5 Check Regional Emergency Status (Kyiv & Oblast)
+```bash
+curl -s "http://127.0.0.1:18080/api/v1/emergency?region=kem" | jq .data
+```
+
+### 6.6 Export Database Backup for Date Range
 ```bash
 curl -s "http://127.0.0.1:18080/api/v1/history/export?from=2026-10-01&to=2026-10-04" > lumen_backup.json
 ```

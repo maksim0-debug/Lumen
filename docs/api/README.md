@@ -132,16 +132,18 @@ Interval objects group consecutive slots of identical status:
 ### 5.1 System & Dashboard
 
 #### `GET /api/v1/status`
-Combined dashboard snapshot. Preloads and returns the current power state, today's schedule, and the countdown timer in a single unified call.
+Combined dashboard snapshot. Preloads and returns the current power state, today's schedule, countdown timer, and regional emergency status in a single unified call.
 
 - **Query Parameters**:
-  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1`). Defaults to user's saved group.
+  - `region` *(optional, string, default: `"krem"`)*: DTEK region — `"krem"` (Kyiv Oblast) or `"kem"` (Kyiv city). Ignored when `group` carries a region prefix (e.g. `kem:GPV18.1`).
+  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1` or `kem:GPV18.1`). Defaults to user's saved region & group.
 - **Response (200 OK)**:
 ```json
 {
   "success": true,
   "timestamp": "2026-10-04T03:10:00.000Z",
   "data": {
+    "region": "krem",
     "group": "GPV2.1",
     "power": {
       "state": "online",
@@ -183,6 +185,68 @@ Combined dashboard snapshot. Preloads and returns the current power state, today
       "target_time": "2026-10-04T04:00:00.000Z",
       "formatted_remaining": "50 хв",
       "message": "Відключення через 50 хв"
+    },
+    "emergency": {
+      "region": "krem",
+      "is_active": false,
+      "is_fresh": true,
+      "is_possible": false,
+      "state": "inactive",
+      "notice_text": null,
+      "observed_at": "2026-10-04T03:05:00.000Z",
+      "changed_at": "2026-10-03T18:00:00.000Z",
+      "seen_at": "2026-10-04T03:05:00.000Z"
+    }
+  }
+}
+```
+
+---
+
+#### `GET /api/v1/emergency`
+Returns the current DTEK emergency outage status for the selected region along with per-region status objects under `regions.krem` and `regions.kem`.
+
+- **Query Parameters**:
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` (Kyiv Oblast) or `"kem"` (Kyiv city). Unknown values return HTTP `400` (`INVALID_REGION`).
+- **States (`state`)**: `"active"` (confirmed emergency outages), `"possible"` (possible emergency deviations), `"inactive"` (no emergency), or `"unknown"` (no fresh observation).
+- **Response (200 OK)**:
+```json
+{
+  "success": true,
+  "timestamp": "2026-12-21T20:10:00.000Z",
+  "data": {
+    "region": "kem",
+    "is_active": false,
+    "is_fresh": true,
+    "is_possible": false,
+    "state": "inactive",
+    "notice_text": null,
+    "observed_at": "2026-12-21T20:05:00.000Z",
+    "changed_at": "2026-12-21T14:00:00.000Z",
+    "seen_at": "2026-12-21T20:05:00.000Z",
+    "regions": {
+      "krem": {
+        "region": "krem",
+        "is_active": false,
+        "is_fresh": true,
+        "is_possible": false,
+        "state": "inactive",
+        "notice_text": null,
+        "observed_at": "2026-12-21T20:05:00.000Z",
+        "changed_at": "2026-12-21T12:00:00.000Z",
+        "seen_at": "2026-12-21T20:05:00.000Z"
+      },
+      "kem": {
+        "region": "kem",
+        "is_active": false,
+        "is_fresh": true,
+        "is_possible": false,
+        "state": "inactive",
+        "notice_text": null,
+        "observed_at": "2026-12-21T20:05:00.000Z",
+        "changed_at": "2026-12-21T14:00:00.000Z",
+        "seen_at": "2026-12-21T20:05:00.000Z"
+      }
     }
   }
 }
@@ -382,10 +446,11 @@ Triggers immediate non-blocking background polling of the configured remote sens
 ### 5.3 Outage Schedule Domain (DTEK)
 
 #### `GET /api/v1/schedule/today`
-Returns today's 48-slot outage schedule and calculated intervals for the specified GPV group.
+Returns today's 48-slot outage schedule and calculated intervals for the specified region and GPV group.
 
 - **Query Parameters**:
-  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1`).
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
+  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1` or `kem:GPV18.1`).
 - **Response (200 OK)**:
 ```json
 {
@@ -432,7 +497,8 @@ Returns today's 48-slot outage schedule and calculated intervals for the specifi
 Returns tomorrow's schedule if published by DTEK.
 
 - **Query Parameters**:
-  - `group` *(optional, string)*: GPV group key.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
+  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1` or `kem:GPV18.1`).
 - **Response when published (200 OK)**:
   Returns identical schema to `GET /schedule/today` with `"status": "published"`.
 - **Response when not yet published (200 OK)**:
@@ -458,7 +524,9 @@ Returns tomorrow's schedule if published by DTEK.
 Returns both today's and tomorrow's schedules bundled for a specific GPV group.
 
 - **Path Parameters**:
-  - `id` *(required, string)*: Group identifier (`GPV1.1` to `GPV6.2`, case-insensitive).
+  - `id` *(required, string)*: Group identifier (`GPV1.1`–`GPV6.2` for `krem`, or `GPV1.1`..`GPV60.1` / `kem:GPV18.1` for `kem`, case-insensitive).
+- **Query Parameters**:
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
 - **Response (200 OK)**:
 ```json
 {
@@ -491,7 +559,8 @@ Returns both today's and tomorrow's schedules bundled for a specific GPV group.
 Calculates the remaining time until the next scheduled power outage or restoration.
 
 - **Query Parameters**:
-  - `group` *(optional, string)*: GPV group key.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
+  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1` or `kem:GPV18.1`).
 - **Response (200 OK)**:
 ```json
 {
@@ -514,7 +583,10 @@ Calculates the remaining time until the next scheduled power outage or restorati
 ---
 
 #### `GET /api/v1/schedule/groups`
-Returns an overview of all 12 GPV groups with their current slot status and total outage duration for today and tomorrow.
+Returns an overview of all available GPV groups for the selected region (12 groups for `krem`, dynamic queues such as 60 groups for `kem`) with their current slot status and total outage duration for today and tomorrow.
+
+- **Query Parameters**:
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` (Kyiv Oblast) or `"kem"` (Kyiv city).
 
 - **Response (200 OK)**:
 ```json
@@ -582,11 +654,12 @@ Triggers an immediate re-fetch of the outage schedule from DTEK's website.
 ### 5.4 Outage History & Export Domain
 
 #### `GET /api/v1/history/versions`
-Fetches revision history for a given day and group (tracks how DTEK modified the schedule during the day).
+Fetches revision history for a given day, region, and group (tracks how DTEK modified the schedule during the day).
 
 - **Query Parameters**:
   - `date` *(optional, string)*: Day `YYYY-MM-DD`. Defaults to today.
-  - `group` *(optional, string)*: GPV group key.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
+  - `group` *(optional, string)*: GPV group key (e.g. `GPV2.1` or `kem:GPV18.1`).
 - **Response (200 OK)**:
 ```json
 {
@@ -695,6 +768,7 @@ Aggregated outage metrics over a rolling time window.
 - **Query Parameters**:
   - `days` *(optional, integer, default: 7)*: Range `1` to `365`.
   - `mode` *(optional, string, default: "real")*: `"real"` or `"predicted"`.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
   - `group` *(optional, string)*: GPV group key.
 - **Response (200 OK)**:
 ```json
@@ -723,6 +797,7 @@ Calculates DTEK schedule accuracy score compared against physical sensor measure
 
 - **Query Parameters**:
   - `days` *(optional, integer, default: 7)*: Range `1` to `365`.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
   - `group` *(optional, string)*: GPV group key.
 - **Response (200 OK)**:
 ```json
@@ -747,6 +822,7 @@ Measures average switching latency (whether grid operators turn power ON/OFF ear
 
 - **Query Parameters**:
   - `days` *(optional, integer, default: 7)*: Range `1` to `365`.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
   - `group` *(optional, string)*: GPV group key.
 - **Response (200 OK)**:
 ```json
@@ -775,6 +851,7 @@ Calculates extreme outage and uptime duration records.
 
 - **Query Parameters**:
   - `mode` *(optional, string, default: "real")*: `"real"` or `"predicted"`.
+  - `region` *(optional, string, default: `"krem"`)*: `"krem"` or `"kem"`.
   - `group` *(optional, string)*: GPV group key.
 - **Response (200 OK)**:
 ```json
@@ -842,14 +919,21 @@ Establishes a persistent, real-time HTTP stream using the standard Server-Sent E
    data: {"state":"online","reason":"active","reason_message":"Сенсор активний","is_stale":false,"timestamp":"2026-10-04T03:10:00.000Z"}
    ```
 
-3. **`event: manual_event_added`**  
+3. **`event: emergency_status`**  
+   Dispatched immediately upon connection (after `power_status`) and whenever regional DTEK emergency status changes.
+   ```text
+   event: emergency_status
+   data: {"region":"krem","is_active":false,"is_fresh":true,"is_possible":false,"state":"inactive","notice_text":null,"observed_at":"2026-12-21T20:05:00.000Z","changed_at":"2026-12-21T14:00:00.000Z","seen_at":"2026-12-21T20:05:00.000Z"}
+   ```
+
+4. **`event: manual_event_added`**  
    Broadcast when a new manual event is created via `POST /api/v1/power/events`.
    ```text
    event: manual_event_added
    data: {"created":true,"event_id":104,"firebase_key":"manual_...","status":"online","timestamp":"2026-10-04T03:10:00.000Z","device":"HomeAssistant","is_manual":true}
    ```
 
-4. **`event: schedule_updated`**  
+5. **`event: schedule_updated`**  
    Broadcast when a background or manual DTEK sync successfully updates outage schedules.
    ```text
    event: schedule_updated

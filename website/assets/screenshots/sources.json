@@ -1,18 +1,18 @@
 {
-  "sourceDocument": "User-provided home screenshot and application README.md",
-  "transformation": "None. Original screenshot bytes are preserved. The social preview is composed separately from the home screenshot.",
+  "sourceDocument": "User-provided home screenshot (v1.7.0) and application README.md",
+  "transformation": "The home screenshot has the Android status bar cropped and is resized cleanly to 540x1152 PNG. Other screenshot bytes are preserved. The social preview is composed separately from the home screenshot.",
   "contentNote": "These are application screenshots with historical example data, not live outage information.",
   "screenshots": [
     {
       "file": "home.png",
       "sourceType": "user-provided screenshot",
-      "sourceFile": "Photos_vYhGGAH6Be.png",
-      "originalWidth": 426,
-      "originalHeight": 921,
-      "bytes": 148372,
-      "sha256": "3bbb6bf1546295dbd3ba2228cdbd542bee6764db6f814c7da51dd29ef9ca8deb",
-      "content": "User-provided main schedule screen with group 2.1, example outage intervals, countdown and emergency notice. The obsolete lightning marker in the hourly grid has been removed by the user.",
-      "publicUseAssessment": "No visible credentials, address, name or other identifying personal data. Ukrainian UI text is appropriate for a public product demonstration. Label as an application screenshot because the schedule and countdown are historical."
+      "sourceFile": "Screenshot_2026-12-21-22-39-25-752_ua.maksim0.lumen.jpg",
+      "originalWidth": 540,
+      "originalHeight": 1152,
+      "bytes": 143317,
+      "sha256": "a68c7a692142bc24e5f3dd7b9d83fbf696bae09df7ab119c2f9f5f22791ec37c",
+      "content": "Main schedule screen (v1.7.0) showing Kyiv queue 28.1, address setup card for Kyiv or Kyiv Oblast queues and emergency outages, countdown timer, 24-hour color grid with half-hour split, and interval list.",
+      "publicUseAssessment": "No visible credentials, personal address, name or other identifying personal data. Ukrainian UI text is appropriate for a public product demonstration. Label as an application screenshot because the schedule and countdown are historical."
     },
     {
       "file": "history.png",
