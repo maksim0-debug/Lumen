@@ -19,14 +19,14 @@ void main() {
         PackageInfo(
           appName: 'Lumen',
           packageName: 'lumen',
-          version: '1.7.1',
-          buildNumber: '22',
+          version: '1.7.2',
+          buildNumber: '23',
           buildSignature: '',
         ),
       );
 
       final version = await AppInfoService.getAppVersion();
-      expect(version, equals('1.7.1+22'));
+      expect(version, equals('1.7.2+23'));
     });
 
     test('returns version string without build number if build number is empty',
@@ -35,14 +35,14 @@ void main() {
         PackageInfo(
           appName: 'Lumen',
           packageName: 'lumen',
-          version: '1.7.1',
+          version: '1.7.2',
           buildNumber: '',
           buildSignature: '',
         ),
       );
 
       final version = await AppInfoService.getAppVersion();
-      expect(version, equals('1.7.1'));
+      expect(version, equals('1.7.2'));
     });
 
     test(
@@ -52,22 +52,22 @@ void main() {
         PackageInfo(
           appName: 'Lumen',
           packageName: 'lumen',
-          version: '1.7.1+22',
-          buildNumber: '22',
+          version: '1.7.2+23',
+          buildNumber: '23',
           buildSignature: '',
         ),
       );
 
       final version = await AppInfoService.getAppVersion();
-      expect(version, equals('1.7.1+22'));
+      expect(version, equals('1.7.2+23'));
     });
 
     test('caches package info on repeated calls', () async {
       final info = PackageInfo(
         appName: 'Lumen',
         packageName: 'lumen',
-        version: '1.7.1',
-        buildNumber: '22',
+        version: '1.7.2',
+        buildNumber: '23',
         buildSignature: '',
       );
       AppInfoService.setMockPackageInfo(info);
