@@ -23,6 +23,15 @@ void main() {
           if (item.containsKey('noticeText')) {
             expect(observation.noticeText, item['noticeText']);
           }
+          if (item.containsKey('scope')) {
+            expect(observation.scope?.id, item['scope']);
+          }
+          if (item.containsKey('affectedRaions')) {
+            expect(
+              observation.affectedRaions.map((r) => r.id).toList(),
+              item['affectedRaions'],
+            );
+          }
         }
       });
     }

@@ -9,6 +9,7 @@ import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
 import '../../models/dtek_region.dart';
 import '../../models/emergency_status.dart';
+import '../../models/kyiv_oblast_raion.dart';
 import '../../services/address_outage_notification_service.dart';
 import '../../services/address_storage_service.dart';
 import '../../services/dtek_address_service.dart';
@@ -412,6 +413,9 @@ class HomeNotifier extends Notifier<HomeState> {
       isEmergencyActive: status.active == true,
       isEmergencyPossible: status.isPossible,
       emergencyNoticeText: status.noticeText,
+      emergencyScope: status.scope,
+      clearEmergencyScope: status.scope == null,
+      emergencyAffectedRaions: status.affectedRaions,
       isEmergencyStatusStale:
           !status.isFreshAt(DateTime.now().millisecondsSinceEpoch),
     );
@@ -426,6 +430,9 @@ class HomeNotifier extends Notifier<HomeState> {
       isEmergencyActive: status.active == true,
       isEmergencyPossible: status.isPossible,
       emergencyNoticeText: status.noticeText,
+      emergencyScope: status.scope,
+      clearEmergencyScope: status.scope == null,
+      emergencyAffectedRaions: status.affectedRaions,
       isEmergencyStatusStale:
           !status.isFreshAt(DateTime.now().millisecondsSinceEpoch),
     );
@@ -1109,6 +1116,13 @@ class HomeNotifier extends Notifier<HomeState> {
 
   Future<void> renameSavedAddress(String id, String label) async {
     await _addressStorage.updateLabel(id, label);
+  }
+
+  Future<void> updateSavedAddressRaion(
+    String id,
+    KyivOblastRaion? raion,
+  ) async {
+    await _addressStorage.updateRaionOverride(id, raion);
   }
 
   Future<void> setHideHouseStatusCard(bool hide) async {

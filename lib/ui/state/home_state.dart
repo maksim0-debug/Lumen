@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 import '../../models/address_models.dart';
 import '../../models/data_source_mode.dart';
 import '../../models/dtek_region.dart';
+import '../../models/emergency_status.dart';
 import '../../models/hour_segment.dart';
 import '../../models/interval_info.dart';
+import '../../models/kyiv_oblast_raion.dart';
 import '../../models/power_event.dart';
 import '../../models/schedule_status.dart';
 import '../../models/schedule_view_mode.dart';
+import '../../services/emergency_relevance_evaluator.dart';
 import '../../services/parser_service.dart';
 import '../../services/schedule_version_filter.dart';
 
@@ -44,6 +47,8 @@ class HomeState {
   final bool isEmergencyStatusStale;
   final bool isEmergencyPossible;
   final String emergencyNoticeText;
+  final EmergencyScope? emergencyScope;
+  final Set<KyivOblastRaion> emergencyAffectedRaions;
   final List<SavedAddress> savedAddresses;
   final SavedAddress? activeAddress;
   final Map<String, HouseOutageStatus> addressStatuses;
@@ -86,6 +91,8 @@ class HomeState {
     this.isEmergencyStatusStale = false,
     this.isEmergencyPossible = false,
     this.emergencyNoticeText = '',
+    this.emergencyScope,
+    this.emergencyAffectedRaions = const <KyivOblastRaion>{},
     this.savedAddresses = const [],
     this.activeAddress,
     this.addressStatuses = const {},
@@ -168,9 +175,29 @@ class HomeState {
     return activeHouseStatus?.kind.isAlertWorthy == true;
   }
 
+  /// Resolved district-aware presentation for the emergency alert banner.
+  EmergencyBannerPresentation get emergencyBannerPresentation {
+    if (!isEmergencyActive || hideEmergencyAlertBanner) {
+      return EmergencyBannerPresentation.hidden;
+    }
+    return EmergencyRelevanceEvaluator.evaluateForBanner(
+      status: EmergencyStatus(
+        region: currentRegion,
+        active: isEmergencyActive,
+        isPossible: isEmergencyPossible,
+        noticeText: emergencyNoticeText,
+        scope: emergencyScope,
+        affectedRaions: emergencyAffectedRaions,
+      ),
+      isStale: isEmergencyStatusStale,
+      activeAddress: activeAddress,
+      hideBanner: hideEmergencyAlertBanner,
+    );
+  }
+
   /// Whether the regional emergency alert banner should be rendered.
   bool get shouldShowEmergencyAlertBanner =>
-      isEmergencyActive && !hideEmergencyAlertBanner;
+      emergencyBannerPresentation.isVisible;
 
   bool get isHistoryMode =>
       viewMode == ScheduleViewMode.history ||
@@ -272,6 +299,9 @@ class HomeState {
     bool? isEmergencyStatusStale,
     bool? isEmergencyPossible,
     String? emergencyNoticeText,
+    EmergencyScope? emergencyScope,
+    bool clearEmergencyScope = false,
+    Set<KyivOblastRaion>? emergencyAffectedRaions,
     List<SavedAddress>? savedAddresses,
     SavedAddress? activeAddress,
     bool clearActiveAddress = false,
@@ -323,6 +353,11 @@ class HomeState {
       isEmergencyActive: isEmergencyActive ?? this.isEmergencyActive,
       isEmergencyPossible: isEmergencyPossible ?? this.isEmergencyPossible,
       emergencyNoticeText: emergencyNoticeText ?? this.emergencyNoticeText,
+      emergencyScope: clearEmergencyScope
+          ? null
+          : (emergencyScope ?? this.emergencyScope),
+      emergencyAffectedRaions:
+          emergencyAffectedRaions ?? this.emergencyAffectedRaions,
       isEmergencyStatusStale:
           isEmergencyStatusStale ?? this.isEmergencyStatusStale,
       savedAddresses: savedAddresses ?? this.savedAddresses,

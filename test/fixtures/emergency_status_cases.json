@@ -158,7 +158,9 @@
     "name": "district emergency from screenshot",
     "html": "<div id='modal-attention'><p>Через атаку на енергообʼєкти на Київщині зафіксовані аварійні відключення у Фастівському, Обухівському і Бучанському районах. В інших районах можливі затримки із включенням по графіку.</p><p>Енергетики вже працюють, щоб якомога швидше покращити ситуацію і повернути світло.</p></div>",
     "active": true,
-    "possible": true
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bucha", "obukhiv", "fastiv"]
   },
   {
     "name": "stabilization from screenshot",
@@ -170,13 +172,17 @@
     "name": "standard emergency in a district",
     "html": "<div id='modal-attention'><p>Введені екстрені відключення у Бучанському районі.</p></div>",
     "active": true,
-    "possible": true
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bucha"]
   },
   {
     "name": "nonstandard emergency",
     "html": "<div id='modal-attention'><p>На Київщині застосовано аварійні відключення електроенергії.</p></div>",
     "active": true,
-    "possible": true
+    "possible": true,
+    "scope": "oblast_partial",
+    "affectedRaions": []
   },
   {
     "name": "possible emergency",
@@ -220,6 +226,8 @@
     "html": "<div id='modal-attention'><p>Введені екстрені відключення в усіх районах Київської області.</p></div>",
     "active": true,
     "possible": false,
+    "scope": "global",
+    "affectedRaions": [],
     "noticeText": "Введені екстрені відключення в усіх районах Київської області."
   },
   {
@@ -279,6 +287,8 @@
     "html": "<div id=\"modal-attention\"><h2>Шановні клієнти!</h2><p>За наказом НЕК Укренерго <strong>23.12</strong> діють <strong>стабілізаційні відключення електроенергії</strong>.<br>Через аварію в мережі знеструмлено частково <strong>м. Біла Церква та Білоцерківський</strong> район. Тут графіки не діють.</p><button>Добре</button></div>",
     "active": true,
     "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bila_tserkva"],
     "noticeText": "Шановні клієнти!\n\nЗа наказом НЕК Укренерго 23.12 діють стабілізаційні відключення електроенергії.\n\nЧерез аварію в мережі знеструмлено частково м. Біла Церква та Білоцерківський район. Тут графіки не діють."
   },
   {
@@ -327,13 +337,17 @@
     "name": "standard emergency partially in oblast stays local",
     "html": "<div id='modal-attention'><p>Введені екстрені відключення частково у Київській області.</p></div>",
     "active": true,
-    "possible": true
+    "possible": true,
+    "scope": "oblast_partial",
+    "affectedRaions": []
   },
   {
     "name": "unscheduled damage outage with suspended schedules without emergency word",
     "html": "<div id='modal-attention'><p>За наказом НЕК Укренерго 23.12 діють стабілізаційні відключення. Через пошкодження мережі знеструмлено частково м. Біла Церква та Білоцерківський район, енергетики працюють над відновленням світла. Тут графіки не діють.</p></div>",
     "active": true,
-    "possible": true
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bila_tserkva"]
   },
   {
     "name": "schedules suspended without outage is not emergency",
@@ -351,6 +365,40 @@
     "name": "global standard emergency with secondary accident mention stays global",
     "html": "<div id='modal-attention'><p>За наказом НЕК Укренерго введені екстрені відключення електроенергії. Енергетики усувають аварію в мережі.</p></div>",
     "active": true,
-    "possible": false
+    "possible": false,
+    "scope": "global",
+    "affectedRaions": []
+  },
+  {
+    "name": "cancelled one district active another extracts only active district",
+    "html": "<div id='modal-attention'><p>У Бучанському районі аварійні відключення скасовано. У Білоцерківському районі тривають аварійні відключення.</p></div>",
+    "active": true,
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bila_tserkva"]
+  },
+  {
+    "name": "city only mention without raion word maps to official raion",
+    "html": "<div id='modal-attention'><p>Через аварію в мережі знеструмлено частково м. Ірпінь. Графіки не діють.</p></div>",
+    "active": true,
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["bucha"]
+  },
+  {
+    "name": "emergency mentioning named and other raions fails open to oblast_partial",
+    "html": "<div id='modal-attention'><p>Аварійні відключення у Бучанському та інших районах області.</p></div>",
+    "active": true,
+    "possible": true,
+    "scope": "oblast_partial",
+    "affectedRaions": []
+  },
+  {
+    "name": "vasylkiv hromada maps strictly to obukhiv raion",
+    "html": "<div id='modal-attention'><p>Через аварію у Васильківській громаді знеструмлено споживачів. Графіки не діють.</p></div>",
+    "active": true,
+    "possible": true,
+    "scope": "raions",
+    "affectedRaions": ["obukhiv"]
   }
 ]

@@ -7,6 +7,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../models/address_models.dart';
 import '../models/dtek_region.dart';
+import '../models/kyiv_oblast_raion.dart';
 import 'app_logger.dart';
 import 'history_service.dart';
 import 'preferences_helper.dart';
@@ -77,7 +78,8 @@ class AddressStorageService {
         is_favorite INTEGER NOT NULL DEFAULT 0,
         notify_outages INTEGER NOT NULL DEFAULT 1,
         sort_order INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL DEFAULT 0
+        created_at INTEGER NOT NULL DEFAULT 0,
+        raion_override TEXT
       )
     ''');
     // Additive migration: legacy rows (even city='м. Київ') stay strictly 'krem'.
@@ -87,6 +89,11 @@ class AddressStorageService {
     if (!columns.contains('region')) {
       await db.execute(
         "ALTER TABLE saved_addresses ADD COLUMN region TEXT NOT NULL DEFAULT 'krem'",
+      );
+    }
+    if (!columns.contains('raion_override')) {
+      await db.execute(
+        'ALTER TABLE saved_addresses ADD COLUMN raion_override TEXT',
       );
     }
     await db.execute('''
@@ -200,7 +207,7 @@ class AddressStorageService {
 
       await txn.insert(
         'saved_addresses',
-        effective.toDbRow(includeRegion: true),
+        effective.toDbRow(includeRegion: true, includeRaionOverride: true),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       return effective;
@@ -283,6 +290,17 @@ class AddressStorageService {
     await db.update(
       'saved_addresses',
       {'label': label.trim()},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    await _emitAddresses();
+  }
+
+  Future<void> updateRaionOverride(String id, KyivOblastRaion? raion) async {
+    final db = await _open();
+    await db.update(
+      'saved_addresses',
+      {'raion_override': raion?.id},
       where: 'id = ?',
       whereArgs: [id],
     );

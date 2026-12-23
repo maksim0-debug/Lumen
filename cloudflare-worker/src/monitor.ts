@@ -1,4 +1,7 @@
-import { acceptEmergency, EMERGENCY_MAX_AGE, readEmergencyObservation, retryDelay, type EmergencyObservation, type EmergencyState } from './emergency';
+import {
+  acceptEmergency, EMERGENCY_MAX_AGE, formatRaionShortList, normalizeRaionList,
+  readEmergencyObservation, retryDelay, type EmergencyObservation, type EmergencyState,
+} from './emergency';
 import { formatScheduleNotification } from './diff';
 import { FcmMessageOptions, getServiceAccount, groupToTopic, sendFcmTopicNotification, type SnapshotReference } from './fcm';
 import { getRegionConfig, isValidGroupId, isValidRegionId, parseRegionParam, type RegionId } from './region';
@@ -147,7 +150,7 @@ export class ScheduleMonitor {
           }
         }
         const observation = input.emergency
-          ?? (typeof input.html === 'string' ? readEmergencyObservation(input.html, input.observedAt) : undefined);
+          ?? (typeof input.html === 'string' ? readEmergencyObservation(input.html, input.observedAt, region) : undefined);
         if (observation) {
           const emergency = acceptEmergency(stored.emergency, observation);
           // A retry of an already accepted observation is successful too. It
@@ -165,12 +168,15 @@ export class ScheduleMonitor {
               result.changesDetected.push(label);
               result.notificationsPlanned.push(label);
               const regionScope = region === 'kem' ? ' у Києві' : '';
+              const raionHint = region === 'krem' && emergency.active && emergency.affectedRaions?.length
+                ? ` (${formatRaionShortList(emergency.affectedRaions)})`
+                : '';
               const title = emergency.active
                 ? (emergency.isPossible ? `Можливі екстрені відключення${regionScope}` : `Екстрені відключення${regionScope}`)
                 : `Екстрені відключення скасовано${regionScope}`;
               const body = emergency.active
                 ? (emergency.isPossible
-                    ? `ДТЕК повідомляє про можливі або локальні відключення${regionScope}. Перевірте повідомлення на сайті ДТЕК.`
+                    ? `ДТЕК повідомляє про можливі або локальні відключення${regionScope}${raionHint}. Перевірте повідомлення на сайті ДТЕК.`
                     : `ДТЕК повідомляє про екстрені відключення${regionScope}. Можливі відхилення від графіків.`)
                 : `ДТЕК повідомляє про скасування екстрених відключень${regionScope}.`;
               next.pendingEmergency = {
@@ -189,6 +195,8 @@ export class ScheduleMonitor {
                   observedAt: emergency.observedAt,
                   isPossible: emergency.isPossible ?? false,
                   noticeText: emergency.noticeText,
+                  ...(emergency.active && emergency.scope ? { scope: emergency.scope } : {}),
+                  ...(emergency.active && emergency.affectedRaions?.length ? { affectedRaions: emergency.affectedRaions } : {}),
                   expiresAt: emergency.observedAt + EMERGENCY_MAX_AGE,
                   eventId: `${regionConfig.eventPrefix}emergency:${emergency.changedAt}:${emergency.active}`,
                 },
@@ -385,6 +393,8 @@ export class ScheduleMonitor {
       if (emergency && (typeof emergency.active !== 'boolean' ||
           (emergency.isPossible !== undefined && (typeof emergency.isPossible !== 'boolean' || (emergency.isPossible && !emergency.active))) ||
           (emergency.noticeText !== undefined && typeof emergency.noticeText !== 'string') ||
+          (emergency.scope !== undefined && (!emergency.active || !['global', 'raions', 'oblast_partial'].includes(emergency.scope))) ||
+          (emergency.affectedRaions !== undefined && (!emergency.active || normalizeRaionList(emergency.affectedRaions) === undefined)) ||
           ![emergency.observedAt, emergency.changedAt, emergency.seenAt].every(value => Number.isSafeInteger(value) && value > 0) ||
           emergency.changedAt > emergency.observedAt || emergency.observedAt > emergency.seenAt ||
           (emergency.cancellationSince !== undefined && (!Number.isSafeInteger(emergency.cancellationSince) ||
@@ -568,6 +578,8 @@ export class ScheduleMonitor {
     if (stored.pendingEmergency && (stored.pendingEmergency.options.expiresAt! <= Date.now() ||
         stored.pendingEmergency.options.isEmergency !== stored.emergency?.active ||
         (stored.pendingEmergency.options.isPossible ?? false) !== (stored.emergency?.isPossible ?? false) ||
+        stored.pendingEmergency.options.scope !== stored.emergency?.scope ||
+        (stored.pendingEmergency.options.affectedRaions ?? []).join(',') !== (stored.emergency?.affectedRaions ?? []).join(',') ||
         Date.now() - (stored.emergency?.observedAt ?? 0) > EMERGENCY_MAX_AGE)) {
       delete stored.pendingEmergency;
     }

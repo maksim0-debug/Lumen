@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import '../../models/address_models.dart';
 import '../../models/dtek_region.dart';
+import '../../models/kyiv_oblast_raion.dart';
 import '../../services/address_storage_service.dart';
 import '../../services/dtek_address_service.dart';
 import '../../services/dtek_house_parser.dart';
+import '../../services/kyiv_oblast_raion_directory.dart';
 import '../../utils/app_formatters.dart';
 
 /// Result returned when the user completes the Add Address wizard.
@@ -115,6 +117,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
   String _streetSearchQuery = '';
   String _houseSearchQuery = '';
   bool _notifyOutages = true;
+  KyivOblastRaion? _selectedRaionOverride;
 
   static const _labelPresets = ['Дім', 'Робота', 'Батьки', 'Дача'];
 
@@ -409,6 +412,7 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
     setState(() {
       _selectedRegion = region;
       _selectedCity = region == DtekRegion.kem ? _kyivCityLabel : city;
+      _selectedRaionOverride = null;
       _selectedStreet = null;
       _selectedHouse = null;
       _housesMap = const {};
@@ -627,6 +631,8 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
       preferredGroup: primaryGroup,
       notifyOutages: _notifyOutages,
       createdAt: DateTime.now().millisecondsSinceEpoch,
+      raionOverride:
+          _selectedRegion == DtekRegion.krem ? _selectedRaionOverride : null,
     );
 
     Navigator.of(context).pop(
@@ -1592,6 +1598,71 @@ class _AddAddressDialogState extends State<AddAddressDialog> {
             onChanged: (_) => setState(() {}),
           ),
           const SizedBox(height: 12),
+          if (_selectedRegion == DtekRegion.krem && _selectedCity != null) ...[
+            Builder(
+              builder: (context) {
+                final candidates =
+                    KyivOblastRaionDirectory.resolveRaionsForCity(
+                  _selectedCity,
+                );
+                if (candidates.length == 1) {
+                  return const SizedBox.shrink();
+                }
+                final options = candidates.isNotEmpty
+                    ? KyivOblastRaion.values
+                        .where(candidates.contains)
+                        .toList(growable: false)
+                    : KyivOblastRaion.values;
+                final hint = candidates.length > 1
+                    ? 'У Київській області є кілька населених пунктів із цією назвою. Уточніть район для точного показу екстрених відключень:'
+                    : 'Населений пункт не знайдено в довіднику районів. Можна вказати район вручну (необовʼязково):';
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Уточніть район (необовʼязково)',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        hint,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: options.map((raion) {
+                          final selected = _selectedRaionOverride == raion;
+                          return ChoiceChip(
+                            label: Text(
+                              raion.shortName,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            selected: selected,
+                            onSelected: (val) {
+                              setState(() {
+                                _selectedRaionOverride = val ? raion : null;
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text(

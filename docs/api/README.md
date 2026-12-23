@@ -192,7 +192,9 @@ Combined dashboard snapshot. Preloads and returns the current power state, today
       "is_fresh": true,
       "is_possible": false,
       "state": "inactive",
-      "notice_text": null,
+      "scope": null,
+      "affected_raions": [],
+      "notice_text": "",
       "observed_at": "2026-10-04T03:05:00.000Z",
       "changed_at": "2026-10-03T18:00:00.000Z",
       "seen_at": "2026-10-04T03:05:00.000Z"
@@ -208,33 +210,43 @@ Returns the current DTEK emergency outage status for the selected region along w
 
 - **Query Parameters**:
   - `region` *(optional, string, default: `"krem"`)*: `"krem"` (Kyiv Oblast) or `"kem"` (Kyiv city). Unknown values return HTTP `400` (`INVALID_REGION`).
-- **States (`state`)**: `"active"` (confirmed emergency outages), `"possible"` (possible emergency deviations), `"inactive"` (no emergency), or `"unknown"` (no fresh observation).
+- **States (`state`)**: `"active"` (confirmed emergency outages), `"possible"` (possible/local emergency deviations), `"inactive"` (no emergency), or `"unknown"` (no fresh observation).
+- **Geographic Scope (`scope`)**:
+  - `"global"`: confirmed emergency affecting the entire operator region (`krem` or `kem`).
+  - `"raions"`: scoped strictly to specific recognized Kyiv Oblast raion(s) listed in `affected_raions`.
+  - `"oblast_partial"`: partial/local/uncertain outage where specific raions cannot be exhaustively determined (fail-open).
+  - `null`: when `is_active` is `false`.
+- **Affected Raions (`affected_raions`)**: Ordered list of canonical Kyiv Oblast raion IDs (`"bila_tserkva"`, `"boryspil"`, `"brovary"`, `"bucha"`, `"vyshhorod"`, `"obukhiv"`, `"fastiv"`), empty when inactive or region-wide global.
 - **Response (200 OK)**:
 ```json
 {
   "success": true,
-  "timestamp": "2026-12-21T20:10:00.000Z",
+  "timestamp": "2026-12-23T10:10:00.000Z",
   "data": {
-    "region": "kem",
-    "is_active": false,
+    "region": "krem",
+    "is_active": true,
     "is_fresh": true,
-    "is_possible": false,
-    "state": "inactive",
-    "notice_text": null,
-    "observed_at": "2026-12-21T20:05:00.000Z",
-    "changed_at": "2026-12-21T14:00:00.000Z",
-    "seen_at": "2026-12-21T20:05:00.000Z",
+    "is_possible": true,
+    "state": "possible",
+    "scope": "raions",
+    "affected_raions": ["bila_tserkva"],
+    "notice_text": "Через аварію в мережі знеструмлено частково м. Біла Церква та Білоцерківський район. Тут графіки не діють.",
+    "observed_at": "2026-12-23T10:05:00.000Z",
+    "changed_at": "2026-12-23T09:40:00.000Z",
+    "seen_at": "2026-12-23T10:05:00.000Z",
     "regions": {
       "krem": {
         "region": "krem",
-        "is_active": false,
+        "is_active": true,
         "is_fresh": true,
-        "is_possible": false,
-        "state": "inactive",
-        "notice_text": null,
-        "observed_at": "2026-12-21T20:05:00.000Z",
-        "changed_at": "2026-12-21T12:00:00.000Z",
-        "seen_at": "2026-12-21T20:05:00.000Z"
+        "is_possible": true,
+        "state": "possible",
+        "scope": "raions",
+        "affected_raions": ["bila_tserkva"],
+        "notice_text": "Через аварію в мережі знеструмлено частково м. Біла Церква та Білоцерківський район. Тут графіки не діють.",
+        "observed_at": "2026-12-23T10:05:00.000Z",
+        "changed_at": "2026-12-23T09:40:00.000Z",
+        "seen_at": "2026-12-23T10:05:00.000Z"
       },
       "kem": {
         "region": "kem",
@@ -242,10 +254,12 @@ Returns the current DTEK emergency outage status for the selected region along w
         "is_fresh": true,
         "is_possible": false,
         "state": "inactive",
-        "notice_text": null,
-        "observed_at": "2026-12-21T20:05:00.000Z",
-        "changed_at": "2026-12-21T14:00:00.000Z",
-        "seen_at": "2026-12-21T20:05:00.000Z"
+        "scope": null,
+        "affected_raions": [],
+        "notice_text": "",
+        "observed_at": "2026-12-23T10:05:00.000Z",
+        "changed_at": "2026-12-23T08:00:00.000Z",
+        "seen_at": "2026-12-23T10:05:00.000Z"
       }
     }
   }
@@ -920,10 +934,10 @@ Establishes a persistent, real-time HTTP stream using the standard Server-Sent E
    ```
 
 3. **`event: emergency_status`**  
-   Dispatched immediately upon connection (after `power_status`) and whenever regional DTEK emergency status changes.
+   Dispatched immediately upon connection (after `power_status`) and whenever regional DTEK emergency status or its affected Kyiv Oblast raions change.
    ```text
    event: emergency_status
-   data: {"region":"krem","is_active":false,"is_fresh":true,"is_possible":false,"state":"inactive","notice_text":null,"observed_at":"2026-12-21T20:05:00.000Z","changed_at":"2026-12-21T14:00:00.000Z","seen_at":"2026-12-21T20:05:00.000Z"}
+   data: {"region":"krem","is_active":true,"is_fresh":true,"is_possible":true,"state":"possible","scope":"raions","affected_raions":["bila_tserkva"],"notice_text":"Через аварію в мережі знеструмлено частково м. Біла Церква та Білоцерківський район. Тут графіки не діють.","observed_at":"2026-12-23T10:05:00.000Z","changed_at":"2026-12-23T09:40:00.000Z","seen_at":"2026-12-23T10:05:00.000Z"}
    ```
 
 4. **`event: manual_event_added`**  

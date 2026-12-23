@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/address_models.dart';
 import '../../models/dtek_region.dart';
+import '../../models/kyiv_oblast_raion.dart';
 import '../../services/dtek_house_parser.dart';
+import '../../services/kyiv_oblast_raion_directory.dart';
 import '../../services/parser_service.dart';
 import '../../services/schedule_clock.dart';
 import '../../utils/app_formatters.dart';
@@ -411,42 +413,67 @@ class AddressManagerSheet extends ConsumerWidget {
                       await notifier.toggleFavoriteAddress(address.id);
                     } else if (action == 'rename') {
                       await _showRenameDialog(context, notifier, address);
+                    } else if (action == 'raion') {
+                      await _showRaionPickerDialog(context, notifier, address);
                     } else if (action == 'delete') {
                       await notifier.deleteSavedAddress(address.id);
                     }
                   },
-                  itemBuilder: (_) => [
-                    if (!address.isFavorite)
+                  itemBuilder: (_) {
+                    final resolvedRaions =
+                        KyivOblastRaionDirectory.resolveRaionsForCity(
+                      address.city,
+                    );
+                    final showRaionAction = address.region == DtekRegion.krem &&
+                        (resolvedRaions.length != 1 ||
+                            address.raionOverride != null);
+                    return [
+                      if (!address.isFavorite)
+                        const PopupMenuItem(
+                          value: 'favorite',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.star_outline_rounded),
+                            title: Text('Зробити основною'),
+                          ),
+                        ),
+                      if (showRaionAction)
+                        PopupMenuItem(
+                          value: 'raion',
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.map_outlined),
+                            title: Text(
+                              address.raionOverride != null
+                                  ? 'Район: ${address.raionOverride!.shortName}'
+                                  : 'Уточнити район',
+                            ),
+                          ),
+                        ),
                       const PopupMenuItem(
-                        value: 'favorite',
+                        value: 'rename',
                         child: ListTile(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
-                          leading: Icon(Icons.star_outline_rounded),
-                          title: Text('Зробити основною'),
+                          leading: Icon(Icons.edit_outlined),
+                          title: Text('Перейменувати'),
                         ),
                       ),
-                    const PopupMenuItem(
-                      value: 'rename',
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.edit_outlined),
-                        title: Text('Перейменувати'),
+                      const PopupMenuItem(
+                        value: 'delete',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.delete_outline_rounded,
+                              color: Colors.redAccent),
+                          title: Text('Видалити',
+                              style: TextStyle(color: Colors.redAccent)),
+                        ),
                       ),
-                    ),
-                    const PopupMenuItem(
-                      value: 'delete',
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.delete_outline_rounded,
-                            color: Colors.redAccent),
-                        title: Text('Видалити',
-                            style: TextStyle(color: Colors.redAccent)),
-                      ),
-                    ),
-                  ],
+                    ];
+                  },
                 ),
               ],
             ),
@@ -489,6 +516,69 @@ class AddressManagerSheet extends ConsumerWidget {
     controller.dispose();
     if (result != null) {
       await notifier.renameSavedAddress(address.id, result);
+    }
+  }
+
+  Future<void> _showRaionPickerDialog(
+    BuildContext context,
+    HomeNotifier notifier,
+    SavedAddress address,
+  ) async {
+    final candidates = KyivOblastRaionDirectory.resolveRaionsForCity(
+      address.city,
+    );
+    final options = candidates.isNotEmpty
+        ? KyivOblastRaion.values
+            .where(candidates.contains)
+            .toList(growable: false)
+        : KyivOblastRaion.values;
+    KyivOblastRaion? selected = address.raionOverride;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('Район для екстрених сповіщень'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                address.city,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: options.map((raion) {
+                  return ChoiceChip(
+                    label: Text(raion.shortName),
+                    selected: selected == raion,
+                    onSelected: (val) {
+                      setDialogState(() {
+                        selected = val ? raion : null;
+                      });
+                    },
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Скасувати'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Зберегти'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed == true) {
+      await notifier.updateSavedAddressRaion(address.id, selected);
     }
   }
 

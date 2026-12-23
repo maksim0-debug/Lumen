@@ -3,6 +3,7 @@
  * Does not require external npm dependencies or heavy libraries.
  */
 
+import type { EmergencyScope, KyivOblastRaionId } from './emergency';
 import { getRegionConfig, isValidGroupId, type RegionId } from './region';
 import { fitsTopicPayload, validateAnyCompactSnapshot, type AnyCompactSnapshot } from './snapshot';
 
@@ -225,6 +226,8 @@ export interface FcmMessageOptions {
   isEmergency?: boolean;
   isPossible?: boolean;
   noticeText?: string;
+  scope?: EmergencyScope;
+  affectedRaions?: KyivOblastRaionId[];
   observedAt?: number;
   expiresAt?: number;
   testAudience?: 'group' | 'emergency';
@@ -385,6 +388,9 @@ async function sendFcmMessage(
           ...(emergency ? {
             isEmergency: String(options.isEmergency),
             isPossible: String(options.isPossible ?? false),
+            ...(options.isEmergency && options.scope ? { scope: options.scope } : {}),
+            ...(options.isEmergency && options.affectedRaions?.length
+              ? { affectedRaions: options.affectedRaions.join(',') } : {}),
             ...(options.noticeText && new TextEncoder().encode(options.noticeText).length <= 2000
               ? { noticeText: options.noticeText } : {}),
             observedAt: String(options.observedAt), expiresAt: String(options.expiresAt),

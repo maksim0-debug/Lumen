@@ -93,6 +93,15 @@ class OpenApiSpecs {
                                 'unknown'
                               ]
                             },
+                            'scope': {
+                              'type': 'string',
+                              'enum': ['global', 'raions', 'oblast_partial'],
+                              'nullable': true
+                            },
+                            'affected_raions': {
+                              'type': 'array',
+                              'items': {'type': 'string'}
+                            },
                             'notice_text': {'type': 'string'},
                             'observed_at': {
                               'type': 'string',

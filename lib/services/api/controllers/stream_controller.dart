@@ -5,7 +5,9 @@ import 'dart:io';
 import '../../app_logger.dart';
 import '../../../models/dtek_region.dart';
 import '../../../models/emergency_status.dart';
+import '../../../models/kyiv_oblast_raion.dart';
 import '../../../models/schedule_status.dart';
+import '../../emergency_relevance_evaluator.dart';
 import '../../emergency_status_service.dart';
 import '../../power_monitor_service.dart';
 import '../../schedule_sync_service.dart';
@@ -27,12 +29,23 @@ Map<String, dynamic> buildEmergencyStatusPayload(
           ? (status.isPossible ? 'possible' : 'active')
           : 'inactive');
 
+  final effectiveScope =
+      isActive ? EmergencyRelevanceEvaluator.resolveEffectiveScope(status) : null;
+  final affectedRaions = effectiveScope != null
+      ? KyivOblastRaion.values
+          .where(effectiveScope.affectedRaions.contains)
+          .map((r) => r.id)
+          .toList(growable: false)
+      : const <String>[];
+
   return {
     'region': status.region.id,
     'is_active': isActive,
     'is_fresh': isFresh,
     'is_possible': isPossible,
     'state': state,
+    'scope': effectiveScope?.scope.id,
+    'affected_raions': affectedRaions,
     'notice_text': status.noticeText,
     'observed_at': status.observedAt > 0
         ? DateTime.fromMillisecondsSinceEpoch(status.observedAt, isUtc: true)

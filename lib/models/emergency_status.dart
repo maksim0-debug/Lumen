@@ -1,4 +1,8 @@
 import 'dtek_region.dart';
+import 'kyiv_oblast_raion.dart';
+
+bool _sameRaionSet(Set<KyivOblastRaion> a, Set<KyivOblastRaion> b) =>
+    a.length == b.length && a.containsAll(b);
 
 /// A timestamped observation of the current DTEK emergency notice.
 class EmergencyObservation {
@@ -8,12 +12,19 @@ class EmergencyObservation {
   final bool confirmed;
   final bool isPossible;
   final String noticeText;
+  final EmergencyScope? scope;
+  final Set<KyivOblastRaion> affectedRaions;
 
-  const EmergencyObservation(this.active, this.observedAt,
-      {this.region = DtekRegion.krem,
-      this.confirmed = false,
-      this.isPossible = false,
-      this.noticeText = ''});
+  const EmergencyObservation(
+    this.active,
+    this.observedAt, {
+    this.region = DtekRegion.krem,
+    this.confirmed = false,
+    this.isPossible = false,
+    this.noticeText = '',
+    this.scope,
+    this.affectedRaions = const <KyivOblastRaion>{},
+  });
 
   static const maxAge = Duration(minutes: 15);
 
@@ -29,7 +40,13 @@ class EmergencyObservation {
         'observedAt': observedAt,
         'confirmed': confirmed,
         'isPossible': isPossible,
-        'noticeText': noticeText
+        'noticeText': noticeText,
+        if (active && scope != null) 'scope': scope!.id,
+        if (active && affectedRaions.isNotEmpty)
+          'affectedRaions': KyivOblastRaion.values
+              .where(affectedRaions.contains)
+              .map((r) => r.id)
+              .toList(growable: false),
       };
 }
 
@@ -43,16 +60,21 @@ class EmergencyStatus {
   final int? cancellationSince;
   final bool isPossible;
   final String noticeText;
+  final EmergencyScope? scope;
+  final Set<KyivOblastRaion> affectedRaions;
 
-  const EmergencyStatus(
-      {this.region = DtekRegion.krem,
-      this.active,
-      this.observedAt = 0,
-      this.changedAt = 0,
-      this.seenAt = 0,
-      this.cancellationSince,
-      this.isPossible = false,
-      this.noticeText = ''});
+  const EmergencyStatus({
+    this.region = DtekRegion.krem,
+    this.active,
+    this.observedAt = 0,
+    this.changedAt = 0,
+    this.seenAt = 0,
+    this.cancellationSince,
+    this.isPossible = false,
+    this.noticeText = '',
+    this.scope,
+    this.affectedRaions = const <KyivOblastRaion>{},
+  });
 
   static const freshness = Duration(minutes: 30);
   static const cancellationDelay = Duration(seconds: 30);
@@ -81,38 +103,52 @@ class EmergencyStatus {
       final first = cancellationSince;
       if (first == null || time - first > confirmationWindow.inMilliseconds) {
         return EmergencyStatus(
-            region: region,
-            active: active,
-            observedAt: observedAt,
-            changedAt: changedAt,
-            seenAt: time,
-            isPossible: isPossible,
-            noticeText: noticeText,
-            cancellationSince: time);
+          region: region,
+          active: active,
+          observedAt: observedAt,
+          changedAt: changedAt,
+          seenAt: time,
+          isPossible: isPossible,
+          noticeText: noticeText,
+          scope: scope,
+          affectedRaions: affectedRaions,
+          cancellationSince: time,
+        );
       }
       if (time - first < cancellationDelay.inMilliseconds) {
         return EmergencyStatus(
-            region: region,
-            active: active,
-            observedAt: observedAt,
-            changedAt: changedAt,
-            seenAt: time,
-            isPossible: isPossible,
-            noticeText: noticeText,
-            cancellationSince: first);
+          region: region,
+          active: active,
+          observedAt: observedAt,
+          changedAt: changedAt,
+          seenAt: time,
+          isPossible: isPossible,
+          noticeText: noticeText,
+          scope: scope,
+          affectedRaions: affectedRaions,
+          cancellationSince: first,
+        );
       }
     }
+    final nextScope = observation.active ? observation.scope : null;
+    final nextRaions = observation.active
+        ? KyivOblastRaion.parseSet(observation.affectedRaions)
+        : const <KyivOblastRaion>{};
+    final unchanged = active == observation.active &&
+        isPossible == observation.isPossible &&
+        (!observation.active ||
+            (scope == nextScope && _sameRaionSet(affectedRaions, nextRaions)));
     return EmergencyStatus(
-        region: observation.region,
-        active: observation.active,
-        observedAt: time,
-        seenAt: time,
-        isPossible: observation.isPossible,
-        noticeText: observation.noticeText,
-        changedAt:
-            active == observation.active && isPossible == observation.isPossible
-                ? changedAt
-                : time);
+      region: observation.region,
+      active: observation.active,
+      observedAt: time,
+      seenAt: time,
+      isPossible: observation.isPossible,
+      noticeText: observation.noticeText,
+      scope: nextScope,
+      affectedRaions: nextRaions,
+      changedAt: unchanged ? changedAt : time,
+    );
   }
 
   Map<String, Object?> toJson() => {
@@ -124,6 +160,12 @@ class EmergencyStatus {
         'cancellationSince': cancellationSince,
         'isPossible': isPossible,
         'noticeText': noticeText,
+        if (active == true && scope != null) 'scope': scope!.id,
+        if (active == true && affectedRaions.isNotEmpty)
+          'affectedRaions': KyivOblastRaion.values
+              .where(affectedRaions.contains)
+              .map((r) => r.id)
+              .toList(growable: false),
       };
 
   factory EmergencyStatus.fromJson(Map<String, dynamic> data) {
@@ -142,15 +184,25 @@ class EmergencyStatus {
                 data['cancellationSince'] > data['seenAt']))) {
       throw const FormatException('Invalid emergency status');
     }
+    final active = data['active'] as bool;
+    final rawScope = data['scope'];
+    final scope =
+        active && rawScope is String ? EmergencyScope.tryParse(rawScope) : null;
+    final affectedRaions = active
+        ? KyivOblastRaion.parseSet(data['affectedRaions'])
+        : const <KyivOblastRaion>{};
     return EmergencyStatus(
-        region: DtekRegion.fromId(data['region'] as String?),
-        active: data['active'] as bool,
-        observedAt: data['observedAt'] as int,
-        changedAt: data['changedAt'] as int,
-        seenAt: data['seenAt'] as int,
-        cancellationSince: data['cancellationSince'] as int?,
-        isPossible: data['isPossible'] as bool? ?? false,
-        noticeText: data['noticeText'] as String? ?? '');
+      region: DtekRegion.fromId(data['region'] as String?),
+      active: active,
+      observedAt: data['observedAt'] as int,
+      changedAt: data['changedAt'] as int,
+      seenAt: data['seenAt'] as int,
+      cancellationSince: data['cancellationSince'] as int?,
+      isPossible: data['isPossible'] as bool? ?? false,
+      noticeText: data['noticeText'] as String? ?? '',
+      scope: scope,
+      affectedRaions: affectedRaions,
+    );
   }
 }
 
@@ -198,11 +250,22 @@ class EmergencyPush {
       return null;
     }
     final region = DtekRegion.fromId(rawRegion as String?);
-    final observation = EmergencyObservation(active, observedAt,
-        region: region,
-        confirmed: true,
-        isPossible: active && (possible == true || possible == 'true'),
-        noticeText: data['noticeText'] as String? ?? '');
+    final rawScope = data['scope'];
+    final scope =
+        active && rawScope is String ? EmergencyScope.tryParse(rawScope) : null;
+    final affectedRaions = active
+        ? KyivOblastRaion.parseSet(data['affectedRaions'])
+        : const <KyivOblastRaion>{};
+    final observation = EmergencyObservation(
+      active,
+      observedAt,
+      region: region,
+      confirmed: true,
+      isPossible: active && (possible == true || possible == 'true'),
+      noticeText: data['noticeText'] as String? ?? '',
+      scope: scope,
+      affectedRaions: affectedRaions,
+    );
     return observation.isValidAt(now)
         ? EmergencyPush(observation, expiresAt)
         : null;

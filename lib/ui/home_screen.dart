@@ -322,6 +322,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           isStale: state.isEmergencyStatusStale,
           isPossible: state.isEmergencyPossible,
           noticeText: state.emergencyNoticeText,
+          presentation: state.emergencyBannerPresentation,
           region: state.showRegionBadge ? state.currentRegion : null,
           onLongPress: () => _confirmHideEmergencyBanner(notifier, state.currentRegion),
         ),

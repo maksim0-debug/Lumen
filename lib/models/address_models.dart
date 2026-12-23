@@ -5,6 +5,7 @@ import 'package:timezone/timezone.dart' as tz;
 import '../services/schedule_clock.dart';
 import '../utils/app_formatters.dart';
 import 'dtek_region.dart';
+import 'kyiv_oblast_raion.dart';
 
 final RegExp _whitespaceCollapsePattern = RegExp(r'\s+');
 final RegExp _placeholderHouseDashPattern = RegExp(r'^[\-—–]+$');
@@ -90,6 +91,10 @@ class SavedAddress {
   final int sortOrder;
   final int createdAt;
 
+  /// Optional explicit Kyiv Oblast raion chosen by the user to disambiguate
+  /// homonymous villages (e.g., `с. Калинівка`) or unmapped settlements.
+  final KyivOblastRaion? raionOverride;
+
   const SavedAddress({
     required this.id,
     this.region = DtekRegion.krem,
@@ -103,6 +108,7 @@ class SavedAddress {
     this.notifyOutages = true,
     this.sortOrder = 0,
     this.createdAt = 0,
+    this.raionOverride,
   });
 
   /// Stable logical key identifying the physical address independent of label.
@@ -175,6 +181,8 @@ class SavedAddress {
     bool? notifyOutages,
     int? sortOrder,
     int? createdAt,
+    KyivOblastRaion? raionOverride,
+    bool clearRaionOverride = false,
   }) {
     return SavedAddress(
       id: id ?? this.id,
@@ -189,12 +197,19 @@ class SavedAddress {
       notifyOutages: notifyOutages ?? this.notifyOutages,
       sortOrder: sortOrder ?? this.sortOrder,
       createdAt: createdAt ?? this.createdAt,
+      raionOverride: clearRaionOverride
+          ? null
+          : (raionOverride ?? this.raionOverride),
     );
   }
 
-  Map<String, Object?> toDbRow({bool includeRegion = false}) => {
+  Map<String, Object?> toDbRow({
+    bool includeRegion = false,
+    bool includeRaionOverride = false,
+  }) => {
         'id': id,
         if (includeRegion) 'region': region.id,
+        if (includeRaionOverride) 'raion_override': raionOverride?.id,
         'city': city,
         'street': street,
         'house': house,
@@ -231,6 +246,9 @@ class SavedAddress {
       notifyOutages: (row['notify_outages'] as int? ?? 1) == 1,
       sortOrder: row['sort_order'] as int? ?? 0,
       createdAt: row['created_at'] as int? ?? 0,
+      raionOverride: region == DtekRegion.krem
+          ? KyivOblastRaion.tryParse(row['raion_override'] as String?)
+          : null,
     );
   }
 
@@ -249,7 +267,8 @@ class SavedAddress {
           isFavorite == other.isFavorite &&
           notifyOutages == other.notifyOutages &&
           sortOrder == other.sortOrder &&
-          createdAt == other.createdAt;
+          createdAt == other.createdAt &&
+          raionOverride == other.raionOverride;
 
   @override
   int get hashCode => Object.hash(
@@ -265,6 +284,7 @@ class SavedAddress {
         notifyOutages,
         sortOrder,
         createdAt,
+        raionOverride,
       );
 }
 

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../models/dtek_region.dart';
 import '../models/emergency_status.dart';
+import '../models/kyiv_oblast_raion.dart';
 import '../models/schedule_snapshot.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
@@ -115,6 +116,13 @@ class WorkerScheduleService {
     final nowMs = ingestion.now().millisecondsSinceEpoch;
     final isPossible = active && raw['isPossible'] == true;
     final noticeText = raw['noticeText'] is String ? raw['noticeText'] as String : '';
+    final rawScope = raw['scope'];
+    final scope = active && rawScope is String
+        ? EmergencyScope.tryParse(rawScope)
+        : null;
+    final affectedRaions = active
+        ? KyivOblastRaion.parseSet(raw['affectedRaions'])
+        : const <KyivOblastRaion>{};
     final observation = EmergencyObservation(
       active,
       observedAt,
@@ -122,6 +130,8 @@ class WorkerScheduleService {
       confirmed: true,
       isPossible: isPossible,
       noticeText: noticeText,
+      scope: scope,
+      affectedRaions: affectedRaions,
     );
     if (!observation.isValidAt(nowMs)) return;
     try {

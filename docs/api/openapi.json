@@ -63,7 +63,44 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "timestamp": { "type": "string", "format": "date-time" },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "region": { "type": "string", "enum": ["krem", "kem"] },
+                        "is_active": { "type": "boolean" },
+                        "is_fresh": { "type": "boolean" },
+                        "is_possible": { "type": "boolean" },
+                        "state": {
+                          "type": "string",
+                          "enum": ["inactive", "active", "possible", "unknown"]
+                        },
+                        "scope": {
+                          "type": "string",
+                          "enum": ["global", "raions", "oblast_partial"],
+                          "nullable": true
+                        },
+                        "affected_raions": {
+                          "type": "array",
+                          "items": { "type": "string" }
+                        },
+                        "notice_text": { "type": "string" },
+                        "observed_at": { "type": "string", "format": "date-time", "nullable": true },
+                        "changed_at": { "type": "string", "format": "date-time", "nullable": true },
+                        "seen_at": { "type": "string", "format": "date-time", "nullable": true }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "400": {
             "description": "Invalid region provided"

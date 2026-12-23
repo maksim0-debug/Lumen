@@ -14,6 +14,8 @@ for (const example of cases) test(`emergency parser: ${example.name}`, () => {
     assert.equal(observation.isPossible, example.possible);
     assert.equal(observation.confirmed, true);
     if ('noticeText' in example) assert.equal(observation.noticeText, example.noticeText);
+    if ('scope' in example) assert.equal(observation.scope, example.scope);
+    if ('affectedRaions' in example) assert.deepEqual(observation.affectedRaions ?? [], example.affectedRaions);
   }
 });
 const realNow = Date.now;
@@ -42,4 +44,52 @@ test('cancellation requires independent newer observations; reactivation clears 
   const refreshed = acceptEmergency(candidate, { active: true, observedAt: now - 58000 });
   assert.equal(refreshed.cancellationSince, undefined);
   assert.equal(refreshed.changedAt, active.changedAt);
+});
+
+test('raion scope transitions advance changedAt when affectedRaions change while active', () => {
+  const first = acceptEmergency(undefined, {
+    active: true,
+    isPossible: true,
+    confirmed: true,
+    scope: 'raions',
+    affectedRaions: ['bila_tserkva'],
+    observedAt: now - 60000,
+  });
+  assert.equal(first.changedAt, now - 60000);
+  assert.deepEqual(first.affectedRaions, ['bila_tserkva']);
+
+  // Identical raion set keeps changedAt stable.
+  const same = acceptEmergency(first, {
+    active: true,
+    isPossible: true,
+    confirmed: true,
+    scope: 'raions',
+    affectedRaions: ['bila_tserkva'],
+    observedAt: now - 50000,
+  });
+  assert.equal(same.changedAt, first.changedAt);
+
+  // Adding Bucha bumps changedAt so Bucha users receive a fresh push.
+  const expanded = acceptEmergency(same, {
+    active: true,
+    isPossible: true,
+    confirmed: true,
+    scope: 'raions',
+    affectedRaions: ['bila_tserkva', 'bucha'],
+    observedAt: now - 40000,
+  });
+  assert.equal(expanded.changedAt, now - 40000);
+  assert.deepEqual(expanded.affectedRaions, ['bila_tserkva', 'bucha']);
+
+  // Shifting strictly to Bucha bumps changedAt so Bila Tserkva users can clear.
+  const shifted = acceptEmergency(expanded, {
+    active: true,
+    isPossible: true,
+    confirmed: true,
+    scope: 'raions',
+    affectedRaions: ['bucha'],
+    observedAt: now - 30000,
+  });
+  assert.equal(shifted.changedAt, now - 30000);
+  assert.deepEqual(shifted.affectedRaions, ['bucha']);
 });

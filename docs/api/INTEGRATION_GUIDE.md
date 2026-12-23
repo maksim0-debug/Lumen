@@ -14,7 +14,7 @@ If you are an AI assistant processing this document to interact with the Lumen A
 - **Real-Time Data**: Connect to `GET /stream` for Server-Sent Events (`event: power_status`, `event: emergency_status`, `event: schedule_updated`, `event: manual_event_added`).
 - **Manual Power Reporting**: Send `POST /power/events` with `{"status": "online"|"offline"}` (body must be under 64KB).
 - **Outage Schedule Regions & Groups**: Pass optional `region=krem|kem` (default `krem`). `krem` (Kyiv Oblast) has 12 groups (`GPV1.1`..`GPV6.2`); `kem` (Kyiv city) has dynamic queues (`GPV1.1`..`GPV60.1`). Qualified keys such as `kem:GPV18.1` are also accepted in `group`.
-- **Emergency Status**: `GET /emergency?region=krem|kem` returns the selected region plus a `regions: { krem, kem }` breakdown.
+- **Emergency Status**: `GET /emergency?region=krem|kem` returns the selected region plus a `regions: { krem, kem }` breakdown, including Kyiv Oblast district targeting (`scope`: `"global"|"raions"|"oblast_partial"|null` and `affected_raions`: list of canonical raion IDs such as `"bila_tserkva"`, `"bucha"`).
 
 ---
 
@@ -251,7 +251,8 @@ def handle_event(event: str, data: dict):
     elif event == "power_status":
         print(f"⚡ Power status changed: {data.get('state').upper()} (reason: {data.get('reason')})")
     elif event == "emergency_status":
-        print(f"🚨 Emergency ({data.get('region')}): {data.get('state')} (active={data.get('is_active')})")
+        raions = data.get("affected_raions") or []
+        print(f"🚨 Emergency ({data.get('region')}): {data.get('state')} (active={data.get('is_active')}, scope={data.get('scope')}, raions={raions})")
     elif event == "schedule_updated":
         print(f"📅 DTEK Schedule updated for {data.get('groups_count')} groups")
     elif event == "manual_event_added":

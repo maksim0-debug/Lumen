@@ -103,6 +103,8 @@ class EmergencyStatusService {
         cancellationSince: parsed.cancellationSince,
         isPossible: parsed.isPossible,
         noticeText: parsed.noticeText,
+        scope: parsed.scope,
+        affectedRaions: parsed.affectedRaions,
       );
     } catch (error) {
       AppLogger.w(
