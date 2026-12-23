@@ -7,6 +7,7 @@ export interface RegionConfig {
   readonly operatorName: string;
   readonly shortBadge: string;
   readonly dtekUrl: string;
+  readonly dtekHomeUrl: string;
   readonly yasnoPlannedUrl?: string;
   readonly snapshotTopic: string;
   readonly snapshotCollapseKey: string;
@@ -28,6 +29,7 @@ export const REGION_CONFIGS: Readonly<Record<RegionId, RegionConfig>> = {
     operatorName: 'ДТЕК Київські регіональні електромережі',
     shortBadge: 'Обл.',
     dtekUrl: 'https://www.dtek-krem.com.ua/ua/shutdowns',
+    dtekHomeUrl: 'https://www.dtek-krem.com.ua/ua',
     snapshotTopic: 'lumen_schedules_v1',
     snapshotCollapseKey: 'schedule_snapshot',
     emergencyTopic: 'emergency_alerts',
@@ -46,6 +48,7 @@ export const REGION_CONFIGS: Readonly<Record<RegionId, RegionConfig>> = {
     operatorName: 'ДТЕК Київські електромережі',
     shortBadge: 'Київ',
     dtekUrl: 'https://www.dtek-kem.com.ua/ua/shutdowns',
+    dtekHomeUrl: 'https://www.dtek-kem.com.ua/ua',
     yasnoPlannedUrl: 'https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages',
     snapshotTopic: 'kem_lumen_schedules_v1',
     snapshotCollapseKey: 'schedule_snapshot_kem',

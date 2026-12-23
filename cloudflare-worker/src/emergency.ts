@@ -34,16 +34,28 @@ function attribute(node: DefaultTreeAdapterTypes.Element, name: string): string 
   return node.attrs.find(attr => attr.name === name)?.value ?? '';
 }
 
-const EMERGENCY = /(?:екстрен[а-яіїєґ]*|аварійн[а-яіїєґ]*)(?:\s+(?:відключен|вимкнен|знеструмлен)[а-яіїєґ]*)?/;
-const CANCELLATION_WORDS = /(?:скасован[а-яіїєґ]*|скасовано|відмінен[а-яіїєґ]*|відмінено|припинен[а-яіїєґ]*|припинено|не діють|не застосовуються|не застосовують|не вводяться|не запроваджуються|не введен[а-яіїєґ]*|не запроваджен[а-яіїєґ]*|немає|відсутн[а-яіїєґ]*)/.source;
-const CANCELLATION_FILLER = /(?:(?:електроенергії|вже|були|наразі|більше)\s+)*/.source;
-const CANCELLED = new RegExp(`${CANCELLATION_WORDS}\\s+${CANCELLATION_FILLER}${EMERGENCY.source}|${EMERGENCY.source}\\s+${CANCELLATION_FILLER}${CANCELLATION_WORDS}`);
-const HYPOTHETICAL = /якщо|у разі|уникн|запобіг|не допуст|недопущ|будуть/;
+const NUMERIC_DOT = /(?<=\d)\.(?=\d)/g;
+const ABBREVIATION_DOT = /(^|[\s(,«"—–-])(м|с|смт|с-ще|вул|пров|просп|пр-т|бульв|б-р|буд|кв)\.(?=\s*[а-яіїєґ0-9])/g;
+const EMERGENCY = /(?<![а-яіїєґ])(?:екстрен[а-яіїєґ]*|аварі(?:йн[а-яіїєґ]*(?:-(?:відновлювальн|ремонтн)[а-яіїєґ]*)?|[яюїйє][а-яіїєґ]*))(?:\s+(?:відключен|вимкнен|знеструмлен|робот)[а-яіїєґ]*)?/;
+const CANCELLATION_WORDS = /(?:скасован[а-яіїєґ]*|відмінен[а-яіїєґ]*|припинен[а-яіїєґ]*|ліквідован[а-яіїєґ]*|усунут[а-яіїєґ]*|усунен[а-яіїєґ]*|завершен[а-яіїєґ]*|не діють|не застосовуються|не застосовують|не вводяться|не запроваджуються|не введен[а-яіїєґ]*|не запроваджен[а-яіїєґ]*|немає|відсутн[а-яіїєґ]*)/.source;
+const CANCELLATION_FILLER = /(?:(?:електроенергії|наслідк[а-яіїєґ]*|повністю|вже|було|були|наразі|більше|(?:в|у|на)\s+(?:(?:електро)?мереж|ліні|підстанці|енергооб['’ʼ]?єкт)[а-яіїєґ]*)\s+)*/.source;
+const CANCELLED = new RegExp(`${CANCELLATION_WORDS}\\s+${CANCELLATION_FILLER}${EMERGENCY.source}|${EMERGENCY.source}\\s+${CANCELLATION_FILLER}${CANCELLATION_WORDS}`, 'g');
+const HYPOTHETICAL = /(?<![а-яіїєґ])(?:якщо|(?:у|в)\s+(?:разі|випадку)|чи\s+є|уникн|запобіг|не допуст|недопущ|будуть)/;
 const STANDARD = /(?:введені|введено|запроваджені|запроваджено|застосовуються|діють)\s+екстрені відключення|екстрені відключення\s+(?:введені|введено|запроваджені|запроваджено|діють|застосовуються)/;
-const LOCAL = /район|частин|окрем|громад|населен|вулиц|адрес|локаль/;
-
-const WHOLE = /(?:всій|усій|всю|усю|всьому|усьому)\s+(?:област|києв|міст)|(?:всіх|усіх)\s+(?:район|громад)|по\s+(?:всьому|усьому)\s+(?:києву|місту)/;
+const LOCAL = /район|частин|частков|окрем|громад|населен|вулиц|адрес|локаль/;
+const WHOLE = /(?:всій|усій|всю|усю)\s+област|(?:всіх|усіх)\s+(?:район|громад)|(?:всьому|усьому)\s+(?:києв|міст)|по\s+(?:(?:всьому|усьому)\s+)?(?:києву|місту)/;
 const UNCERTAIN = /можлив|можуть|може/;
+const UNSCHEDULED_OUTAGE = /(?<![а-яіїєґ])(?:знеструмлен[а-яіїєґ]*|без\s+(?:світла|електропостачання|електроенергії)|пошкоджен[а-яіїєґ]*\s+(?:(?:електро)?мереж|ліні|підстанці|енергооб['’ʼ]?єкт)[а-яіїєґ]*)/;
+const OUTAGE_RESOLVED = /(?<![а-яіїєґ])(?:(?:відновлен|заживлен|ліквідован|усунут|усунен|скасован|завершен)[оіаей](?![а-яіїєґ])|повернул[иао](?![а-яіїєґ])|немає|відсутн[а-яіїєґ]*|планов[а-яіїєґ]*)/;
+const SCHEDULES_SUSPENDED = /(?<![а-яіїєґ])графік[а-яіїєґ]*(?:\s+[а-яіїєґ'’ʼ-]+){0,4}\s+не\s+(?:діють|застосовуються|застосовують|працюють)/;
+
+function splitSentences(normalized: string): string[] {
+  return normalized
+    .replace(NUMERIC_DOT, '/')
+    .replace(ABBREVIATION_DOT, '$1$2 ')
+    .replace(/\s+/g, ' ')
+    .split(/[.!?;]/);
+}
 
 function statusFromNodes(html: string, nodes: DefaultTreeAdapterTypes.Element[], observedAt: number): EmergencyObservation | undefined {
   if (!html || /_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\./.test(html)) return undefined;
@@ -52,25 +64,45 @@ function statusFromNodes(html: string, nodes: DefaultTreeAdapterTypes.Element[],
     attribute(node, 'class').split(/\s+/).some(name => ['m-attention', 'modal-attention'].includes(name)));
   const states = new Set<boolean>();
   const texts = new Set<string>();
-  let isPossible = false;
+  let hasGlobal = false;
   for (const notice of notices) {
     const source = text(notice).split('\n').map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n\n');
     if (!source) continue;
     texts.add(source);
     const normalized = source.toLowerCase().replace(/i/g, 'і').replace(/\s+/g, ' ');
     let hasEmergency = false;
-    for (const part of normalized.split(/[.!?;]/)) {
-      const sentence = part.replace(new RegExp(CANCELLED.source, 'g'), '');
-      if (!EMERGENCY.test(sentence) || HYPOTHETICAL.test(sentence)) continue;
-      hasEmergency = true;
-      isPossible ||= !STANDARD.test(sentence) || UNCERTAIN.test(sentence) || (LOCAL.test(sentence) && !WHOLE.test(sentence));
+    let hasGlobalEmergency = false;
+    let hasUnscheduledOutage = false;
+    let hasSchedulesSuspended = false;
+    for (const part of splitSentences(normalized)) {
+      const sentence = part.replace(CANCELLED, '');
+      if (HYPOTHETICAL.test(sentence)) continue;
+      if (EMERGENCY.test(sentence)) {
+        hasEmergency = true;
+        if (STANDARD.test(sentence) && !UNCERTAIN.test(sentence) && !(LOCAL.test(sentence) && !WHOLE.test(sentence))) {
+          hasGlobalEmergency = true;
+        }
+      }
+      if (UNSCHEDULED_OUTAGE.test(sentence) && !OUTAGE_RESOLVED.test(sentence)) {
+        hasUnscheduledOutage = true;
+      }
+      if (SCHEDULES_SUSPENDED.test(sentence)) {
+        hasSchedulesSuspended = true;
+      }
     }
-    if (hasEmergency) states.add(true);
-    else states.add(false);
+    if (!hasEmergency && hasUnscheduledOutage && hasSchedulesSuspended) {
+      hasEmergency = true;
+    }
+    if (hasEmergency) {
+      states.add(true);
+      hasGlobal ||= hasGlobalEmergency;
+    } else {
+      states.add(false);
+    }
   }
   if (states.size === 1) {
     const active = [...states][0];
-    return { active, observedAt, confirmed: true, isPossible: active && isPossible, noticeText: [...texts].join('\n\n') };
+    return { active, observedAt, confirmed: true, isPossible: active && !hasGlobal, noticeText: [...texts].join('\n\n') };
   }
   if (states.size || notices.length) return undefined;
   return /<html(?:\s|>)/i.test(html) && /<body(?:\s|>)/i.test(html) &&
@@ -80,6 +112,19 @@ function statusFromNodes(html: string, nodes: DefaultTreeAdapterTypes.Element[],
 
 export function extractEmergencyStatus(html: string): boolean | null {
   return statusFromNodes(html, elements(parse(html)), 1)?.active ?? null;
+}
+
+export function mergeEmergencyObservations(
+  primary: EmergencyObservation | undefined,
+  secondary: EmergencyObservation | undefined,
+): EmergencyObservation | undefined {
+  if (primary?.active && !primary.isPossible) return primary;
+  if (secondary?.active) {
+    if (!primary?.active) return secondary;
+    if (primary.isPossible && !secondary.isPossible) return secondary;
+    return primary;
+  }
+  return primary ?? secondary;
 }
 
 export function validObservation(value: unknown, now = Date.now()): value is EmergencyObservation {

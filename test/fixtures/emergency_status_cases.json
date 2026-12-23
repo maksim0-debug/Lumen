@@ -273,5 +273,84 @@
     "html": "<div id='modal-attention'>Аварійні знеструмлення скасовано. Діють стабілізаційні відключення.</div>",
     "active": false,
     "possible": false
+  },
+  {
+    "name": "local grid accident with stabilization notice from screenshot",
+    "html": "<div id=\"modal-attention\"><h2>Шановні клієнти!</h2><p>За наказом НЕК Укренерго <strong>23.12</strong> діють <strong>стабілізаційні відключення електроенергії</strong>.<br>Через аварію в мережі знеструмлено частково <strong>м. Біла Церква та Білоцерківський</strong> район. Тут графіки не діють.</p><button>Добре</button></div>",
+    "active": true,
+    "possible": true,
+    "noticeText": "Шановні клієнти!\n\nЗа наказом НЕК Укренерго 23.12 діють стабілізаційні відключення електроенергії.\n\nЧерез аварію в мережі знеструмлено частково м. Біла Церква та Білоцерківський район. Тут графіки не діють."
+  },
+  {
+    "name": "accident nominative without outage noun",
+    "html": "<div id='modal-attention'><p>Сталася аварія на підстанції в Обухівському районі. Енергетики працюють над відновленням.</p></div>",
+    "active": true,
+    "possible": true
+  },
+  {
+    "name": "accident resolved in grid",
+    "html": "<div id='modal-attention'><p>Аварію в мережі ліквідовано. Діють стабілізаційні відключення.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "accident consequences eliminated",
+    "html": "<div id='modal-attention'><p>Наслідки аварії повністю усунуто. Графіки діють у звичайному режимі.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "emergency repair works completed",
+    "html": "<div id='modal-attention'><p>Аварійно-відновлювальні роботи завершено. Світло повернули всім клієнтам.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "advisory in case of accident is not active",
+    "html": "<div id='modal-attention'><p>У випадку аварії звертайтесь до чат-боту. Перевірте, чи є аварія за вашою адресою.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "accident-free operation wording is not emergency",
+    "html": "<div id='modal-attention'><p>Діють стабілізаційні відключення для безаварійної роботи електромережі.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "standard emergency with city abbreviation stays local",
+    "html": "<div id='modal-attention'><p>Введені екстрені відключення у м. Біла Церква та Білоцерківському районі.</p></div>",
+    "active": true,
+    "possible": true
+  },
+  {
+    "name": "standard emergency partially in oblast stays local",
+    "html": "<div id='modal-attention'><p>Введені екстрені відключення частково у Київській області.</p></div>",
+    "active": true,
+    "possible": true
+  },
+  {
+    "name": "unscheduled damage outage with suspended schedules without emergency word",
+    "html": "<div id='modal-attention'><p>За наказом НЕК Укренерго 23.12 діють стабілізаційні відключення. Через пошкодження мережі знеструмлено частково м. Біла Церква та Білоцерківський район, енергетики працюють над відновленням світла. Тут графіки не діють.</p></div>",
+    "active": true,
+    "possible": true
+  },
+  {
+    "name": "schedules suspended without outage is not emergency",
+    "html": "<div id='modal-attention'><p>На 23.12 обмежень електроенергії немає. Графіки відключень не діють.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "resolved outage with suspended schedules is not emergency",
+    "html": "<div id='modal-attention'><p>Знеструмлення ліквідовано, світло повернули всім абонентам. Обмежень немає, графіки не діють.</p></div>",
+    "active": false,
+    "possible": false
+  },
+  {
+    "name": "global standard emergency with secondary accident mention stays global",
+    "html": "<div id='modal-attention'><p>За наказом НЕК Укренерго введені екстрені відключення електроенергії. Енергетики усувають аварію в мережі.</p></div>",
+    "active": true,
+    "possible": false
   }
 ]

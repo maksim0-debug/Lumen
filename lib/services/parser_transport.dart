@@ -392,10 +392,20 @@ extension _ParserTransport on ParserService {
         await _parserLog(
             'Парсер HTTP: Знайдено JSON графіків (${json.length} символів)');
       }
+      final observedAt = _responseObservationTime(response, startedAt);
+      final resolvedEmergency = await _resolveEmergencyWithHome(
+        context,
+        primaryHtml: html,
+        primaryObservedAt: observedAt,
+      );
+      if (!context.active) {
+        return const _ParserHttpAttempt(_HttpDisposition.unavailable);
+      }
       final result = await parseFetchedPage(json,
           originalHtml: html,
+          emergencyOverride: resolvedEmergency,
           isCurrent: () => context.active,
-          observedAt: _responseObservationTime(response, startedAt));
+          observedAt: observedAt);
       if (!context.active) {
         return const _ParserHttpAttempt(_HttpDisposition.unavailable);
       }
@@ -439,6 +449,177 @@ extension _ParserTransport on ParserService {
       deadline.cancel();
       client.close(force: true);
       context.abortHttp = null;
+    }
+  }
+
+  Future<EmergencyObservation?> _fetchHomeEmergency(
+    _ParserFetchContext context, {
+    InAppWebViewController? webViewController,
+  }) async {
+    if (_homeTarget == null || !context.active) return null;
+    final remaining = context.remaining;
+    if (remaining < const Duration(milliseconds: 800)) return null;
+    final timeout = remaining < const Duration(seconds: 6)
+        ? remaining
+        : const Duration(seconds: 6);
+    EmergencyObservation? homeObservation;
+    if (webViewController != null) {
+      homeObservation =
+          await _fetchHomeEmergencyViaWebView(webViewController, timeout);
+    }
+    if (homeObservation == null && context.active) {
+      homeObservation = await _fetchHomeEmergencyViaHttp(context, timeout);
+    }
+    return homeObservation;
+  }
+
+  Future<EmergencyObservation?> _resolveEmergencyWithHome(
+    _ParserFetchContext context, {
+    required String? primaryHtml,
+    required int primaryObservedAt,
+    InAppWebViewController? webViewController,
+  }) async {
+    final primary = primaryHtml == null
+        ? null
+        : EmergencyStatusParser.parseObservation(
+            primaryHtml,
+            primaryObservedAt,
+            region: region,
+          );
+    if (_homeTarget == null ||
+        !context.active ||
+        (primary != null && primary.active && !primary.isPossible)) {
+      return primary;
+    }
+    final homeObservation = await _fetchHomeEmergency(
+      context,
+      webViewController: webViewController,
+    );
+    final merged =
+        EmergencyStatusParser.mergeObservations(primary, homeObservation);
+    if (homeObservation != null &&
+        homeObservation.active &&
+        (primary == null ||
+            !primary.active ||
+            (primary.isPossible && !homeObservation.isPossible))) {
+      context.event('home_emergency_detected', {
+        'isPossible': homeObservation.isPossible,
+        'source': webViewController != null ? 'webview_or_http' : 'http',
+      });
+      await _parserLog(
+          'Парсер: Виявлено повідомлення про екстрені/аварійні відключення '
+          'на головній сторінці ДТЕК');
+    }
+    return merged;
+  }
+
+  Future<EmergencyObservation?> _fetchHomeEmergencyViaWebView(
+    InAppWebViewController controller,
+    Duration timeout,
+  ) async {
+    final homeTarget = _homeTarget;
+    if (homeTarget == null) return null;
+    try {
+      final startedAt = DateTime.now().millisecondsSinceEpoch;
+      final callResult = await controller
+          .callAsyncJavaScript(
+            functionBody: '''
+              const ac = new AbortController();
+              const timer = setTimeout(() => ac.abort(), timeoutMs);
+              try {
+                const resp = await fetch(url, {
+                  credentials: 'same-origin',
+                  cache: 'no-store',
+                  signal: ac.signal,
+                });
+                if (!resp.ok) return null;
+                return await resp.text();
+              } catch (_) {
+                return null;
+              } finally {
+                clearTimeout(timer);
+              }
+            ''',
+            arguments: {
+              'url': homeTarget.toString(),
+              'timeoutMs': timeout.inMilliseconds,
+            },
+          )
+          .timeout(timeout + const Duration(milliseconds: 500));
+      final html = callResult?.value;
+      if (html is! String || html.isEmpty) return null;
+      if (ParserProtection.classify(html) != ParserPageProtection.none) {
+        return null;
+      }
+      return EmergencyStatusParser.parseObservation(
+        html,
+        startedAt,
+        region: region,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<EmergencyObservation?> _fetchHomeEmergencyViaHttp(
+    _ParserFetchContext? context,
+    Duration timeout,
+  ) async {
+    final homeTarget = _homeTarget;
+    if (homeTarget == null) return null;
+    final startedAt = DateTime.now().millisecondsSinceEpoch;
+    final client = _httpClientFactory();
+    client.userAgent = _httpUserAgent ?? ParserService._fallbackHttpUserAgent;
+    client.connectionTimeout = timeout;
+    final previousAbort = context?.abortHttp;
+    if (context != null) {
+      context.abortHttp = () {
+        client.close(force: true);
+        previousAbort?.call();
+      };
+    }
+    final deadline = Timer(timeout, () => client.close(force: true));
+    try {
+      final request = await client.getUrl(homeTarget);
+      request.headers
+          .set('Accept', 'text/html,application/xhtml+xml,*/*;q=0.8');
+      request.headers.set('Accept-Language', 'uk-UA,uk;q=0.9,en;q=0.7');
+      request.headers.set('Cache-Control', 'no-cache, no-store');
+      request.headers.set('Referer', _target.toString());
+      request.headers.set('Sec-Fetch-Dest', 'document');
+      request.headers.set('Sec-Fetch-Mode', 'navigate');
+      request.headers.set('Sec-Fetch-Site', 'same-origin');
+      request.headers.set('Upgrade-Insecure-Requests', '1');
+      final cookies = _cookies.header(homeTarget, DateTime.now());
+      if (cookies.isNotEmpty) request.headers.set('Cookie', cookies);
+      final response = await request.close();
+      if (response.statusCode != 200) {
+        await response.drain<void>();
+        return null;
+      }
+      final bytes = <int>[];
+      final maxBytes = regionConfig.maxHtmlBytes;
+      await for (final chunk in response) {
+        if (context != null && !context.active) return null;
+        if (bytes.length + chunk.length > maxBytes) return null;
+        bytes.addAll(chunk);
+      }
+      final html = utf8.decode(bytes, allowMalformed: true);
+      if (ParserProtection.classify(html) != ParserPageProtection.none) {
+        return null;
+      }
+      _cookies.updateFromHttp(response.cookies, homeTarget, DateTime.now());
+      return EmergencyStatusParser.parseObservation(
+        html,
+        _responseObservationTime(response, startedAt),
+        region: region,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      deadline.cancel();
+      if (context != null) context.abortHttp = previousAbort;
+      client.close(force: true);
     }
   }
 
@@ -649,6 +830,8 @@ extension _ParserTransport on ParserService {
       });
       String? parsedJson;
       String? parsedHtml;
+      var homeCheckedForToken = false;
+      EmergencyObservation? cachedHomeObservation;
       String? capturedHtml;
       ParserPageProtection? capturedProtection;
       await _parserLog(
@@ -791,9 +974,47 @@ extension _ParserTransport on ParserService {
                 continue;
               }
               if (!current(token)) return;
+              final primaryEmergency = html == null
+                  ? null
+                  : EmergencyStatusParser.parseObservation(
+                      html,
+                      observedAt,
+                      region: region,
+                    );
+              if (!homeCheckedForToken &&
+                  _homeTarget != null &&
+                  (primaryEmergency == null ||
+                      !primaryEmergency.active ||
+                      primaryEmergency.isPossible)) {
+                homeCheckedForToken = true;
+                cachedHomeObservation = await _fetchHomeEmergency(
+                  context,
+                  webViewController: controller,
+                );
+                if (!current(token)) return;
+              }
+              final resolvedEmergency = EmergencyStatusParser.mergeObservations(
+                primaryEmergency,
+                cachedHomeObservation,
+              );
+              if (cachedHomeObservation != null &&
+                  cachedHomeObservation.active &&
+                  (primaryEmergency == null ||
+                      !primaryEmergency.active ||
+                      (primaryEmergency.isPossible &&
+                          !cachedHomeObservation.isPossible))) {
+                context.event('home_emergency_detected', {
+                  'isPossible': cachedHomeObservation.isPossible,
+                  'source': 'webview_or_http',
+                });
+                await _parserLog(
+                    'Парсер: Виявлено повідомлення про екстрені/аварійні відключення '
+                    'на головній сторінці ДТЕК');
+              }
               final result = await parseFetchedPage(json,
                   originalHtml: html,
                   observedAt: observedAt,
+                  emergencyOverride: resolvedEmergency,
                   isCurrent: () => current(token));
               if (!current(token)) return;
               parsedJson = json;

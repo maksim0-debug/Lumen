@@ -1413,6 +1413,131 @@ void main() {
       expect(parser.isVerificationRequired, isTrue);
       expect(parser.isInteractiveChallengePaused(), isTrue);
     });
+
+    test(
+        'Homepage emergency notice overrides maintenance modal on /ua/shutdowns without flapping',
+        () async {
+      final homeTarget = Uri.parse('http://127.0.0.1:${server.port}/ua');
+      final paths = <String>[];
+      respond = (request, _) async {
+        paths.add(request.uri.path);
+        if (request.uri.path == '/ua') {
+          request.response.write(
+            '<html><body><div id="modal-attention" class="m-attention newdesign-modal">'
+            '<h6>Шановні клієнти!</h6>'
+            '<p>За наказом НЕК Укренерго <strong>23.12</strong> діють стабілізаційні відключення електроенергії. '
+            'Через аварію в мережі знеструмлено частково <strong>м. Біла Церква та Білоцерківський</strong> район. '
+            'Тут графіки не діють.</p>'
+            '<button>Добре</button></div></body></html>',
+          );
+        } else {
+          request.response.write(
+            '<html><body>'
+            '<div id="modal-attention" class="m-attention">'
+            '<p>Ми проводимо технічні роботи, деякі сервіси тимчасово недоступні.</p>'
+            '</div>'
+            '<script>DisconSchedule.fact = ${jsonEncode(_fact())};</script>'
+            '</body></html>',
+          );
+        }
+        await request.response.close();
+      };
+
+      final observedStates = <bool?>[];
+      final sub = EmergencyStatusService().changes.listen((status) {
+        observedStates.add(status.active);
+      });
+      try {
+        final homeAwareParser = ParserService.forTesting(
+          target: target,
+          homeTarget: homeTarget,
+          policy: _policy,
+          httpClientFactory: () => HttpOverrides.runWithHttpOverrides(
+            HttpClient.new,
+            _SocketOverrides(),
+          ),
+        );
+        final result = await homeAwareParser.fetchSnapshot();
+        expect(paths, ['/ua/shutdowns', '/ua']);
+        expect(result.schedules, hasLength(12));
+        expect(result.emergency, isNotNull);
+        expect(result.emergency!.active, isTrue);
+        expect(result.emergency!.isPossible, isTrue);
+        expect(result.emergency!.noticeText, contains('Біла Церква'));
+        expect(result.html, contains('id="lumen-emergency"'));
+        await Future<void>.delayed(Duration.zero);
+        // Must observe active directly once, never flapping false -> true.
+        expect(observedStates, [true]);
+      } finally {
+        await sub.cancel();
+      }
+    });
+
+    test(
+        'Homepage check is skipped when /ua/shutdowns already reports global emergency',
+        () async {
+      final homeTarget = Uri.parse('http://127.0.0.1:${server.port}/ua');
+      final paths = <String>[];
+      respond = (request, _) async {
+        paths.add(request.uri.path);
+        request.response.write(
+          '<html><body>'
+          '<div id="modal-attention">За наказом НЕК Укренерго введені екстрені відключення.</div>'
+          '<script>DisconSchedule.fact = ${jsonEncode(_fact())};</script>'
+          '</body></html>',
+        );
+        await request.response.close();
+      };
+
+      final homeAwareParser = ParserService.forTesting(
+        target: target,
+        homeTarget: homeTarget,
+        policy: _policy,
+        httpClientFactory: () => HttpOverrides.runWithHttpOverrides(
+          HttpClient.new,
+          _SocketOverrides(),
+        ),
+      );
+      final result = await homeAwareParser.fetchSnapshot();
+      expect(paths, ['/ua/shutdowns']);
+      expect(result.schedules, hasLength(12));
+      expect(result.emergency?.active, isTrue);
+      expect(result.emergency?.isPossible, isFalse);
+    });
+
+    test(
+        'Homepage WAF or HTTP failure degrades gracefully without breaking schedules or triggering verification hold',
+        () async {
+      final homeTarget = Uri.parse('http://127.0.0.1:${server.port}/ua');
+      respond = (request, _) async {
+        if (request.uri.path == '/ua') {
+          request.response.statusCode = 500;
+          request.response.write('Internal Error');
+        } else {
+          request.response.write(
+            '<html><body>'
+            '<div id="modal-attention"><p>Технічні роботи.</p></div>'
+            '<script>DisconSchedule.fact = ${jsonEncode(_fact())};</script>'
+            '</body></html>',
+          );
+        }
+        await request.response.close();
+      };
+
+      final homeAwareParser = ParserService.forTesting(
+        target: target,
+        homeTarget: homeTarget,
+        policy: _policy,
+        httpClientFactory: () => HttpOverrides.runWithHttpOverrides(
+          HttpClient.new,
+          _SocketOverrides(),
+        ),
+      );
+      final result = await homeAwareParser.fetchSnapshot();
+      expect(result.schedules, hasLength(12));
+      expect(result.emergency?.active, isFalse);
+      expect(homeAwareParser.isVerificationRequired, isFalse);
+    });
   });
 
   test(

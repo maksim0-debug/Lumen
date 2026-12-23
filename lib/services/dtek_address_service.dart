@@ -779,7 +779,17 @@ return await resp.text();
         region: region,
       );
       if (observation != null && observation.isValidAt(nowMs)) {
-        await EmergencyStatusService().observe(observation, now: nowMs);
+        final service = EmergencyStatusService();
+        if (!observation.active) {
+          // Address lookups only fetch `/ua/shutdowns`, which may display a
+          // maintenance modal while an active emergency notice lives on `/ua`.
+          // Do not clear an already fresh active emergency from this partial check.
+          final current = await service.read(region: region);
+          if (current.active == true && current.isFreshAt(nowMs)) {
+            return;
+          }
+        }
+        await service.observe(observation, now: nowMs);
       }
     } catch (error) {
       AppLogger.d(

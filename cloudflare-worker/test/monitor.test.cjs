@@ -625,3 +625,58 @@ test('snapshot endpoint includes latest emergency observation and refreshes obse
   assert.equal(second.emergency.observedAt, now);
   assert.equal(second.emergency.changedAt, first.emergency.changedAt);
 });
+
+test('cron merges homepage /ua emergency notice when /ua/shutdowns only shows maintenance', async () => {
+  const worker = require('../src/index.ts').default;
+  const originalFetch = global.fetch;
+  const originalLog = console.log;
+  const capturedInputs = [];
+  const requestedUrls = [];
+  global.fetch = async url => {
+    const u = String(url);
+    requestedUrls.push(u);
+    if (u.includes('yasno.ua')) {
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.endsWith('/ua/shutdowns')) {
+      return new Response(
+        '<html><body><div id="modal-attention">Ми проводимо технічні роботи.</div>' +
+        '<script>DisconSchedule.fact = null;</script></body></html>',
+        { status: 200 },
+      );
+    }
+    if (u.endsWith('/ua')) {
+      return new Response(
+        '<html><body><div id="modal-attention" class="m-attention newdesign-modal">' +
+        '<h6>Шановні клієнти!</h6>' +
+        '<p>За наказом НЕК Укренерго <strong>23.12</strong> діють стабілізаційні відключення. ' +
+        'Через аварію в мережі знеструмлено частково <strong>м. Біла Церква та Білоцерківський</strong> район. ' +
+        'Тут графіки не діють.</p><button>Добре</button></div></body></html>',
+        { status: 200 },
+      );
+    }
+    return new Response('', { status: 404 });
+  };
+  console.log = () => {};
+  const env = { SCHEDULE_MONITOR: {
+    idFromName: name => name,
+    get: name => ({
+      fetch: async (_url, init) => {
+        if (name === 'dtek-krem') capturedInputs.push(JSON.parse(init.body));
+        return Response.json({ status: 'success', errors: [] });
+      },
+    }),
+  } };
+  try {
+    await worker.scheduled({}, env, {});
+    assert.ok(requestedUrls.some(u => u.endsWith('/ua/shutdowns')));
+    assert.ok(requestedUrls.some(u => u.endsWith('/ua')));
+    assert.equal(capturedInputs.length, 1);
+    assert.equal(capturedInputs[0].emergency.active, true);
+    assert.equal(capturedInputs[0].emergency.isPossible, true);
+    assert.match(capturedInputs[0].emergency.noticeText, /Біла Церква/);
+  } finally {
+    global.fetch = originalFetch;
+    console.log = originalLog;
+  }
+});

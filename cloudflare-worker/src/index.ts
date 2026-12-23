@@ -1,5 +1,6 @@
+import { mergeEmergencyObservations, readEmergencyObservation, type EmergencyObservation } from './emergency';
 import { DIAGNOSTIC_CLIENT_TOPIC, getServiceAccount, groupToTopic, sendFcmTopicNotification } from './fcm';
-import { getRegionConfig, isValidGroupId, parseRegionParam, type RegionId } from './region';
+import { getRegionConfig, isValidGroupId, parseRegionParam, REGION_CONFIGS, type RegionId } from './region';
 import { ALL_GROUPS, DTEK_URL, MAX_HTML_BYTES, parseSnapshotForRegion, PayloadError, readLimitedBody } from './schedule';
 import type { MonitorProcessInput, MonitoringReport } from './monitor';
 import { compactSnapshot, compactSnapshotV2 } from './snapshot';
@@ -75,6 +76,25 @@ function reportResponse(report: MonitoringReport): Response {
   return Response.json(report, { status });
 }
 
+async function fetchHomeEmergencyObservation(homeUrl: string): Promise<EmergencyObservation | undefined> {
+  try {
+    const startedAt = Date.now();
+    const response = await fetch(homeUrl, {
+      signal: AbortSignal.timeout(8_000),
+      headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'uk-UA,uk;q=0.9', 'Cache-Control': 'no-cache, no-store' },
+    });
+    if (!response.ok) return undefined;
+    const html = await readLimitedBody(response.body);
+    const date = Date.parse(response.headers.get('Date') ?? '');
+    const age = Number(response.headers.get('Age') ?? 0);
+    const observedAt = Math.min(startedAt - (Number.isFinite(age) && age >= 0 ? age * 1000 : 0),
+      Number.isFinite(date) ? date : startedAt);
+    return readEmergencyObservation(html, observedAt);
+  } catch {
+    return undefined;
+  }
+}
+
 async function runMonitoringCheck(env: Env): Promise<MonitoringReport> {
   const startedAt = Date.now();
   const response = await fetch(DTEK_URL, { signal: AbortSignal.timeout(20_000),
@@ -85,7 +105,14 @@ async function runMonitoringCheck(env: Env): Promise<MonitoringReport> {
   const age = Number(response.headers.get('Age') ?? 0);
   const observedAt = Math.min(startedAt - (Number.isFinite(age) && age >= 0 ? age * 1000 : 0),
     Number.isFinite(date) ? date : startedAt);
-  return processScheduleHtml(html, env, 'cron_fetch', false, observedAt, 'krem');
+  const primaryEmergency = readEmergencyObservation(html, observedAt);
+  let emergency = primaryEmergency;
+  const isChallenge = /_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\./.test(html);
+  if (!isChallenge && (!primaryEmergency?.active || primaryEmergency.isPossible)) {
+    const homeEmergency = await fetchHomeEmergencyObservation(REGION_CONFIGS.krem.dtekHomeUrl);
+    emergency = mergeEmergencyObservations(primaryEmergency, homeEmergency);
+  }
+  return processMonitorInput({ html, emergency, source: 'cron_fetch', dryRun: false, observedAt, region: 'krem' }, env);
 }
 
 async function runKemMonitoringCheck(env: Env): Promise<MonitoringReport> {

@@ -50,6 +50,7 @@ class DtekRegionConfig {
   final String operatorName;
   final String shortBadge;
   final String origin;
+  final String homePath;
   final String shutdownsPath;
   final String ajaxPath;
   final String streetsCacheFile;
@@ -67,6 +68,7 @@ class DtekRegionConfig {
     required this.operatorName,
     required this.shortBadge,
     required this.origin,
+    this.homePath = '/ua',
     this.shutdownsPath = '/ua/shutdowns',
     this.ajaxPath = '/ua/ajax',
     required this.streetsCacheFile,
@@ -79,6 +81,7 @@ class DtekRegionConfig {
   });
 
   Uri get originUri => Uri.parse(origin);
+  Uri get homeUri => originUri.resolve(homePath);
   Uri get shutdownsUri => originUri.resolve(shutdownsPath);
   Uri get ajaxUri => originUri.resolve(ajaxPath);
   String get snapshotTopic => '${topicPrefix}lumen_schedules_v1';

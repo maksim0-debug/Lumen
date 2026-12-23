@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lumen/models/emergency_status.dart';
 import 'package:lumen/services/parser_service.dart';
 import 'package:lumen/services/emergency_status_parser.dart';
 
@@ -117,6 +118,157 @@ void main() {
 </div>
 ''';
       expect(ParserService.extractEmergencyStatus(plannedHtml), isFalse);
+    });
+
+    test(
+        'detects all Ukrainian inflections of accident noun as possible emergency',
+        () {
+      const inflections = [
+        'Сталася аварія в мережі.',
+        'Через аварію знеструмлено частину споживачів.',
+        'Внаслідок аварії в мережі діють обмеження.',
+        'У зв’язку з аварією на підстанції можливі затримки.',
+        'Зафіксовані аварії на лініях електропередач.',
+        'Через аваріях на підстанціях знеструмлено вулиці.',
+        'Через аварiю в мережi знеструмлено частково м. Бiла Церква.',
+      ];
+      for (final text in inflections) {
+        final observation = EmergencyStatusParser.parseObservation(
+          '<div id="modal-attention"><p>$text</p></div>',
+          1000,
+        );
+        expect(observation, isNotNull, reason: text);
+        expect(observation!.active, isTrue, reason: text);
+        expect(observation.isPossible, isTrue, reason: text);
+      }
+    });
+
+    test(
+        'handles Latin i homoglyphs in suspended schedules fallback and abbreviations',
+        () {
+      const html = '''
+<div id="modal-attention">
+  <p>За наказом НЕК Укренерго 23.12 дiють стабiлiзацiйнi вiдключення.</p>
+  <p>Через пошкодження мережi знеструмлено частково м. Бiла Церква та Бiлоцеркiвський район. Тут графiки не дiють.</p>
+</div>
+''';
+      final observation = EmergencyStatusParser.parseObservation(html, 1000);
+      expect(observation, isNotNull);
+      expect(observation!.active, isTrue);
+      expect(observation.isPossible, isTrue);
+    });
+
+    test(
+        'does not merge distinct sentences ending in oblast or hour abbreviations',
+        () {
+      const html = '''
+<div id="modal-attention">
+  <p>Роботи тривають до 18:00 год. Екстрені відключення скасовано.</p>
+</div>
+''';
+      final observation = EmergencyStatusParser.parseObservation(html, 1000);
+      expect(observation, isNotNull);
+      expect(observation!.active, isFalse);
+      expect(observation.isPossible, isFalse);
+    });
+
+    test(
+        'does not produce false positives on randomized benign stabilization notices',
+        () {
+      const dates = ['01.01', '23.12', '31.12.2026'];
+      const phrases = [
+        'діють стабілізаційні відключення електроенергії',
+        'обмежень електроенергії немає, графіки відключень не діють',
+        'планові ремонтні роботи для безаварійної роботи мережі',
+        'аварію в мережі повністю ліквідовано',
+        'наслідки аварії усунуто, світло повернули всім абонентам',
+        'у випадку аварії перевірте, чи є аварія за вашою адресою',
+        'аварійно-відновлювальні роботи завершено',
+      ];
+      for (final date in dates) {
+        for (final phrase in phrases) {
+          final html =
+              '<div id="modal-attention"><p>На $date $phrase.</p></div>';
+          final observation =
+              EmergencyStatusParser.parseObservation(html, 1000);
+          expect(observation, isNotNull, reason: '$date: $phrase');
+          expect(observation!.active, isFalse, reason: '$date: $phrase');
+          expect(observation.isPossible, isFalse, reason: '$date: $phrase');
+        }
+      }
+    });
+
+    test(
+        'parses real DTEK homepage newdesign-modal HTML with inline spans and OK button',
+        () {
+      const liveHomepageModal = '''
+<div class="m-attention micromodal-slide newdesign-modal is-open" id="modal-attention" aria-hidden="false">
+  <div class="modal__overlay modal__overlay--opacity" tabindex="-1" data-micromodal-close="">
+    <div class="modal__container m-attention__container modal__container--firstPopup" role="dialog" aria-modal="true">
+      <div class="modal__container__inner">
+        <div class="modal__head"><h6 class="modal__title">Шановні клієнти!</h6></div>
+        <div class="m-attention__body">
+          <div class="m-attention__text"><p>За наказом НЕК Укренерго <strong>23.12</strong><span data-teams="true">&nbsp;</span>діють <strong>стабілізаційні відключення електроенергії</strong>.&nbsp;Через аварію в мережі знеструмлено частково <strong>м. Біла Церква та Білоцерківський</strong> район. Тут графіки не діють.</p></div>
+        </div>
+      </div>
+      <button class="modal__close m-attention__close modal__close__ok">Добре</button>
+    </div>
+  </div>
+</div>
+''';
+      final observation =
+          EmergencyStatusParser.parseObservation(liveHomepageModal, 2000);
+      expect(observation, isNotNull);
+      expect(observation!.active, isTrue);
+      expect(observation.isPossible, isTrue);
+      expect(observation.confirmed, isTrue);
+      expect(observation.noticeText, contains('Біла Церква'));
+      expect(observation.noticeText, isNot(contains('Добре')));
+    });
+
+    test('mergeObservations prioritizes active homepage notice over shutdowns maintenance banner',
+        () {
+      const maintenanceShutdowns = EmergencyObservation(
+        false,
+        1000,
+        confirmed: true,
+        noticeText: 'Ми проводимо технічні роботи',
+      );
+      const localHomeAccident = EmergencyObservation(
+        true,
+        1005,
+        confirmed: true,
+        isPossible: true,
+        noticeText: 'Через аварію в мережі знеструмлено частково м. Біла Церква.',
+      );
+      const globalEmergency = EmergencyObservation(
+        true,
+        1010,
+        confirmed: true,
+        isPossible: false,
+        noticeText: 'Введені екстрені відключення.',
+      );
+
+      final mergedLocal = EmergencyStatusParser.mergeObservations(
+          maintenanceShutdowns, localHomeAccident);
+      expect(mergedLocal, same(localHomeAccident));
+
+      final mergedGlobalOnPrimary = EmergencyStatusParser.mergeObservations(
+          globalEmergency, localHomeAccident);
+      expect(mergedGlobalOnPrimary, same(globalEmergency));
+
+      final mergedUpgradeToGlobal = EmergencyStatusParser.mergeObservations(
+          localHomeAccident, globalEmergency);
+      expect(mergedUpgradeToGlobal, same(globalEmergency));
+
+      final mergedBothInactive = EmergencyStatusParser.mergeObservations(
+          maintenanceShutdowns,
+          const EmergencyObservation(false, 1005, confirmed: true));
+      expect(mergedBothInactive, same(maintenanceShutdowns));
+
+      final mergedFallbackOnly =
+          EmergencyStatusParser.mergeObservations(maintenanceShutdowns, null);
+      expect(mergedFallbackOnly, same(maintenanceShutdowns));
     });
   });
 }

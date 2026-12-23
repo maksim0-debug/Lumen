@@ -152,6 +152,7 @@ class ParserService {
     ParserFetchPolicy policy = const ParserFetchPolicy(),
   })  : _policy = policy,
         _target = DtekRegionConfig.forRegion(region).shutdownsUri,
+        _homeTarget = DtekRegionConfig.forRegion(region).homeUri,
         _windows = Platform.isWindows,
         _httpClientFactory = HttpClient.new,
         _environmentFactory = null,
@@ -166,6 +167,7 @@ class ParserService {
   ParserService.forTesting({
     this.region = DtekRegion.krem,
     Uri? target,
+    Uri? homeTarget,
     ParserFetchPolicy policy = const ParserFetchPolicy(),
     bool windows = false,
     HttpClient Function()? httpClientFactory,
@@ -175,6 +177,7 @@ class ParserService {
     ParserSession? session,
   })  : _policy = policy,
         _target = target ?? DtekRegionConfig.forRegion(region).shutdownsUri,
+        _homeTarget = homeTarget,
         _windows = windows,
         _httpClientFactory = httpClientFactory ?? HttpClient.new,
         _environmentFactory = environmentFactory,
@@ -187,6 +190,7 @@ class ParserService {
   final Future<bool?> Function()? _networkAvailable;
   final ParserFetchPolicy _policy;
   final Uri _target;
+  final Uri? _homeTarget;
   final bool _windows;
   final HttpClient Function() _httpClientFactory;
   final Future<WebViewEnvironment?> Function()? _environmentFactory;
@@ -204,6 +208,7 @@ class ParserService {
       Duration(minutes: 30);
 
   Uri get targetUri => _target;
+  Uri? get homeTargetUri => _homeTarget;
   String? get httpUserAgent => _session.httpUserAgent;
   String? get csrfToken => _session.csrfToken;
   String? get lastUpdateFact => _session.lastUpdateFact;
@@ -249,10 +254,30 @@ class ParserService {
       origin: _target,
       userAgent: userAgent,
     );
+    final effectiveObservedAt =
+        observedAt ?? DateTime.now().millisecondsSinceEpoch;
+    final primaryEmergency = EmergencyStatusParser.parseObservation(
+      html,
+      effectiveObservedAt,
+      region: region,
+    );
+    EmergencyObservation? resolvedEmergency = primaryEmergency;
+    if (_homeTarget != null &&
+        (primaryEmergency == null ||
+            !primaryEmergency.active ||
+            primaryEmergency.isPossible)) {
+      final homeEmergency =
+          await _fetchHomeEmergencyViaHttp(null, const Duration(seconds: 6));
+      resolvedEmergency = EmergencyStatusParser.mergeObservations(
+        primaryEmergency,
+        homeEmergency,
+      );
+    }
     final result = await parseFetchedPage(
       rawJson,
       originalHtml: html,
-      observedAt: observedAt,
+      observedAt: effectiveObservedAt,
+      emergencyOverride: resolvedEmergency,
       emergencyService: emergencyService,
       persistSchedules: persistSchedules,
     );
@@ -575,6 +600,7 @@ class ParserService {
   Future<ParserFetchResult> parseFetchedPage(String rawJson,
       {String? originalHtml,
       int? observedAt,
+      EmergencyObservation? emergencyOverride,
       EmergencyStatusService? emergencyService,
       bool Function()? isCurrent,
       Future<void> Function(DtekSnapshot)? persistSchedules}) async {
@@ -583,13 +609,14 @@ class ParserService {
     }
     final now = DateTime.now().millisecondsSinceEpoch;
     capturePageMetadata(originalHtml);
-    final observation = originalHtml == null
-        ? null
-        : EmergencyStatusParser.parseObservation(
-            originalHtml,
-            observedAt ?? now,
-            region: region,
-          );
+    final observation = emergencyOverride ??
+        (originalHtml == null
+            ? null
+            : EmergencyStatusParser.parseObservation(
+                originalHtml,
+                observedAt ?? now,
+                region: region,
+              ));
     final emergency =
         observation != null && observation.isValidAt(now) ? observation : null;
     if (emergency != null) {
