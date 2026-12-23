@@ -150,11 +150,21 @@ class HouseStatusCard extends StatelessWidget {
 
     final contrastNote = _buildContrastNote(kind, activeAddress.region);
     final updateTimeShort = _extractShortTime(status?.updateTimestamp);
+    final locationBadge = showRegionBadge
+        ? activeAddress.locationBadgeLabel(
+            fallbackToRegionBadge: true,
+            avoidDuplicateIn: activeAddress.shortAddress,
+            maxLength: AppFormatters.compactSettlementBadgeMaxLength,
+          )
+        : null;
     final groupBadge = currentGroup.isEmpty
         ? ''
         : (showRegionBadge
-            ? AppFormatters.formatGroupBadge(currentGroup,
-                region: activeAddress.region)
+            ? AppFormatters.formatGroupBadge(
+                currentGroup,
+                region: activeAddress.region,
+                locationLabel: locationBadge,
+              )
             : AppFormatters.formatGroupName(currentGroup));
 
     return Padding(

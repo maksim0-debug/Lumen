@@ -589,16 +589,58 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       );
     }
 
-    final subtitleText = state.currentGroup.isEmpty
-        ? (state.showRegionBadge
-            ? '${DtekRegionConfig.forRegion(activeAddress.region).shortBadge} · без черги'
-            : 'Черга не вказана')
-        : (state.showRegionBadge
-            ? AppFormatters.formatGroupBadge(state.currentGroup,
-                region: activeAddress.region, short: true)
-            : AppFormatters.formatGroupName(state.currentGroup));
+    final locationBadge = activeAddress.locationBadgeLabel(
+      fallbackToRegionBadge: state.showRegionBadge,
+      avoidDuplicateIn: activeAddress.displayTitle,
+    );
+    final subtitleStyle = TextStyle(
+      fontSize: 11,
+      fontWeight: FontWeight.w600,
+      color: Theme.of(context).colorScheme.onSurfaceVariant,
+    );
 
-    return ConstrainedBox(
+    final Widget subtitleWidget;
+    if (locationBadge != null && locationBadge.isNotEmpty) {
+      final queueSuffix = state.currentGroup.isEmpty
+          ? 'без черги'
+          : AppFormatters.formatGroupNumber(state.currentGroup);
+      subtitleWidget = Row(
+        key: const ValueKey('home_active_address_subtitle'),
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: Text(
+              locationBadge,
+              key: const ValueKey('home_active_address_location_badge'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: subtitleStyle,
+            ),
+          ),
+          Text(
+            ' · $queueSuffix',
+            key: const ValueKey('home_active_address_queue_suffix'),
+            maxLines: 1,
+            softWrap: false,
+            style: subtitleStyle,
+          ),
+        ],
+      );
+    } else {
+      final plainSubtitle = state.currentGroup.isEmpty
+          ? 'Черга не вказана'
+          : AppFormatters.formatGroupName(state.currentGroup);
+      subtitleWidget = Text(
+        plainSubtitle,
+        key: const ValueKey('home_active_address_subtitle'),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: subtitleStyle,
+      );
+    }
+
+    final selector = ConstrainedBox(
       constraints: BoxConstraints(
           maxWidth: MediaQuery.textScalerOf(context).scale(220)),
       child: InkWell(
@@ -630,20 +672,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                   Icon(Icons.arrow_drop_down, size: 22, color: accent),
                 ],
               ),
-              Text(
-                subtitleText,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                ),
-              ),
+              subtitleWidget,
             ],
           ),
         ),
       ),
+    );
+
+    final tooltipText = activeAddress.fullAddress;
+    if (tooltipText.isEmpty) return selector;
+    return Tooltip(
+      message: tooltipText,
+      child: selector,
     );
   }
 

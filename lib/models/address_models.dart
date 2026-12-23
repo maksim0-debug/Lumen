@@ -147,6 +147,51 @@ class SavedAddress {
 
   String get displayTitle => label.trim().isNotEmpty ? label.trim() : shortAddress;
 
+  /// Resolves the concise settlement or region badge for UI surfaces such as
+  /// the AppBar subtitle or house status card.
+  ///
+  /// - For [DtekRegion.kem], always returns `'Київ'`.
+  /// - For [DtekRegion.krem], returns the cleaned and truncated settlement name
+  ///   (e.g. `'Біла Церква'`), unless it would duplicate [avoidDuplicateIn]
+  ///   (for example, when a streetless village address already displays the
+  ///   settlement name in its primary title or short address). In that case,
+  ///   or if [city] is empty, falls back to `'Обл.'` when
+  ///   [fallbackToRegionBadge] is `true`, or `null` otherwise.
+  String? locationBadgeLabel({
+    required bool fallbackToRegionBadge,
+    String? avoidDuplicateIn,
+    int maxLength = AppFormatters.defaultSettlementBadgeMaxLength,
+  }) {
+    if (region == DtekRegion.kem) {
+      return DtekRegionConfig.kem.shortBadge;
+    }
+
+    final fullSettlement =
+        AppFormatters.formatSettlementName(city, maxLength: null);
+    final fallback =
+        fallbackToRegionBadge ? DtekRegionConfig.krem.shortBadge : null;
+    if (fullSettlement.isEmpty || fullSettlement.toLowerCase() == 'київ') {
+      return fallback;
+    }
+
+    if (avoidDuplicateIn != null && avoidDuplicateIn.trim().isNotEmpty) {
+      final normalizedTarget = AppFormatters.formatSettlementName(
+        avoidDuplicateIn,
+        maxLength: null,
+      ).toLowerCase();
+      final normalizedSettlement = fullSettlement.toLowerCase();
+      if (normalizedTarget == normalizedSettlement ||
+          normalizedTarget.startsWith('$normalizedSettlement,')) {
+        return fallback;
+      }
+    }
+
+    return AppFormatters.formatSettlementName(
+      fullSettlement,
+      maxLength: maxLength,
+    );
+  }
+
   String get primaryGroup {
     if (preferredGroup.isNotEmpty && groups.contains(preferredGroup)) {
       return preferredGroup;
