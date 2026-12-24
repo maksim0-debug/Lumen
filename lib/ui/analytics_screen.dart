@@ -23,8 +23,15 @@ import 'widgets/schedule_deviation_section.dart';
 /// Екран аналітики відключень електроенергії.
 class AnalyticsScreen extends StatefulWidget {
   final String groupKey;
+  final AnalyticsService? analyticsService;
+  final HistoryService? historyService;
 
-  const AnalyticsScreen({super.key, required this.groupKey});
+  const AnalyticsScreen({
+    super.key,
+    required this.groupKey,
+    this.analyticsService,
+    this.historyService,
+  });
 
   @override
   State<AnalyticsScreen> createState() => _AnalyticsScreenState();
@@ -32,7 +39,8 @@ class AnalyticsScreen extends StatefulWidget {
 
 class _AnalyticsScreenState extends State<AnalyticsScreen>
     with SingleTickerProviderStateMixin {
-  final AnalyticsService _analytics = AnalyticsService();
+  late final AnalyticsService _analytics;
+  late final HistoryService _historyService;
   late TabController _tabController;
 
   DataSourceMode _currentMode = DataSourceMode.real;
@@ -76,6 +84,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   bool _comparisonLoading = false;
   bool _comparisonInitialized = false;
   bool _comparisonShowAll = false;
+  int _comparisonRequestId = 0;
   final TextEditingController _comparisonSearchController =
       TextEditingController();
 
@@ -103,6 +112,8 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   @override
   void initState() {
     super.initState();
+    _analytics = widget.analyticsService ?? AnalyticsService();
+    _historyService = widget.historyService ?? HistoryService();
     final parsed = parseQualifiedGroup(widget.groupKey);
     _currentRegion = parsed.region;
     _currentGroup = parsed.group;
@@ -113,7 +124,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
 
   Future<void> _loadKnownKemGroups() async {
     try {
-      final lastKnown = await HistoryService().getLastKnownSchedules();
+      final lastKnown = await _historyService.getLastKnownSchedules();
       final kem = lastKnown.keys
           .map(parseQualifiedGroup)
           .where((p) => p.region == DtekRegion.kem && p.group.isNotEmpty)
@@ -292,7 +303,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
         ),
         RefreshDataIntent: CallbackAction<RefreshDataIntent>(
           onInvoke: (intent) {
-            _loadAllData();
+            _refreshAll();
             return null;
           },
         ),
@@ -358,11 +369,15 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                     if (selected == null) return;
                     if (selected.region != _currentRegion ||
                         selected.bareGroup != _currentGroup) {
+                      final regionChanged = selected.region != _currentRegion;
                       setState(() {
                         _currentRegion = selected.region;
                         _currentGroup = selected.bareGroup;
                         _comparisonShowAll = false;
                         _comparisonSearchController.clear();
+                        if (regionChanged) {
+                          _comparisonData = null;
+                        }
                         if (selected.region == DtekRegion.kem &&
                             !_knownKemGroups.contains(selected.bareGroup)) {
                           _knownKemGroups = ParserService.sortGroupIds(
@@ -370,6 +385,9 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                         }
                       });
                       _loadAllData();
+                      if (regionChanged && _comparisonInitialized) {
+                        _loadComparison(_comparisonDays);
+                      }
                     }
                   },
                   child: Container(
@@ -425,7 +443,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
               icon: Icon(Icons.refresh,
                   color: isDark ? Colors.white : Colors.black87),
               tooltip: 'Оновити (R / F5)',
-              onPressed: _loadAllData,
+              onPressed: _refreshAll,
             ),
             IconButton(
               icon: Icon(Icons.emoji_events_outlined,
@@ -1802,7 +1820,16 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
   // TAB 5: COMPARISON (Порівняння груп)
   // ============================================================
 
+  Future<void> _refreshAll() async {
+    await _loadAllData();
+    if (_comparisonInitialized) {
+      await _loadComparison(_comparisonDays);
+    }
+  }
+
   Future<void> _loadComparison(int periodId) async {
+    final requestId = ++_comparisonRequestId;
+    final region = _currentRegion;
     setState(() {
       _comparisonDays = periodId;
       _comparisonLoading = true;
@@ -1822,15 +1849,20 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
       }
 
       final result = await _analytics.getGroupComparison(
-          startDayOffset: start, endDayOffset: end);
-      if (mounted) {
+        startDayOffset: start,
+        endDayOffset: end,
+        region: region,
+      );
+      if (mounted &&
+          requestId == _comparisonRequestId &&
+          region == _currentRegion) {
         setState(() {
           _comparisonData = result;
           _comparisonLoading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && requestId == _comparisonRequestId) {
         setState(() {
           _comparisonLoading = false;
         });
@@ -1959,26 +1991,27 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
 
   Widget _buildComparisonVerdict(bool isDark, Color accent) {
     final ranked = _regionRankedGroups();
-    if (ranked.isEmpty) return _buildNoDataWidget();
+    final rankedWithData = ranked.where((g) => g.daysWithData > 0).toList();
+    if (rankedWithData.isEmpty) return _buildNoDataWidget();
 
-    final best = ranked.first;
-    final worst = ranked.last;
+    final best = rankedWithData.first;
+    final worst = rankedWithData.last;
 
-    // Знаходимо групу користувача в активному регіоні
+    // Locate the user's selected group/queue within groups that have data.
     final targetKey = _qualifiedGroup;
-    final userIndex = ranked.indexWhere(
+    final userIndex = rankedWithData.indexWhere(
       (g) => g.groupKey == targetKey || g.groupKey == _currentGroup,
     );
-    final userGroup = userIndex >= 0 ? ranked[userIndex] : ranked.first;
+    final userGroup = userIndex >= 0 ? rankedWithData[userIndex] : null;
 
-    // Різниця з лідером
-    final diffWithBest = userGroup.totalOffMinutes - best.totalOffMinutes;
+    // Difference from leader
+    final diffWithBest =
+        userGroup != null ? userGroup.totalOffMinutes - best.totalOffMinutes : 0;
     final diffPercent = best.totalOffMinutes > 0
         ? (diffWithBest / best.totalOffMinutes * 100).round()
         : 0;
 
-    // Позиція користувача
-    final userPosition = userIndex >= 0 ? userIndex + 1 : 1;
+    final userPosition = userIndex >= 0 ? userIndex + 1 : null;
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -2051,7 +2084,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
-                    '#$userPosition',
+                    userPosition != null ? '#$userPosition' : '—',
                     style: TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w800,
@@ -2065,7 +2098,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${userGroup.displayName} (Ви)',
+                        '${userGroup?.displayName ?? GroupStats(groupKey: targetKey, totalOffMinutes: 0, daysWithData: 0).displayName} (Ви)',
                         style: TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 14,
@@ -2074,21 +2107,27 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        diffWithBest == 0
-                            ? 'Ви — лідер! 🎉'
-                            : 'На $diffPercent% більше відключень, ніж у лідера',
+                        userGroup == null
+                            ? 'Немає даних за обраний період'
+                            : (diffWithBest == 0
+                                ? 'Ви — лідер! 🎉'
+                                : (best.totalOffMinutes == 0
+                                    ? 'На ${AppFormatters.formatDuration(diffWithBest)} більше відключень, ніж у лідера'
+                                    : 'На $diffPercent% більше відключень, ніж у лідера')),
                         style: TextStyle(
                           fontSize: 12,
-                          color: diffWithBest == 0
-                              ? Colors.green.shade400
-                              : Colors.orange.shade300,
+                          color: userGroup == null
+                              ? Colors.grey.shade500
+                              : (diffWithBest == 0
+                                  ? Colors.green.shade400
+                                  : Colors.orange.shade300),
                         ),
                       ),
                     ],
                   ),
                 ),
                 Text(
-                  userGroup.totalFormatted,
+                  userGroup != null ? userGroup.totalFormatted : '—',
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
@@ -2144,7 +2183,9 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
     final ranked = _regionRankedGroups();
     if (ranked.isEmpty) return _buildNoDataWidget();
 
-    final worstMinutes = ranked.last.totalOffMinutes;
+    final worstMinutes = ranked
+        .where((g) => g.daysWithData > 0)
+        .fold<int>(0, (m, g) => g.totalOffMinutes > m ? g.totalOffMinutes : m);
     final targetKey = _qualifiedGroup;
     final query = _comparisonSearchController.text
         .trim()
@@ -2202,6 +2243,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
             border: Border.all(
                 color: isDark ? Colors.white10 : Colors.grey.shade300),
           ),
+          clipBehavior: Clip.antiAlias,
           child: visible.isEmpty
               ? const Padding(
                   padding: EdgeInsets.all(24),
@@ -2252,22 +2294,16 @@ class _AnalyticsScreenState extends State<AnalyticsScreen>
                                 ? accent.withValues(alpha: 0.1)
                                 : accent.withValues(alpha: 0.05))
                             : null,
-                        border: Border(
-                          bottom: BorderSide(
-                            color:
-                                isDark ? Colors.white10 : Colors.grey.shade200,
-                            width: index < visible.length - 1 ? 0.5 : 0,
-                          ),
-                        ),
-                        borderRadius: index == 0
-                            ? const BorderRadius.only(
-                                topLeft: Radius.circular(20),
-                                topRight: Radius.circular(20))
-                            : index == visible.length - 1
-                                ? const BorderRadius.only(
-                                    bottomLeft: Radius.circular(20),
-                                    bottomRight: Radius.circular(20))
-                                : null,
+                        border: index < visible.length - 1
+                            ? Border(
+                                bottom: BorderSide(
+                                  color: isDark
+                                      ? Colors.white10
+                                      : Colors.grey.shade200,
+                                  width: 0.5,
+                                ),
+                              )
+                            : null,
                       ),
                       child: Column(
                         children: [

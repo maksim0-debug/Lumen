@@ -638,7 +638,7 @@ class HistoryService {
     if (await ScheduleDayStore.hasSchema(db)) {
       final observations = await db.query('dtek_day_observations',
           where: 'group_key=? AND target_date=?',
-          whereArgs: [groupKey, dateStr],
+          whereArgs: [normalizedKey, dateStr],
           orderBy: 'snapshot_date ASC, source_version ASC');
       final publicationDates = <int, String>{};
       final legacyAbsences = {
@@ -1127,10 +1127,230 @@ class HistoryService {
 
   /// Bulk-loads latest known schedules for all stored groups (zero hardcoded 12-group loop, no N+1).
   /// When [region] is provided, only keys belonging to that region are returned.
+  static Map<String, dynamic>? _resolveEffectiveScheduleRow({
+    required String mapKey,
+    required Map<String, List<Map<String, dynamic>>> historyByKeyDate,
+    required Map<String, Map<String, Object?>> currentStates,
+    required Map<String, Map<String, Object?>> legacyPointers,
+    required Map<String, Map<String, Object?>> latestObservationByKeyDate,
+  }) {
+    final rows = historyByKeyDate[mapKey] ?? const [];
+
+    final current = currentStates[mapKey];
+    if (current != null) {
+      final manualAfterId = current['manual_after_id'] as int? ?? 0;
+      for (final row in rows) {
+        final id = row['id'] as int? ?? 0;
+        final updatedAt = row['dtek_updated_at'];
+        if (id > manualAfterId &&
+            updatedAt is String &&
+            updatedAt.endsWith('(Manual)')) {
+          return row;
+        }
+        if (id <= manualAfterId) break;
+      }
+      return ScheduleDayStore.historyRow(current);
+    }
+
+    final pointer = legacyPointers[mapKey];
+    if (pointer != null) {
+      final sourceId = pointer['history_id'] as int;
+      for (final row in rows) {
+        final id = row['id'] as int? ?? 0;
+        final updatedAt = row['dtek_updated_at'];
+        if (id == sourceId ||
+            (id > sourceId &&
+                updatedAt is String &&
+                updatedAt.endsWith('(Manual)'))) {
+          return row;
+        }
+      }
+    }
+
+    final candidates = List<Map<String, dynamic>>.of(rows);
+    final latestObs = latestObservationByKeyDate[mapKey];
+    if (latestObs != null) {
+      final observation = ScheduleDayStore.historyRow(latestObs);
+      if (rows.isEmpty ||
+          ScheduleDayStore.sourceVersion(rows.first['dtek_updated_at']) !=
+              null) {
+        return observation;
+      }
+      candidates.add(observation);
+    }
+    if (candidates.isEmpty) return null;
+    var latest = candidates.first;
+    int? version(Map<String, dynamic> row) =>
+        ScheduleDayStore.sourceVersion(row['dtek_updated_at']);
+    final firstVersion = version(latest);
+    if (firstVersion != null) {
+      var best = firstVersion;
+      for (final row in candidates.skip(1)) {
+        final candidate = version(row);
+        if (candidate != null && candidate > best) {
+          latest = row;
+          best = candidate;
+        }
+      }
+    }
+    return latest;
+  }
+
+  /// Bulk-loads effective latest schedule rows for the given `YYYY-MM-DD`
+  /// [dateStrings], optionally filtered to [region].
+  Future<({
+    Set<String> discoveredGroups,
+    Map<String, Map<String, dynamic>> effectiveRows,
+  })> _loadEffectiveRowsForDateStrings(
+    List<String> dateStrings, {
+    DtekRegion? region,
+  }) async {
+    if (dateStrings.isEmpty) {
+      return (
+        discoveredGroups: <String>{},
+        effectiveRows: <String, Map<String, dynamic>>{},
+      );
+    }
+
+    final db = await database;
+    bool matchesRegion(String groupKey) =>
+        region == null || parseQualifiedGroup(groupKey).region == region;
+
+    final discoveredGroups = <String>{};
+    final pairKeys = <String>{};
+    final hasObservations = await ScheduleDayStore.hasSchema(db);
+    final hasLegacyPointer = (await db.rawQuery(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dtek_current_schedule'"))
+        .isNotEmpty;
+
+    final currentStates = <String, Map<String, Object?>>{};
+    final legacyPointers = <String, Map<String, Object?>>{};
+    final historyByKeyDate = <String, List<Map<String, dynamic>>>{};
+    final latestObservationByKeyDate = <String, Map<String, Object?>>{};
+
+    // Chunk IN(...) parameters to stay well below SQLite's bind parameter limit.
+    const chunkSize = 200;
+    for (var offset = 0; offset < dateStrings.length; offset += chunkSize) {
+      final chunk = dateStrings.sublist(
+        offset,
+        min(offset + chunkSize, dateStrings.length),
+      );
+      final placeholders = List.filled(chunk.length, '?').join(', ');
+
+      if (hasObservations) {
+        final stateRows = await db.query('dtek_current_day_state',
+            where: 'target_date IN ($placeholders)', whereArgs: chunk);
+        for (final row in stateRows) {
+          final gk = row['group_key'] as String?;
+          final td = row['target_date'] as String?;
+          if (gk == null || td == null || !matchesRegion(gk)) continue;
+          final mapKey = '$gk|$td';
+          discoveredGroups.add(gk);
+          pairKeys.add(mapKey);
+          currentStates[mapKey] = row;
+        }
+      }
+
+      if (hasLegacyPointer) {
+        final pointerRows = await db.query('dtek_current_schedule',
+            where: 'target_date IN ($placeholders)', whereArgs: chunk);
+        for (final row in pointerRows) {
+          final gk = row['group_key'] as String?;
+          final td = row['target_date'] as String?;
+          if (gk == null || td == null || !matchesRegion(gk)) continue;
+          final mapKey = '$gk|$td';
+          discoveredGroups.add(gk);
+          pairKeys.add(mapKey);
+          legacyPointers[mapKey] = row;
+        }
+      }
+
+      final historyRows = await db.query('schedule_history',
+          where: 'target_date IN ($placeholders)',
+          whereArgs: chunk,
+          orderBy: 'id DESC');
+      for (final row in historyRows) {
+        final gk = row['group_key'] as String?;
+        final td = row['target_date'] as String?;
+        if (gk == null || td == null || !matchesRegion(gk)) continue;
+        final mapKey = '$gk|$td';
+        discoveredGroups.add(gk);
+        pairKeys.add(mapKey);
+        historyByKeyDate.putIfAbsent(mapKey, () => []).add(row);
+      }
+
+      if (hasObservations) {
+        final obsRows = await db.query('dtek_day_observations',
+            where: 'target_date IN ($placeholders)',
+            whereArgs: chunk,
+            orderBy: 'snapshot_date DESC, source_version DESC');
+        for (final row in obsRows) {
+          final gk = row['group_key'] as String?;
+          final td = row['target_date'] as String?;
+          if (gk == null || td == null || !matchesRegion(gk)) continue;
+          final mapKey = '$gk|$td';
+          discoveredGroups.add(gk);
+          pairKeys.add(mapKey);
+          latestObservationByKeyDate.putIfAbsent(mapKey, () => row);
+        }
+      }
+    }
+
+    final effectiveRows = <String, Map<String, dynamic>>{};
+    for (final mapKey in pairKeys) {
+      final resolved = _resolveEffectiveScheduleRow(
+        mapKey: mapKey,
+        historyByKeyDate: historyByKeyDate,
+        currentStates: currentStates,
+        legacyPointers: legacyPointers,
+        latestObservationByKeyDate: latestObservationByKeyDate,
+      );
+      if (resolved != null) {
+        effectiveRows[mapKey] = resolved;
+      }
+    }
+
+    return (
+      discoveredGroups: discoveredGroups,
+      effectiveRows: effectiveRows,
+    );
+  }
+
+  /// Bulk-loads effective latest non-empty [DailySchedule] entries per
+  /// qualified group key and date (`YYYY-MM-DD`) across [dates].
+  Future<Map<String, Map<String, DailySchedule>>> getEffectiveSchedulesForDates(
+    Iterable<DateTime> dates, {
+    DtekRegion? region,
+  }) async {
+    final dateStrings = <String>{
+      for (final d in dates)
+        "${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}",
+    }.toList(growable: false);
+
+    final loaded = await _loadEffectiveRowsForDateStrings(
+      dateStrings,
+      region: region,
+    );
+
+    final result = <String, Map<String, DailySchedule>>{};
+    for (final entry in loaded.effectiveRows.entries) {
+      final separator = entry.key.indexOf('|');
+      if (separator <= 0) continue;
+      final group = entry.key.substring(0, separator);
+      final dateStr = entry.key.substring(separator + 1);
+      final code = entry.value['schedule_code'];
+      final schedule =
+          DailySchedule.fromEncodedString(code is String ? code : '');
+      if (schedule.isEmpty) continue;
+      result.putIfAbsent(group, () => {})[dateStr] = schedule;
+    }
+
+    return result;
+  }
+
   Future<Map<String, FullSchedule>> getLastKnownSchedules({
     DtekRegion? region,
   }) async {
-    final db = await database;
     final now = ScheduleClock.now();
     final tomorrow = ScheduleClock.day(now, 1);
 
@@ -1139,137 +1359,16 @@ class HistoryService {
     final tomorrowStr =
         "${tomorrow.year}-${tomorrow.month.toString().padLeft(2, '0')}-${tomorrow.day.toString().padLeft(2, '0')}";
 
-    bool matchesRegion(String groupKey) =>
-        region == null || parseQualifiedGroup(groupKey).region == region;
+    final loaded = await _loadEffectiveRowsForDateStrings(
+      [todayStr, tomorrowStr],
+      region: region,
+    );
 
-    final discoveredGroups = <String>{};
-    final hasObservations = await ScheduleDayStore.hasSchema(db);
-
-    final currentStates = <String, Map<String, Object?>>{};
-    if (hasObservations) {
-      final stateRows = await db.query('dtek_current_day_state',
-          where: 'target_date IN (?, ?)', whereArgs: [todayStr, tomorrowStr]);
-      for (final row in stateRows) {
-        final gk = row['group_key'] as String?;
-        final td = row['target_date'] as String?;
-        if (gk == null || td == null || !matchesRegion(gk)) continue;
-        discoveredGroups.add(gk);
-        currentStates['$gk|$td'] = row;
-      }
-    }
-
-    final legacyPointers = <String, Map<String, Object?>>{};
-    final hasLegacyPointer = (await db.rawQuery(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dtek_current_schedule'"))
-        .isNotEmpty;
-    if (hasLegacyPointer) {
-      final pointerRows = await db.query('dtek_current_schedule',
-          where: 'target_date IN (?, ?)', whereArgs: [todayStr, tomorrowStr]);
-      for (final row in pointerRows) {
-        final gk = row['group_key'] as String?;
-        final td = row['target_date'] as String?;
-        if (gk == null || td == null || !matchesRegion(gk)) continue;
-        discoveredGroups.add(gk);
-        legacyPointers['$gk|$td'] = row;
-      }
-    }
-
-    final historyByKeyDate = <String, List<Map<String, dynamic>>>{};
-    final historyRows = await db.query('schedule_history',
-        where: 'target_date IN (?, ?)',
-        whereArgs: [todayStr, tomorrowStr],
-        orderBy: 'id DESC');
-    for (final row in historyRows) {
-      final gk = row['group_key'] as String?;
-      final td = row['target_date'] as String?;
-      if (gk == null || td == null || !matchesRegion(gk)) continue;
-      discoveredGroups.add(gk);
-      historyByKeyDate.putIfAbsent('$gk|$td', () => []).add(row);
-    }
-
-    final latestObservationByKeyDate = <String, Map<String, Object?>>{};
-    if (hasObservations) {
-      final obsRows = await db.query('dtek_day_observations',
-          where: 'target_date IN (?, ?)',
-          whereArgs: [todayStr, tomorrowStr],
-          orderBy: 'snapshot_date DESC, source_version DESC');
-      for (final row in obsRows) {
-        final gk = row['group_key'] as String?;
-        final td = row['target_date'] as String?;
-        if (gk == null || td == null || !matchesRegion(gk)) continue;
-        discoveredGroups.add(gk);
-        latestObservationByKeyDate.putIfAbsent('$gk|$td', () => row);
-      }
-    }
-
-    Map<String, dynamic>? resolveEffective(String group, String date) {
-      final mapKey = '$group|$date';
-      final rows = historyByKeyDate[mapKey] ?? const [];
-
-      final current = currentStates[mapKey];
-      if (current != null) {
-        final manualAfterId = current['manual_after_id'] as int? ?? 0;
-        for (final row in rows) {
-          final id = row['id'] as int? ?? 0;
-          final updatedAt = row['dtek_updated_at'];
-          if (id > manualAfterId &&
-              updatedAt is String &&
-              updatedAt.endsWith('(Manual)')) {
-            return row;
-          }
-          if (id <= manualAfterId) break;
-        }
-        return ScheduleDayStore.historyRow(current);
-      }
-
-      final pointer = legacyPointers[mapKey];
-      if (pointer != null) {
-        final sourceId = pointer['history_id'] as int;
-        for (final row in rows) {
-          final id = row['id'] as int? ?? 0;
-          final updatedAt = row['dtek_updated_at'];
-          if (id == sourceId ||
-              (id > sourceId &&
-                  updatedAt is String &&
-                  updatedAt.endsWith('(Manual)'))) {
-            return row;
-          }
-        }
-      }
-
-      final candidates = List<Map<String, dynamic>>.of(rows);
-      final latestObs = latestObservationByKeyDate[mapKey];
-      if (latestObs != null) {
-        final observation = ScheduleDayStore.historyRow(latestObs);
-        if (rows.isEmpty ||
-            ScheduleDayStore.sourceVersion(rows.first['dtek_updated_at']) !=
-                null) {
-          return observation;
-        }
-        candidates.add(observation);
-      }
-      if (candidates.isEmpty) return null;
-      var latest = candidates.first;
-      int? version(Map<String, dynamic> row) =>
-          ScheduleDayStore.sourceVersion(row['dtek_updated_at']);
-      final firstVersion = version(latest);
-      if (firstVersion != null) {
-        var best = firstVersion;
-        for (final row in candidates.skip(1)) {
-          final candidate = version(row);
-          if (candidate != null && candidate > best) {
-            latest = row;
-            best = candidate;
-          }
-        }
-      }
-      return latest;
-    }
-
-    final sortedGroups = discoveredGroups.toList()..sort(compareGroupIds);
+    final sortedGroups = loaded.discoveredGroups.toList()
+      ..sort(compareGroupIds);
     final result = <String, FullSchedule>{};
     for (final group in sortedGroups) {
-      final todayRow = resolveEffective(group, todayStr);
+      final todayRow = loaded.effectiveRows['$group|$todayStr'];
       DailySchedule todaySchedule = DailySchedule.empty();
       String lastUpdatedText = "Немає (Offline/Cache)";
 
@@ -1281,7 +1380,7 @@ class HistoryService {
         lastUpdatedText = timestamp is String ? timestamp : 'Невідомо';
       }
 
-      final tomorrowRow = resolveEffective(group, tomorrowStr);
+      final tomorrowRow = loaded.effectiveRows['$group|$tomorrowStr'];
       DailySchedule tomorrowSchedule = DailySchedule.empty();
       if (tomorrowRow != null) {
         final code = tomorrowRow['schedule_code'];

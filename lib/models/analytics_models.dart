@@ -1,3 +1,4 @@
+import 'dtek_region.dart';
 import 'schedule_status.dart';
 import 'power_event.dart';
 
@@ -206,9 +207,13 @@ class GroupStats {
     required this.daysWithData,
   });
 
-  /// Назва групи для UI (напр. "GPV1.1" -> "Група 1.1").
+  /// Display name for UI (e.g. "GPV1.1" -> "Група 1.1", "kem:GPV18.1" -> "Черга 18.1").
   String get displayName {
-    final num = groupKey.replaceFirst('GPV', '');
+    final parsed = parseQualifiedGroup(groupKey);
+    final num = parsed.group.replaceFirst('GPV', '');
+    if (parsed.region == DtekRegion.kem) {
+      return 'Черга $num';
+    }
     return 'Група $num';
   }
 

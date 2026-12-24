@@ -1,4 +1,5 @@
 import '../models/analytics_models.dart';
+import '../models/dtek_region.dart';
 import '../models/power_event.dart';
 import '../models/schedule_status.dart';
 import 'app_logger.dart';
@@ -880,75 +881,102 @@ class AnalyticsService {
   // GROUP COMPARISON (Порівняння груп)
   // ============================================================
 
-  /// Порівняння всіх груп за вибраний період.
-  /// Використовує лише дані графіків (predicted/forecast) з БД.
-  Future<GroupComparisonResult> getGroupComparison(
-      {required int startDayOffset, required int endDayOffset}) async {
-    final now = DateTime.now();
-    const allGroups = ParserService.allGroups;
-    final Map<String, int> totalOff = {};
-    final Map<String, int> daysCount = {};
+  /// Compares all groups/queues in [region] over the requested day-offset range
+  /// (`startDayOffset..endDayOffset`, where `0` = today, `1` = yesterday).
+  /// Uses only scheduled/forecast data stored in the local database.
+  Future<GroupComparisonResult> getGroupComparison({
+    required int startDayOffset,
+    required int endDayOffset,
+    DtekRegion region = DtekRegion.krem,
+  }) async {
+    final now = _now();
+    final today = DateTime(now.year, now.month, now.day);
+    final start =
+        startDayOffset <= endDayOffset ? startDayOffset : endDayOffset;
+    final end = startDayOffset <= endDayOffset ? endDayOffset : startDayOffset;
 
-    for (final group in allGroups) {
-      totalOff[group] = 0;
-      daysCount[group] = 0;
-    }
+    final dates = <DateTime>[
+      for (int d = start; d <= end; d++) today.subtract(Duration(days: d)),
+    ];
 
-    for (int d = startDayOffset; d <= endDayOffset; d++) {
-      final date =
-          DateTime(now.year, now.month, now.day).subtract(Duration(days: d));
+    final schedulesByGroup =
+        await _historyService.getEffectiveSchedulesForDates(
+      dates,
+      region: region,
+    );
 
-      for (final group in allGroups) {
-        final versions = await _historyService.getVersionsForDate(date, group);
-        if (versions.isEmpty) continue;
+    final candidateGroups = <String>{
+      if (region == DtekRegion.krem) ...ParserService.allGroups,
+      ...schedulesByGroup.keys,
+    };
 
-        final schedule = versions.last.toSchedule();
-        int offMinutes = 0;
-        for (int h = 0; h < 24; h++) {
-          final status = schedule.hours[h];
-          switch (status) {
-            case LightStatus.off:
-              offMinutes += 60;
-              break;
-            case LightStatus.semiOn:
-              offMinutes += 30; // перші 30хв без світла
-              break;
-            case LightStatus.semiOff:
-              offMinutes += 30; // другі 30хв без світла
-              break;
-            case LightStatus.maybe:
-              offMinutes += 30; // песимістичний: рахуємо як 50%
-              break;
-            default:
-              break;
+    final orderedGroups = candidateGroups.toList()..sort(compareGroupIds);
+    final List<GroupStats> statsList = [];
+
+    for (final group in orderedGroups) {
+      final byDate = schedulesByGroup[group];
+      int totalOffMinutes = 0;
+      int daysWithData = 0;
+
+      if (byDate != null) {
+        for (final schedule in byDate.values) {
+          if (schedule.isEmpty) continue;
+          int offMinutes = 0;
+          for (int h = 0; h < 24; h++) {
+            final status = schedule.hours[h];
+            switch (status) {
+              case LightStatus.off:
+                offMinutes += 60;
+                break;
+              case LightStatus.semiOn:
+                offMinutes += 30;
+                break;
+              case LightStatus.semiOff:
+                offMinutes += 30;
+                break;
+              case LightStatus.maybe:
+                offMinutes += 30;
+                break;
+              default:
+                break;
+            }
           }
+          totalOffMinutes += offMinutes;
+          daysWithData += 1;
         }
-        totalOff[group] = totalOff[group]! + offMinutes;
-        daysCount[group] = daysCount[group]! + 1;
       }
+
+      statsList.add(GroupStats(
+        groupKey: group,
+        totalOffMinutes: totalOffMinutes,
+        daysWithData: daysWithData,
+      ));
     }
 
-    // Формуємо список GroupStats
-    final List<GroupStats> statsList = allGroups.map((g) {
-      return GroupStats(
-        groupKey: g,
-        totalOffMinutes: totalOff[g]!,
-        daysWithData: daysCount[g]!,
-      );
-    }).toList();
+    // Rank groups with data ahead of 0-data groups (fewer outage minutes = better),
+    // tie-breaking numerically by group identifier.
+    statsList.sort((a, b) {
+      final aHasData = a.daysWithData > 0;
+      final bHasData = b.daysWithData > 0;
+      if (aHasData != bHasData) return aHasData ? -1 : 1;
+      final minutesCmp = a.totalOffMinutes.compareTo(b.totalOffMinutes);
+      if (minutesCmp != 0) return minutesCmp;
+      return compareGroupIds(a.groupKey, b.groupKey);
+    });
 
-    // Сортуємо за хвилинами без світла (менше = краще)
-    statsList.sort((a, b) => a.totalOffMinutes.compareTo(b.totalOffMinutes));
-
-    // Середнє
+    final withData = statsList.where((s) => s.daysWithData > 0).toList();
+    final statsForSummary = withData.isNotEmpty ? withData : statsList;
     final totalAll =
-        statsList.fold<int>(0, (sum, s) => sum + s.totalOffMinutes);
-    final avg = statsList.isNotEmpty ? totalAll / statsList.length : 0.0;
+        statsForSummary.fold<int>(0, (sum, s) => sum + s.totalOffMinutes);
+    final avg =
+        statsForSummary.isNotEmpty ? totalAll / statsForSummary.length : 0.0;
 
     return GroupComparisonResult(
       ranked: statsList,
-      bestGroup: statsList.isNotEmpty ? statsList.first.groupKey : '',
-      worstGroup: statsList.isNotEmpty ? statsList.last.groupKey : '',
+      bestGroup:
+          statsForSummary.isNotEmpty ? statsForSummary.first.groupKey : '',
+      worstGroup:
+          statsForSummary.isNotEmpty ? statsForSummary.last.groupKey : '',
       averageOffMinutes: avg,
     );
   }
