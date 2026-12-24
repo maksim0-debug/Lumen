@@ -167,7 +167,10 @@ class HomeNotifier extends Notifier<HomeState> {
 
   @override
   HomeState build() {
-    _displayedScheduleDay = ScheduleClock.day(_now());
+    final initialDay = ScheduleClock.day(_now());
+    _displayedScheduleDay = initialDay;
+    _lastRolloverCheckDay = initialDay;
+    _tomorrowSelectedOnDay = null;
     _notifier = _customNotifier ?? NotificationService();
     _scheduleNotificationCoordinator = _customScheduleNotificationCoordinator ??
         ScheduleNotificationCoordinator(notifier: _notifier);
@@ -438,9 +441,32 @@ class HomeNotifier extends Notifier<HomeState> {
     );
   }
 
+  DateTime get _currentDisplayDate => state.displayDateAt(_now());
+
+  static int _calendarDayDelta(DateTime from, DateTime to) {
+    final start = DateTime.utc(from.year, from.month, from.day);
+    final end = DateTime.utc(to.year, to.month, to.day);
+    return end.difference(start).inDays;
+  }
+
+  static Map<String, FullSchedule> _rotateSchedulesForDayDelta(
+    Map<String, FullSchedule> schedules,
+    int dayDelta,
+  ) {
+    if (schedules.isEmpty || dayDelta <= 0) return schedules;
+    return {
+      for (final entry in schedules.entries)
+        entry.key: FullSchedule(
+          today: dayDelta == 1 ? entry.value.tomorrow : DailySchedule.empty(),
+          tomorrow: DailySchedule.empty(),
+          lastUpdatedSource: entry.value.lastUpdatedSource,
+        ),
+    };
+  }
+
   // --- RECALCULATE DISPLAY DATA ---
   void recalculateDisplayData() {
-    final displayDate = state.displayDate;
+    final displayDate = _currentDisplayDate;
     DailySchedule? currentDisplay;
     final activeSchedule = state.currentFullSchedule;
 
@@ -473,7 +499,7 @@ class HomeNotifier extends Notifier<HomeState> {
         displayDate,
         baseSchedule: currentDisplay,
       );
-      final now = ScheduleClock.now();
+      final now = ScheduleClock.from(_now());
       final isFuture = !DateUtils.isSameDay(displayDate, now) &&
           DateTime(displayDate.year, displayDate.month, displayDate.day)
               .isAfter(DateTime(now.year, now.month, now.day));
@@ -516,7 +542,7 @@ class HomeNotifier extends Notifier<HomeState> {
   }) {
     DailySchedule? forecast = baseSchedule;
     if (forecast == null || forecast.isEmpty) {
-      final now = ScheduleClock.now();
+      final now = ScheduleClock.from(_now());
       final isToday = date.year == now.year &&
           date.month == now.month &&
           date.day == now.day;
@@ -683,7 +709,7 @@ class HomeNotifier extends Notifier<HomeState> {
   Future<void> navigateDate(int offset) async {
     if (offset == 0) return;
 
-    final now = ScheduleClock.now();
+    final now = ScheduleClock.from(_now());
     final firstAllowed = DateTime(2024);
     DateTime current;
     switch (state.viewMode) {
@@ -720,6 +746,7 @@ class HomeNotifier extends Notifier<HomeState> {
     state = state.copyWith(wasUpdated: false);
 
     if (DateUtils.isSameDay(newDate, today)) {
+      _tomorrowSelectedOnDay = null;
       state = state.copyWith(
         viewMode: ScheduleViewMode.today,
         historyVersions: const [],
@@ -738,6 +765,7 @@ class HomeNotifier extends Notifier<HomeState> {
         recalculateDisplayData();
       }
     } else if (DateUtils.isSameDay(newDate, yesterday)) {
+      _tomorrowSelectedOnDay = null;
       state = state.copyWith(
         viewMode: ScheduleViewMode.yesterday,
         historyDate: newDate,
@@ -754,6 +782,7 @@ class HomeNotifier extends Notifier<HomeState> {
         recalculateDisplayData();
       }
     } else if (DateUtils.isSameDay(newDate, tomorrow)) {
+      _tomorrowSelectedOnDay = ScheduleClock.day(now);
       state = state.copyWith(
         viewMode: ScheduleViewMode.tomorrow,
         historyVersions: const [],
@@ -772,6 +801,7 @@ class HomeNotifier extends Notifier<HomeState> {
         recalculateDisplayData();
       }
     } else {
+      _tomorrowSelectedOnDay = null;
       state = state.copyWith(
         viewMode: ScheduleViewMode.history,
         historyDate: newDate,
@@ -851,7 +881,7 @@ class HomeNotifier extends Notifier<HomeState> {
 
   // --- SELECT DATE ---
   Future<void> selectDate(DateTime picked) async {
-    final now = ScheduleClock.now();
+    final now = ScheduleClock.from(_now());
     final today = DateTime(now.year, now.month, now.day);
     if (DateUtils.isSameDay(picked, today)) {
       await setViewMode(ScheduleViewMode.today);
@@ -864,6 +894,7 @@ class HomeNotifier extends Notifier<HomeState> {
       return;
     }
 
+    _tomorrowSelectedOnDay = null;
     state = state.copyWith(
       wasUpdated: false,
       viewMode: ScheduleViewMode.history,
@@ -886,6 +917,7 @@ class HomeNotifier extends Notifier<HomeState> {
   void cancelDateSelection() {
     if (state.viewMode == ScheduleViewMode.history &&
         state.historyDate == null) {
+      _tomorrowSelectedOnDay = null;
       state = state.copyWith(
         viewMode: ScheduleViewMode.today,
         historyVersions: const [],
@@ -898,9 +930,14 @@ class HomeNotifier extends Notifier<HomeState> {
 
   // --- SET VIEW MODE ---
   Future<void> setViewMode(ScheduleViewMode mode) async {
-    if (state.viewMode == mode && mode != ScheduleViewMode.history) return;
+    final now = ScheduleClock.from(_now());
+    if (state.viewMode == mode && mode != ScheduleViewMode.history) {
+      if (mode == ScheduleViewMode.tomorrow) {
+        _tomorrowSelectedOnDay = ScheduleClock.day(now);
+      }
+      return;
+    }
 
-    final now = ScheduleClock.now();
     DateTime targetDate;
     if (mode == ScheduleViewMode.today) {
       targetDate = DateTime(now.year, now.month, now.day);
@@ -913,6 +950,8 @@ class HomeNotifier extends Notifier<HomeState> {
           state.historyDate ?? DateTime(now.year, now.month, now.day - 1);
     }
 
+    _tomorrowSelectedOnDay =
+        mode == ScheduleViewMode.tomorrow ? ScheduleClock.day(now) : null;
     state = state.copyWith(
       wasUpdated: false,
       viewMode: mode,
@@ -1368,6 +1407,90 @@ class HomeNotifier extends Notifier<HomeState> {
 
   Future<void> _scheduleApplyTail = Future.value();
   late DateTime _displayedScheduleDay;
+  late DateTime _lastRolloverCheckDay;
+  DateTime? _tomorrowSelectedOnDay;
+
+  /// Automatically switches a previous-day "tomorrow" selection to "today"
+  /// once midnight passes in Kyiv time and rotates stale in-memory schedules.
+  ///
+  /// Returns `true` when a day rollover transition was performed.
+  Future<bool> handleDayRolloverIfNeeded({bool reloadCache = true}) async {
+    if (!ref.mounted) return false;
+    final currentDay = ScheduleClock.day(_now());
+    final tomorrowReferenceDay = _tomorrowSelectedOnDay ?? _displayedScheduleDay;
+    final shouldResetTomorrowToToday =
+        state.viewMode == ScheduleViewMode.tomorrow &&
+            _calendarDayDelta(tomorrowReferenceDay, currentDay) > 0;
+    final scheduleDayDelta = _calendarDayDelta(_displayedScheduleDay, currentDay);
+    final dayAdvancedSinceLastCheck =
+        _calendarDayDelta(_lastRolloverCheckDay, currentDay) > 0;
+
+    if (!shouldResetTomorrowToToday && !dayAdvancedSinceLastCheck) {
+      return false;
+    }
+
+    _lastRolloverCheckDay = currentDay;
+    if (shouldResetTomorrowToToday) {
+      _tomorrowSelectedOnDay = null;
+    }
+
+    final shouldRotateInMemory =
+        scheduleDayDelta > 0 && state.allSchedules.isNotEmpty;
+    final rotatedSchedules = shouldRotateInMemory
+        ? _rotateSchedulesForDayDelta(state.allSchedules, scheduleDayDelta)
+        : null;
+
+    if (shouldResetTomorrowToToday) {
+      state = state.copyWith(
+        viewMode: ScheduleViewMode.today,
+        clearHistoryDate: true,
+        clearHistorySchedule: true,
+        historyVersions: const [],
+        selectedVersionIndex: -1,
+        wasUpdated: false,
+        allSchedules: rotatedSchedules,
+        isCachedData: shouldRotateInMemory ? true : state.isCachedData,
+      );
+      recalculateDisplayData();
+    } else if (shouldRotateInMemory) {
+      state = state.copyWith(
+        allSchedules: rotatedSchedules,
+        isCachedData: true,
+        wasUpdated: false,
+        clearHistorySchedule: !state.isHistoryMode,
+        historyVersions: state.isHistoryMode ? state.historyVersions : const [],
+        selectedVersionIndex:
+            state.isHistoryMode ? state.selectedVersionIndex : -1,
+      );
+      recalculateDisplayData();
+    }
+
+    if (!reloadCache) {
+      return true;
+    }
+
+    await refreshReceivedSchedules();
+    if (!ref.mounted) return true;
+
+    if (!state.isHistoryMode) {
+      final snapshotAppliedForCurrentDay =
+          DateUtils.isSameDay(_displayedScheduleDay, currentDay);
+      if (!snapshotAppliedForCurrentDay) {
+        await refreshVersionsForCurrentMode();
+        if (!ref.mounted) return true;
+        await updateStatusDate();
+        if (!ref.mounted) return true;
+      }
+      if (state.dataSourceMode == DataSourceMode.real) {
+        await loadRealOutageData(
+            DateTime(currentDay.year, currentDay.month, currentDay.day));
+        if (!ref.mounted) return true;
+        recalculateDisplayData();
+      }
+    }
+
+    return true;
+  }
 
   Future<void> _applySyncedSchedules(Map<String, FullSchedule> allData,
       {bool fromCache = false}) {
@@ -1425,11 +1548,22 @@ class HomeNotifier extends Notifier<HomeState> {
     }
     final day = ScheduleClock.day(_now());
     final sameDay = DateUtils.isSameDay(_displayedScheduleDay, day);
+    final tomorrowReferenceDay =
+        _tomorrowSelectedOnDay ?? _displayedScheduleDay;
+    final shouldResetTomorrowToToday =
+        state.viewMode == ScheduleViewMode.tomorrow &&
+            _calendarDayDelta(tomorrowReferenceDay, day) > 0;
     // SQLite reloads may only rotate today/tomorrow after midnight. They do
     // not establish a new source publication or a successful network check.
-    if (fromCache && sameDay && _matchesDisplayedSchedules(allData)) return;
+    if (fromCache &&
+        sameDay &&
+        !shouldResetTomorrowToToday &&
+        _matchesDisplayedSchedules(allData)) {
+      return;
+    }
     if (!fromCache &&
         sameDay &&
+        !shouldResetTomorrowToToday &&
         identical(state.allSchedules, allData) &&
         !state.isCachedData &&
         state.statusColor == Colors.green) {
@@ -1438,6 +1572,10 @@ class HomeNotifier extends Notifier<HomeState> {
     final isCachedData =
         fromCache && (!sameDay || !_hasNewerPublication(allData));
     _displayedScheduleDay = day;
+    _lastRolloverCheckDay = day;
+    if (shouldResetTomorrowToToday) {
+      _tomorrowSelectedOnDay = null;
+    }
     final currentIsHistory = state.isHistoryMode;
     final incomingRegions =
         allData.keys.map((k) => parseQualifiedGroup(k).region).toSet();
@@ -1454,6 +1592,15 @@ class HomeNotifier extends Notifier<HomeState> {
           }
         : allData;
     state = state.copyWith(
+      viewMode: shouldResetTomorrowToToday
+          ? ScheduleViewMode.today
+          : state.viewMode,
+      clearHistoryDate: shouldResetTomorrowToToday,
+      clearHistorySchedule: shouldResetTomorrowToToday,
+      historyVersions:
+          shouldResetTomorrowToToday ? const [] : state.historyVersions,
+      selectedVersionIndex:
+          shouldResetTomorrowToToday ? -1 : state.selectedVersionIndex,
       allSchedules: mergedSchedules,
       isCachedData: isCachedData,
       wasUpdated: !isCachedData,
@@ -1470,6 +1617,13 @@ class HomeNotifier extends Notifier<HomeState> {
       await refreshVersionsForCurrentMode();
       if (!ref.mounted) return;
       await updateStatusDate();
+      if (!ref.mounted) return;
+      if ((!sameDay || shouldResetTomorrowToToday) &&
+          state.dataSourceMode == DataSourceMode.real) {
+        await loadRealOutageData(DateTime(day.year, day.month, day.day));
+        if (!ref.mounted) return;
+        recalculateDisplayData();
+      }
     }
 
     unawaited(refreshEmergencyStatus());
@@ -1487,6 +1641,8 @@ class HomeNotifier extends Notifier<HomeState> {
   }
 
   Future<void> refreshAfterResume() async {
+    final rolledOver = await handleDayRolloverIfNeeded(reloadCache: false);
+    if (!ref.mounted) return;
     await refreshReceivedSchedules();
     if (!ref.mounted) return;
     try {
@@ -1505,6 +1661,19 @@ class HomeNotifier extends Notifier<HomeState> {
           tag: 'Main', error: error, stackTrace: stack);
       if (ref.mounted) {
         await loadData(silent: true, diagnosticSource: 'home_resume');
+      }
+    }
+    if (rolledOver && ref.mounted && !state.isHistoryMode) {
+      final today = ScheduleClock.day(_now());
+      if (!DateUtils.isSameDay(_displayedScheduleDay, today)) {
+        await refreshVersionsForCurrentMode();
+        if (!ref.mounted) return;
+        await updateStatusDate();
+        if (!ref.mounted) return;
+      }
+      if (state.dataSourceMode == DataSourceMode.real) {
+        await loadRealOutageData(DateTime(today.year, today.month, today.day));
+        if (ref.mounted) recalculateDisplayData();
       }
     }
   }
@@ -1634,7 +1803,7 @@ class HomeNotifier extends Notifier<HomeState> {
   // --- REFRESH VERSIONS ---
   Future<void> refreshVersionsForCurrentMode() async {
     final requestId = ++_historyLoadRequestId;
-    final targetDate = state.displayDate;
+    final targetDate = _currentDisplayDate;
     final groupAtCall = state.qualifiedCurrentGroup;
     final modeAtCall = state.viewMode;
     if (groupAtCall.isEmpty) {
@@ -1653,7 +1822,7 @@ class HomeNotifier extends Notifier<HomeState> {
       return;
     }
     if (state.qualifiedCurrentGroup != groupAtCall) return;
-    if (!DateUtils.isSameDay(targetDate, state.displayDate)) return;
+    if (!DateUtils.isSameDay(targetDate, _currentDisplayDate)) return;
 
     if (versions.isNotEmpty) {
       final selected = _selectionForVersions(versions, groupAtCall, targetDate);
@@ -1694,7 +1863,7 @@ class HomeNotifier extends Notifier<HomeState> {
 
   // --- UPDATE STATUS DATE ---
   Future<void> updateStatusDate() async {
-    final now = ScheduleClock.now();
+    final now = ScheduleClock.from(_now());
     DateTime targetDate;
     if (state.viewMode == ScheduleViewMode.today) {
       targetDate = DateTime(now.year, now.month, now.day);
@@ -1722,7 +1891,7 @@ class HomeNotifier extends Notifier<HomeState> {
 
     if (state.qualifiedCurrentGroup != groupAtCall ||
         state.viewMode != modeAtCall ||
-        !DateUtils.isSameDay(targetDate, state.displayDate)) {
+        !DateUtils.isSameDay(targetDate, _currentDisplayDate)) {
       return;
     }
 
@@ -1858,7 +2027,7 @@ class HomeNotifier extends Notifier<HomeState> {
       final allEvents = await _powerMonitor.getLocalEvents();
       if (!ref.mounted) return;
       if (requestId != _realOutageLoadRequestId) return;
-      if (!DateUtils.isSameDay(dateAtCall, state.displayDate)) return;
+      if (!DateUtils.isSameDay(dateAtCall, _currentDisplayDate)) return;
 
       final intervals = await _powerMonitor.getOutageIntervalsForDate(
         date,
@@ -1870,7 +2039,7 @@ class HomeNotifier extends Notifier<HomeState> {
       );
       if (!ref.mounted) return;
       if (requestId != _realOutageLoadRequestId) return;
-      if (!DateUtils.isSameDay(dateAtCall, state.displayDate)) return;
+      if (!DateUtils.isSameDay(dateAtCall, _currentDisplayDate)) return;
       state = state.copyWith(
         realOutageIntervals: intervals,
         hasRealCoverage: hasCoverage,
@@ -1879,7 +2048,7 @@ class HomeNotifier extends Notifier<HomeState> {
       AppLogger.e('Error loading real outage data', tag: 'Main', error: e);
       if (!ref.mounted) return;
       if (requestId == _realOutageLoadRequestId &&
-          DateUtils.isSameDay(dateAtCall, state.displayDate)) {
+          DateUtils.isSameDay(dateAtCall, _currentDisplayDate)) {
         state = state.copyWith(
           realOutageIntervals: const [],
           hasRealCoverage: false,
@@ -1959,6 +2128,7 @@ class HomeNotifier extends Notifier<HomeState> {
     // Invalidate archive reads before any await so they cannot restore history.
     ++_historyLoadRequestId;
     ++_realOutageLoadRequestId;
+    _tomorrowSelectedOnDay = null;
     state = state.copyWith(
       viewMode: ScheduleViewMode.today,
       clearHistoryDate: true,

@@ -207,18 +207,20 @@ class HomeState {
       ScheduleVersionFilter.project(historyVersions,
           hideUnchanged: hideUnchangedScheduleVersions);
 
-  DateTime get displayDate {
-    final now = ScheduleClock.now();
+  DateTime get displayDate => displayDateAt(ScheduleClock.now());
+
+  DateTime displayDateAt(DateTime now) {
+    final local = ScheduleClock.from(now);
     if (viewMode == ScheduleViewMode.today) {
-      return DateTime(now.year, now.month, now.day);
+      return DateTime(local.year, local.month, local.day);
     }
     if (viewMode == ScheduleViewMode.tomorrow) {
-      return DateTime(now.year, now.month, now.day + 1);
+      return DateTime(local.year, local.month, local.day + 1);
     }
     if (viewMode == ScheduleViewMode.yesterday) {
-      return DateTime(now.year, now.month, now.day - 1);
+      return DateTime(local.year, local.month, local.day - 1);
     }
-    return historyDate ?? DateTime(now.year, now.month, now.day);
+    return historyDate ?? DateTime(local.year, local.month, local.day);
   }
 
   bool get isAtEarliestDate {

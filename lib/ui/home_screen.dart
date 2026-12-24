@@ -123,19 +123,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   void _onMinute(DateTime current) {
     if (!mounted) return;
+    final notifier = ref.read(homeNotifierProvider.notifier);
+    unawaited(notifier.handleDayRolloverIfNeeded());
     if (!DesktopSyncService().isInitialized &&
         current.minute % 15 == 0 &&
         current.minute != _lastAutoRefreshMinute) {
       _lastAutoRefreshMinute = current.minute;
-      unawaited(ref
-          .read(homeNotifierProvider.notifier)
-          .loadData(silent: true, diagnosticSource: 'home_timer'));
+      unawaited(
+          notifier.loadData(silent: true, diagnosticSource: 'home_timer'));
     }
     if (current.minute != _lastRenderedMinute) {
       _lastRenderedMinute = current.minute;
-      ref.read(homeNotifierProvider.notifier).recalculateDisplayData();
-      unawaited(
-          ref.read(homeNotifierProvider.notifier).refreshEmergencyStatus());
+      notifier.recalculateDisplayData();
+      unawaited(notifier.refreshEmergencyStatus());
     }
   }
 
@@ -165,6 +165,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _ticker.lifecycleChanged(state);
     if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(
+          ref.read(homeNotifierProvider.notifier).handleDayRolloverIfNeeded());
       unawaited(ref.read(appUpdateProvider.notifier).checkSilently());
       setState(() {});
     }
