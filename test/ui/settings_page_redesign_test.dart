@@ -26,8 +26,8 @@ void main() {
       PackageInfo(
         appName: 'Lumen',
         packageName: 'lumen',
-        version: '1.7.2',
-        buildNumber: '23',
+        version: '1.8.0',
+        buildNumber: '24',
         buildSignature: '',
       ),
     );
@@ -147,7 +147,7 @@ void main() {
     expect(find.text('Увімкнути логування'), findsOneWidget);
 
     // Verify footer
-    expect(find.text('Lumen v1.7.2+23'), findsOneWidget);
+    expect(find.text('Lumen v1.8.0+24'), findsOneWidget);
     expect(find.text('Розробник: @maksim0-debug'), findsOneWidget);
   });
 

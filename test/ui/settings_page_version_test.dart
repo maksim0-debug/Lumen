@@ -35,8 +35,8 @@ void main() {
       PackageInfo(
         appName: 'Lumen',
         packageName: 'lumen',
-        version: '1.7.2',
-        buildNumber: '23',
+        version: '1.8.0',
+        buildNumber: '24',
         buildSignature: '',
       ),
     );
@@ -89,10 +89,10 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
 
-    final versionFinder = find.text('Lumen v1.7.2+23');
+    final versionFinder = find.text('Lumen v1.8.0+24');
     expect(versionFinder, findsOneWidget);
     // Local metadata is displayed with an idle updater and no release request.
-    expect(find.text('Поточна версія: v1.7.2+23'), findsOneWidget);
+    expect(find.text('Поточна версія: v1.8.0+24'), findsOneWidget);
 
     final authorFinder = find.text('Розробник: @maksim0-debug');
     expect(authorFinder, findsOneWidget);
