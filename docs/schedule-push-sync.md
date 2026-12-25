@@ -50,12 +50,17 @@ Public, read-only endpoints contain schedules and no admin credentials:
   `gap`, `reset`, `oldestSequence`, `latestSequence`, `nextAfter`, `hasMore`.
   Server page limits are 1..64. Retention gaps are reported explicitly.
 
-Android periodic/manual recovery first uses the Worker API. A source check older
-than 15 minutes, stale calendar anchor or network failure permits the existing
-DTEK parser fallback. Backfill imports at most four 32-publication pages per run,
-with bounded HTTP requests. Each archive page and cursor commit is atomic and
-compares the previous cursor to protect concurrent recoveries. Archive rows never
-advance current pointers or send historical change notifications.
+Android periodic/manual recovery uses a 3-tier battery-optimized cascade:
+first the Worker API (~2 KiB JSON, skipping `/api/v1/publications` when the
+local journal cursor already matches the latest snapshot sequence), second the
+lightweight zero-WebView `outage-data-ua` JSON source (with `osinniy/outage-data-ua-clean`
+mirror fallback), and only as a last resort the direct WebView DTEK parser.
+A Worker check older than 15 minutes, stale calendar anchor or network failure
+cascades automatically without breaking delivery. Backfill imports at most four
+32-publication pages per run, with bounded HTTP requests. Each archive page and
+cursor commit is atomic and compares the previous cursor to protect concurrent
+recoveries. Archive rows never advance current pointers or send historical
+change notifications.
 
 ## Android effects
 

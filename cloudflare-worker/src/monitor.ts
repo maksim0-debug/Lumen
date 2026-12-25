@@ -216,6 +216,13 @@ export class ScheduleMonitor {
           }
         }
         if (!input.dryRun && (!scheduleError || result.emergencyProcessed)) {
+          // Keep lastScheduleCheck fresh when Yasno/upstream cleanly confirms
+          // active emergency shutdowns (no schedule error) for the current day
+          // so Android clients do not needlessly wake up WebView fallback.
+          if (!snapshot && !scheduleError && result.emergencyProcessed &&
+              next.emergency?.active && next.snapshot?.calendarDate === calendarDate()) {
+            next.lastScheduleCheck = Date.now();
+          }
           await this.persist(next, stagedPublications);
           await this.deliver(next, result, region);
         }
@@ -395,6 +402,8 @@ export class ScheduleMonitor {
           (emergency.noticeText !== undefined && typeof emergency.noticeText !== 'string') ||
           (emergency.scope !== undefined && (!emergency.active || !['global', 'raions', 'oblast_partial'].includes(emergency.scope))) ||
           (emergency.affectedRaions !== undefined && (!emergency.active || normalizeRaionList(emergency.affectedRaions) === undefined)) ||
+          (emergency.sourceTrust !== undefined && !['direct', 'mirror'].includes(emergency.sourceTrust)) ||
+          (emergency.directSeenAt !== undefined && (!Number.isSafeInteger(emergency.directSeenAt) || emergency.directSeenAt <= 0 || emergency.directSeenAt > emergency.seenAt)) ||
           ![emergency.observedAt, emergency.changedAt, emergency.seenAt].every(value => Number.isSafeInteger(value) && value > 0) ||
           emergency.changedAt > emergency.observedAt || emergency.observedAt > emergency.seenAt ||
           (emergency.cancellationSince !== undefined && (!Number.isSafeInteger(emergency.cancellationSince) ||

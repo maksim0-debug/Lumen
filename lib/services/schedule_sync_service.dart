@@ -7,6 +7,7 @@ import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
 import 'emergency_status_service.dart';
 import 'history_service.dart';
+import 'outage_data_ua_service.dart';
 import 'parser_service.dart';
 import 'preferences_helper.dart';
 import 'schedule_calculation_service.dart';
@@ -53,6 +54,11 @@ class ScheduleSyncService {
   final ParserService _parser;
   final HistoryService _historyService;
   final Duration cooldown;
+  final Future<Map<String, FullSchedule>> Function(DtekRegion region)?
+      _workerFetch;
+  final Future<Map<String, FullSchedule>> Function(DtekRegion region)?
+      _outageDataUaFetch;
+  final bool _enableDesktopFallback;
 
   static final StreamController<Map<String, FullSchedule>> _syncBroadcast =
       StreamController<Map<String, FullSchedule>>.broadcast();
@@ -83,12 +89,29 @@ class ScheduleSyncService {
 
   static const Duration defaultCooldown = Duration(seconds: 30);
 
+  /// Creates a [ScheduleSyncService].
+  ///
+  /// On desktop platforms, lightweight fallback (`Worker -> outage-data-ua`) is
+  /// enabled automatically for default production instances (`parser == null`)
+  /// or when fallback fetchers are explicitly injected. Passing a custom
+  /// [parser] alone (e.g. in isolated unit tests) keeps direct-only behavior
+  /// unless [enableDesktopFallback] is set to `true`.
   ScheduleSyncService({
     ParserService? parser,
     HistoryService? historyService,
     this.cooldown = defaultCooldown,
+    Future<Map<String, FullSchedule>> Function(DtekRegion region)? workerFetch,
+    Future<Map<String, FullSchedule>> Function(DtekRegion region)?
+        outageDataUaFetch,
+    bool? enableDesktopFallback,
   })  : _parser = parser ?? ParserService(),
-        _historyService = historyService ?? HistoryService();
+        _historyService = historyService ?? HistoryService(),
+        _workerFetch = workerFetch,
+        _outageDataUaFetch = outageDataUaFetch,
+        _enableDesktopFallback = enableDesktopFallback ??
+            (parser == null ||
+                workerFetch != null ||
+                outageDataUaFetch != null);
 
   bool get isFetching => _isFetching;
   Duration get fetchCooldown => cooldown;
@@ -138,6 +161,58 @@ class ScheduleSyncService {
     _publish(schedules);
   }
 
+  Future<Map<String, FullSchedule>> _fetchFromWorker(DtekRegion region) {
+    final fetch = _workerFetch;
+    return fetch != null
+        ? fetch(region)
+        : WorkerScheduleService(region: region).fetch();
+  }
+
+  Future<Map<String, FullSchedule>> _fetchFromOutageDataUa(DtekRegion region) {
+    final fetch = _outageDataUaFetch;
+    return fetch != null
+        ? fetch(region)
+        : OutageDataUaService(region: region).fetch();
+  }
+
+  Future<Map<String, FullSchedule>?> _tryLightweightDesktopFallback(
+      DtekRegion region) async {
+    if (!_enableDesktopFallback) return null;
+    try {
+      final fromWorker = await _fetchFromWorker(region);
+      if (fromWorker.isNotEmpty) {
+        AppLogger.i(
+          'Desktop fallback succeeded via Worker API for ${region.id}',
+          tag: 'ScheduleSync',
+        );
+        return fromWorker;
+      }
+    } catch (workerError) {
+      AppLogger.w(
+        'Desktop Worker fallback unavailable for ${region.id}; trying outage-data-ua JSON',
+        tag: 'ScheduleSync',
+        error: workerError.runtimeType,
+      );
+    }
+    try {
+      final fromMirror = await _fetchFromOutageDataUa(region);
+      if (fromMirror.isNotEmpty) {
+        AppLogger.i(
+          'Desktop fallback succeeded via outage-data-ua JSON for ${region.id}',
+          tag: 'ScheduleSync',
+        );
+        return fromMirror;
+      }
+    } catch (mirrorError) {
+      AppLogger.w(
+        'Desktop outage-data-ua fallback unavailable for ${region.id}',
+        tag: 'ScheduleSync',
+        error: mirrorError.runtimeType,
+      );
+    }
+    return null;
+  }
+
   Future<Map<String, FullSchedule>> _fetchSchedules({
     bool ignoreVerificationHold = false,
   }) async {
@@ -158,39 +233,66 @@ class ScheduleSyncService {
     if (Platform.isAndroid) {
       final merged = <String, FullSchedule>{};
       Object? lastError;
+      DtekVerificationRequiredException? verificationError;
       for (final region in regionsToPoll) {
         try {
-          final regional = await WorkerScheduleService(region: region).fetch();
+          final regional = await _fetchFromWorker(region);
           for (final entry in regional.entries) {
             merged[qualifyGroup(region, entry.key)] = entry.value;
           }
           unawaited(_refreshStaleEmergencyDirectly(region: region));
+          continue;
         } catch (error) {
           lastError = error;
           AppLogger.w(
-              'Worker schedules unavailable for ${region.id}; trying direct parser',
+              'Worker schedules unavailable for ${region.id}; trying lightweight outage-data-ua JSON',
               tag: 'ScheduleSync',
               error: error.runtimeType);
-          final parser = region == DtekRegion.krem
-              ? _parser
-              : ParserService.forRegion(region);
-          try {
-            if (ignoreVerificationHold &&
-                parser.isInteractiveChallengePaused()) {
-              parser.allowNextFetchDuringVerificationHold();
-            }
-            final regional = await parser.fetchAllSchedules();
-            for (final entry in regional.entries) {
-              merged[qualifyGroup(region, entry.key)] = entry.value;
-            }
-          } catch (parserError) {
-            lastError = parserError;
+        }
+
+        try {
+          final regional = await _fetchFromOutageDataUa(region);
+          for (final entry in regional.entries) {
+            merged[qualifyGroup(region, entry.key)] = entry.value;
+          }
+          unawaited(_refreshStaleEmergencyDirectly(region: region));
+          continue;
+        } catch (mirrorError) {
+          lastError = mirrorError;
+          AppLogger.w(
+              'outage-data-ua unavailable for ${region.id}; trying direct parser',
+              tag: 'ScheduleSync',
+              error: mirrorError.runtimeType);
+        }
+
+        final parser = region == DtekRegion.krem
+            ? _parser
+            : ParserService.forRegion(region);
+        try {
+          if (ignoreVerificationHold && parser.isInteractiveChallengePaused()) {
+            parser.allowNextFetchDuringVerificationHold();
+          }
+          final regional = await parser.fetchAllSchedules();
+          for (final entry in regional.entries) {
+            merged[qualifyGroup(region, entry.key)] = entry.value;
+          }
+          if (regional.isEmpty &&
+              parser.isVerificationRequired &&
+              verificationError == null) {
+            verificationError = const DtekVerificationRequiredException();
+          }
+        } catch (parserError) {
+          lastError = parserError;
+          if ((parserError is DtekVerificationRequiredException ||
+                  parser.isVerificationRequired) &&
+              verificationError == null) {
+            verificationError = const DtekVerificationRequiredException();
           }
         }
       }
       if (merged.isNotEmpty) return merged;
-      if (_parser.isVerificationRequired) {
-        throw const DtekVerificationRequiredException();
+      if (verificationError != null || _parser.isVerificationRequired) {
+        throw verificationError ?? const DtekVerificationRequiredException();
       }
       if (lastError != null) throw lastError;
     }
@@ -199,11 +301,20 @@ class ScheduleSyncService {
       if (ignoreVerificationHold && _parser.isInteractiveChallengePaused()) {
         _parser.allowNextFetchDuringVerificationHold();
       }
-      final schedules = await _parser.fetchAllSchedules();
-      if (schedules.isEmpty && _parser.isVerificationRequired) {
+      Object? directError;
+      try {
+        final schedules = await _parser.fetchAllSchedules();
+        if (schedules.isNotEmpty) return schedules;
+      } catch (error) {
+        directError = error;
+      }
+      final fallback = await _tryLightweightDesktopFallback(DtekRegion.krem);
+      if (fallback != null && fallback.isNotEmpty) return fallback;
+      if (_parser.isVerificationRequired) {
         throw const DtekVerificationRequiredException();
       }
-      return schedules;
+      if (directError != null) throw directError;
+      return const {};
     }
 
     final merged = <String, FullSchedule>{};
@@ -212,13 +323,17 @@ class ScheduleSyncService {
     for (final region in regionsToPoll) {
       final parser =
           region == DtekRegion.krem ? _parser : ParserService.forRegion(region);
+      var fetchedDirect = false;
       try {
         if (ignoreVerificationHold && parser.isInteractiveChallengePaused()) {
           parser.allowNextFetchDuringVerificationHold();
         }
         final regional = await parser.fetchAllSchedules();
-        for (final entry in regional.entries) {
-          merged[qualifyGroup(region, entry.key)] = entry.value;
+        if (regional.isNotEmpty) {
+          for (final entry in regional.entries) {
+            merged[qualifyGroup(region, entry.key)] = entry.value;
+          }
+          fetchedDirect = true;
         }
       } catch (error) {
         lastError = error;
@@ -228,6 +343,16 @@ class ScheduleSyncService {
           error: error.runtimeType,
         );
         if (parser.isVerificationRequired && verificationError == null) {
+          verificationError = const DtekVerificationRequiredException();
+        }
+      }
+      if (!fetchedDirect) {
+        final fallback = await _tryLightweightDesktopFallback(region);
+        if (fallback != null && fallback.isNotEmpty) {
+          for (final entry in fallback.entries) {
+            merged[qualifyGroup(region, entry.key)] = entry.value;
+          }
+        } else if (parser.isVerificationRequired && verificationError == null) {
           verificationError = const DtekVerificationRequiredException();
         }
       }

@@ -179,12 +179,9 @@ function discoverDynamicGroups(todayValue: unknown, maxGroups: number): string[]
   return groups;
 }
 
-export function parseSnapshotForRegion(html: string, region: RegionId = 'krem', now = Date.now()): ScheduleSnapshot {
-  if (region === 'krem') return parseSnapshot(html, now);
-  const fact = extractFact(html);
+export function parseFactObject(fact: unknown, region: RegionId = 'krem', now = Date.now()): ScheduleSnapshot {
   if (!isObject(fact)) {
-    throw new PayloadError(isBotChallenge(html) ? 'DTEK returned a bot challenge' : 'No schedule JSON found',
-      isBotChallenge(html) ? 'bot_challenge_detected' : 'no_data_extracted');
+    throw new PayloadError('No schedule JSON found', 'no_data_extracted');
   }
   const timestamp = typeof fact.today === 'number' ? fact.today : Number(fact.today);
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || Math.abs(timestamp * 1000 - now) > 3 * 86_400_000) {
@@ -201,8 +198,10 @@ export function parseSnapshotForRegion(html: string, region: RegionId = 'krem', 
   if (!isObject(fact.data)) throw new PayloadError('Missing schedule data');
   const todayRaw = fact.data[String(timestamp)];
   // Active KEM groups come strictly from fact.data, never preset.data / preset.sch_names.
-  const activeGroups = discoverDynamicGroups(todayRaw, REGION_CONFIGS[region].maxGroups);
-  const todayGroups = parseGroups(todayRaw, false, activeGroups)!;
+  const expectedGroups = region === 'krem'
+    ? ALL_GROUPS
+    : discoverDynamicGroups(todayRaw, REGION_CONFIGS[region].maxGroups);
+  const todayGroups = parseGroups(todayRaw, false, expectedGroups)!;
   const days: ScheduleDay[] = [{ dayType: 'today', dateKey: String(timestamp), calendarDate: today, groups: todayGroups }];
   const tomorrow = nextCalendarDate(today);
   let tomorrowKeys = Object.keys(fact.data).filter(k => /^\d+$/.test(k) &&
@@ -221,54 +220,23 @@ export function parseSnapshotForRegion(html: string, region: RegionId = 'krem', 
         throw new PayloadError('Tomorrow must be Kyiv midnight');
       }
     }
-    const groups = parseGroups(fact.data[key], true, activeGroups);
+    const groups = parseGroups(fact.data[key], true, expectedGroups);
     if (groups) days.push({ dayType: 'tomorrow', dateKey: key, calendarDate: tomorrow, groups });
   }
-  return { region, updateStr, updateAt, days };
+  return region === 'krem' ? { updateStr, updateAt, days } : { region, updateStr, updateAt, days };
 }
 
-export function parseSnapshot(html: string, now = Date.now()): ScheduleSnapshot {
+export function parseSnapshotForRegion(html: string, region: RegionId = 'krem', now = Date.now()): ScheduleSnapshot {
   const fact = extractFact(html);
   if (!isObject(fact)) {
     throw new PayloadError(isBotChallenge(html) ? 'DTEK returned a bot challenge' : 'No schedule JSON found',
       isBotChallenge(html) ? 'bot_challenge_detected' : 'no_data_extracted');
   }
-  const timestamp = typeof fact.today === 'number' ? fact.today : Number(fact.today);
-  if (!Number.isSafeInteger(timestamp) || timestamp <= 0 || Math.abs(timestamp * 1000 - now) > 3 * 86_400_000) {
-    throw new PayloadError('Invalid or stale today timestamp', 'stale_snapshot');
-  }
-  const today = calendarDate(timestamp * 1000);
-  if (today !== calendarDate(now)) throw new PayloadError('Snapshot is not for the current Kyiv day', 'stale_snapshot');
-  const p = kyivParts(timestamp * 1000);
-  if (p.hour !== 0 || p.minute !== 0 || p.second !== 0) throw new PayloadError('today must be Kyiv midnight');
-  if (typeof fact.update !== 'string') throw new PayloadError('Missing DTEK update time');
-  const updateStr = fact.update.trim();
-  const updateAt = parseUpdateTime(updateStr, now);
-  if (updateAt > now + 4 * 3600_000) throw new PayloadError('DTEK update time is too far in the future');
-  if (!isObject(fact.data)) throw new PayloadError('Missing schedule data');
-  const todayGroups = parseGroups(fact.data[String(timestamp)], false)!;
-  const days: ScheduleDay[] = [{ dayType: 'today', dateKey: String(timestamp), calendarDate: today, groups: todayGroups }];
-  const tomorrow = nextCalendarDate(today);
-  let tomorrowKeys = Object.keys(fact.data).filter(k => /^\d+$/.test(k) &&
-    Number.isSafeInteger(Number(k)) && Math.abs(Number(k) * 1000 - now) < 3 * 86_400_000 &&
-    calendarDate(Number(k) * 1000) === tomorrow);
-  if (tomorrowKeys.length === 0) {
-    const fallbackKey = String(timestamp + 86400);
-    if (fact.data[fallbackKey]) tomorrowKeys = [fallbackKey];
-  }
-  if (tomorrowKeys.length > 1) throw new PayloadError('Ambiguous tomorrow date');
-  if (tomorrowKeys.length === 1) {
-    const key = tomorrowKeys[0];
-    const t = kyivParts(Number(key) * 1000);
-    if (t.hour !== 0 || t.minute !== 0 || t.second !== 0) {
-      if (key !== String(timestamp + 86400)) {
-        throw new PayloadError('Tomorrow must be Kyiv midnight');
-      }
-    }
-    const groups = parseGroups(fact.data[key], true);
-    if (groups) days.push({ dayType: 'tomorrow', dateKey: key, calendarDate: tomorrow, groups });
-  }
-  return { updateStr, updateAt, days };
+  return parseFactObject(fact, region, now);
+}
+
+export function parseSnapshot(html: string, now = Date.now()): ScheduleSnapshot {
+  return parseSnapshotForRegion(html, 'krem', now);
 }
 
 export function formatDiffMessage(minutes: number, dayType: DayType): string {

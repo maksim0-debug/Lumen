@@ -60,6 +60,8 @@ class DtekRegionConfig {
   final String topicPrefix;
   final int maxHtmlBytes;
   final List<String>? staticGroups;
+  final String? outageDataUaRegionId;
+  final List<String> outageDataUaUrls;
 
   const DtekRegionConfig({
     required this.region,
@@ -78,6 +80,8 @@ class DtekRegionConfig {
     required this.topicPrefix,
     required this.maxHtmlBytes,
     this.staticGroups,
+    this.outageDataUaRegionId,
+    this.outageDataUaUrls = const [],
   });
 
   Uri get originUri => Uri.parse(origin);
@@ -124,6 +128,11 @@ class DtekRegionConfig {
     topicPrefix: '',
     maxHtmlBytes: 2 * 1024 * 1024,
     staticGroups: kremStaticGroups,
+    outageDataUaRegionId: 'kyiv-region',
+    outageDataUaUrls: [
+      'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json',
+      'https://raw.githubusercontent.com/osinniy/outage-data-ua-clean/main/data/kyiv-region.json',
+    ],
   );
 
   static const DtekRegionConfig kem = DtekRegionConfig(
@@ -140,6 +149,11 @@ class DtekRegionConfig {
     topicPrefix: 'kem_',
     maxHtmlBytes: 4 * 1024 * 1024,
     staticGroups: null,
+    outageDataUaRegionId: 'kyiv',
+    outageDataUaUrls: [
+      'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv.json',
+      'https://raw.githubusercontent.com/osinniy/outage-data-ua-clean/main/data/kyiv.json',
+    ],
   );
 
   static const List<DtekRegionConfig> all = [krem, kem];

@@ -19,9 +19,11 @@ export const KYIV_OBLAST_RAIONS = [
 ] as const;
 export type KyivOblastRaionId = (typeof KYIV_OBLAST_RAIONS)[number];
 export type EmergencyScope = 'global' | 'raions' | 'oblast_partial';
+export type EmergencySourceTrust = 'direct' | 'mirror';
 
 const VALID_RAIONS = new Set<string>(KYIV_OBLAST_RAIONS);
 const VALID_SCOPES = new Set<string>(['global', 'raions', 'oblast_partial']);
+const VALID_SOURCE_TRUST = new Set<string>(['direct', 'mirror']);
 
 const RAION_SHORT_NAMES: Record<KyivOblastRaionId, string> = {
   bila_tserkva: 'Білоцерківський р-н',
@@ -41,11 +43,13 @@ export interface EmergencyObservation {
   noticeText?: string;
   scope?: EmergencyScope;
   affectedRaions?: KyivOblastRaionId[];
+  sourceTrust?: EmergencySourceTrust;
 }
 export interface EmergencyState extends EmergencyObservation {
   changedAt: number;
   seenAt: number;
   cancellationSince?: number;
+  directSeenAt?: number;
 }
 
 export function normalizeRaionList(raw: unknown): KyivOblastRaionId[] | undefined {
@@ -182,25 +186,23 @@ function splitSentences(normalized: string): string[] {
     .split(/[.!?;]/);
 }
 
-function statusFromNodes(
-  html: string,
-  nodes: DefaultTreeAdapterTypes.Element[],
+function classifyNoticeTexts(
+  rawTexts: readonly string[],
   observedAt: number,
   region: RegionId = 'krem',
-): EmergencyObservation | undefined {
-  if (!html || /_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\./.test(html)) return undefined;
-  const notices = nodes.filter(node =>
-    attribute(node, 'id') === 'modal-attention' ||
-    attribute(node, 'class').split(/\s+/).some(name => ['m-attention', 'modal-attention'].includes(name)));
+  sourceTrust?: EmergencySourceTrust,
+): { observation?: EmergencyObservation; hadNotices: boolean } {
   const states = new Set<boolean>();
   const texts = new Set<string>();
   const allRaions = new Set<KyivOblastRaionId>();
   let hasGlobal = false;
   let hasUnscopedActive = false;
+  let hadNotices = false;
 
-  for (const notice of notices) {
-    const source = text(notice).split('\n').map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n\n');
+  for (const raw of rawTexts) {
+    const source = raw.split('\n').map(line => line.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n\n');
     if (!source) continue;
+    hadNotices = true;
     texts.add(source);
     const normalized = source.toLowerCase().replace(/i/g, 'і').replace(/\s+/g, ' ');
     let hasEmergency = false;
@@ -277,16 +279,74 @@ function statusFromNodes(
       }
     }
     return {
-      active,
-      observedAt,
-      confirmed: true,
-      isPossible: active && !hasGlobal,
-      noticeText: [...texts].join('\n\n'),
-      ...(scope ? { scope } : {}),
-      ...(scope && scope !== 'global' && orderedRaions.length > 0 ? { affectedRaions: orderedRaions } : {}),
+      hadNotices,
+      observation: {
+        active,
+        observedAt,
+        confirmed: true,
+        isPossible: active && !hasGlobal,
+        noticeText: [...texts].join('\n\n'),
+        ...(scope ? { scope } : {}),
+        ...(scope && scope !== 'global' && orderedRaions.length > 0 ? { affectedRaions: orderedRaions } : {}),
+        ...(sourceTrust ? { sourceTrust } : {}),
+      },
     };
   }
-  if (states.size || notices.length) return undefined;
+  return { hadNotices };
+}
+
+/** Parses plain-text `.m-attention__text` notice from outage-data-ua JSON. */
+export function parseEmergencyAttentionText(
+  attentionText: string | null | undefined,
+  observedAt: number,
+  region: RegionId = 'krem',
+  sourceTrust: EmergencySourceTrust = 'mirror',
+): EmergencyObservation {
+  const safeObservedAt = Math.floor(observedAt);
+  const trimmed = typeof attentionText === 'string' ? attentionText.trim() : '';
+  if (!trimmed) {
+    // Absence of `.m-attention__text` in a mirror JSON requires the normal
+    // confirmation delay before cancelling an active emergency.
+    return {
+      active: false,
+      observedAt: safeObservedAt,
+      confirmed: false,
+      sourceTrust,
+    };
+  }
+  const { observation } = classifyNoticeTexts([trimmed], safeObservedAt, region, sourceTrust);
+  if (observation) {
+    // Mirrors only scrape `/ua/shutdowns` (`.m-attention__text`) and miss
+    // homepage `/ua` and `#modal-attention` notices, so an inactive notice
+    // (such as the routine maintenance banner) must never cancel immediately.
+    if (sourceTrust === 'mirror' && !observation.active) {
+      return { ...observation, confirmed: false };
+    }
+    return observation;
+  }
+  return {
+    active: false,
+    observedAt: safeObservedAt,
+    confirmed: false,
+    noticeText: trimmed,
+    sourceTrust,
+  };
+}
+
+function statusFromNodes(
+  html: string,
+  nodes: DefaultTreeAdapterTypes.Element[],
+  observedAt: number,
+  region: RegionId = 'krem',
+): EmergencyObservation | undefined {
+  if (!html || /_Incapsula_Resource|cf-browser-verification|Just a moment\.\.\./.test(html)) return undefined;
+  const notices = nodes.filter(node =>
+    attribute(node, 'id') === 'modal-attention' ||
+    attribute(node, 'class').split(/\s+/).some(name => ['m-attention', 'modal-attention'].includes(name)));
+  const rawTexts = notices.map(notice => text(notice));
+  const { observation, hadNotices } = classifyNoticeTexts(rawTexts, observedAt, region);
+  if (observation) return observation;
+  if (hadNotices || notices.length) return undefined;
   return /<html(?:\s|>)/i.test(html) && /<body(?:\s|>)/i.test(html) &&
     /<\/body\s*>/i.test(html) && /<\/html\s*>/i.test(html) &&
     /DisconSchedule\.fact\s*=/.test(html) ? { active: false, observedAt, confirmed: true } : undefined;
@@ -316,10 +376,12 @@ export function validObservation(value: unknown, now = Date.now()): value is Eme
     (typeof observation.scope === 'string' && VALID_SCOPES.has(observation.scope) && observation.active);
   const raionsValid = observation.affectedRaions === undefined ||
     (observation.active && normalizeRaionList(observation.affectedRaions) !== undefined);
+  const trustValid = observation.sourceTrust === undefined ||
+    (typeof observation.sourceTrust === 'string' && VALID_SOURCE_TRUST.has(observation.sourceTrust));
   return (observation.confirmed === undefined || typeof observation.confirmed === 'boolean') &&
     (observation.isPossible === undefined || (typeof observation.isPossible === 'boolean' && (!observation.isPossible || observation.active))) &&
     (observation.noticeText === undefined || typeof observation.noticeText === 'string') &&
-    scopeValid && raionsValid &&
+    scopeValid && raionsValid && trustValid &&
     typeof observation.active === 'boolean' && Number.isSafeInteger(observation.observedAt) &&
     observation.observedAt > 0 && observation.observedAt <= now + 60_000 &&
     now - observation.observedAt <= EMERGENCY_MAX_AGE;
@@ -341,15 +403,60 @@ export function readEmergencyObservation(html: string, observedAt = Date.now(), 
   return validObservation(observation) ? observation : undefined;
 }
 
+function isMirrorDowngradeOfDirect(
+  previous: EmergencyState,
+  observation: EmergencyObservation,
+): boolean {
+  if (!previous.active) return false;
+  if (!observation.active) return true;
+  // Never let a mirror weaken a confirmed global direct emergency to possible/local.
+  if (!previous.isPossible && observation.isPossible) return true;
+  if (previous.scope === 'global' && observation.scope && observation.scope !== 'global') return true;
+  // Never let a mirror drop raions reported by a recent direct observation.
+  if (previous.affectedRaions?.length) {
+    const incoming = new Set(normalizeRaionList(observation.affectedRaions) ?? []);
+    if (observation.scope !== 'global' && previous.affectedRaions.some(r => !incoming.has(r))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function acceptEmergency(previous: EmergencyState | undefined, observation: EmergencyObservation): EmergencyState | undefined {
   if (!validObservation(observation) || (previous && observation.observedAt <= previous.seenAt)) return previous;
   const time = observation.observedAt;
+  const previousDirectSeenAt = previous?.directSeenAt ??
+    (previous && previous.sourceTrust !== 'mirror' ? previous.seenAt : undefined);
+
+  // Mirror JSON only captures `.m-attention__text` on `/ua/shutdowns` and lags
+  // behind direct scrapes. Protect fresh direct active emergencies from being
+  // cancelled or weakened by a mirror, while NEVER blocking new `false -> true`
+  // alerts or escalations from a newer mirror observation.
+  if (observation.sourceTrust === 'mirror' &&
+      previous !== undefined &&
+      previousDirectSeenAt !== undefined &&
+      time - previousDirectSeenAt <= CONFIRMATION_WINDOW &&
+      isMirrorDowngradeOfDirect(previous, observation)) {
+    return previous;
+  }
+
   if (previous?.active && !observation.active && !observation.confirmed) {
     const first = previous.cancellationSince;
     if (first === undefined || time - first > CONFIRMATION_WINDOW) {
-      return { ...previous, seenAt: time, cancellationSince: time };
+      return {
+        ...previous,
+        ...(previousDirectSeenAt !== undefined ? { directSeenAt: previousDirectSeenAt } : {}),
+        seenAt: time,
+        cancellationSince: time,
+      };
     }
-    if (time - first < CONFIRMATION_DELAY) return { ...previous, seenAt: time };
+    if (time - first < CONFIRMATION_DELAY) {
+      return {
+        ...previous,
+        ...(previousDirectSeenAt !== undefined ? { directSeenAt: previousDirectSeenAt } : {}),
+        seenAt: time,
+      };
+    }
   }
   const nextScope = observation.active ? observation.scope : undefined;
   const nextRaions = observation.active ? normalizeRaionList(observation.affectedRaions) : undefined;
@@ -359,10 +466,19 @@ export function acceptEmergency(previous: EmergencyState | undefined, observatio
       previous?.scope === nextScope &&
       sameRaions(previous?.affectedRaions, nextRaions)
     ));
+  const nextDirectSeenAt = observation.sourceTrust !== 'mirror'
+    ? time
+    : previousDirectSeenAt;
+  const effectiveSourceTrust: EmergencySourceTrust | undefined =
+    observation.sourceTrust === 'mirror' && unchanged && previous?.sourceTrust !== 'mirror'
+      ? (previous?.sourceTrust ?? 'direct')
+      : observation.sourceTrust;
   return {
     ...observation,
+    ...(effectiveSourceTrust !== undefined ? { sourceTrust: effectiveSourceTrust } : {}),
     ...(nextScope ? { scope: nextScope } : {}),
     ...(nextRaions?.length ? { affectedRaions: nextRaions } : {}),
+    ...(nextDirectSeenAt !== undefined ? { directSeenAt: nextDirectSeenAt } : {}),
     seenAt: time,
     changedAt: unchanged ? previous!.changedAt : time,
   };

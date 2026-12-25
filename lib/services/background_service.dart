@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'address_outage_notification_service.dart';
 import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
+import 'outage_data_ua_service.dart';
 import 'parser_service.dart';
 import 'widget_service.dart';
 import 'notification_service.dart';
@@ -36,16 +37,49 @@ Future<void> enqueueScheduleRefresh() =>
         existingWorkPolicy: ExistingWorkPolicy.keep,
         constraints: Constraints(networkType: NetworkType.connected));
 
-Future<Map<String, FullSchedule>> _fetchBackgroundSchedules() async {
-  final activeRegions = await PreferencesHelper.resolveActiveRegions();
+/// 3-tier battery-optimized Android background fetch cascade:
+/// 1. Cloudflare Worker API (~2 KiB JSON, zero WebView).
+/// 2. `outage-data-ua` JSON + clean mirror (~62 KiB pure HTTP, zero WebView).
+/// 3. Direct DTEK WebView parser (heavy emergency last resort only).
+@visibleForTesting
+Future<Map<String, FullSchedule>> fetchBackgroundSchedules({
+  Future<Set<DtekRegion>> Function()? resolveActiveRegions,
+  Future<Map<String, FullSchedule>> Function(DtekRegion region)? fetchWorker,
+  Future<Map<String, FullSchedule>> Function(DtekRegion region)?
+      fetchOutageDataUa,
+  Future<Map<String, FullSchedule>> Function(DtekRegion region)? fetchDirect,
+  Future<void> Function(DtekRegion region)? deliverFreshEmergency,
+}) async {
+  final activeRegions = await (resolveActiveRegions ??
+      PreferencesHelper.resolveActiveRegions)();
   final orderedRegions = activeRegions.isEmpty
       ? const [DtekRegion.krem]
       : (activeRegions.toList()..sort((a, b) => a.index.compareTo(b.index)));
   final merged = <String, FullSchedule>{};
 
+  Future<void> checkEmergency(DtekRegion region) async {
+    if (deliverFreshEmergency != null) {
+      await deliverFreshEmergency(region);
+      return;
+    }
+    try {
+      final status = await EmergencyStatusService().read(region: region);
+      if (status.active != null &&
+          status.isFreshAt(DateTime.now().millisecondsSinceEpoch)) {
+        await EmergencyNotificationService().notifyStatus(status);
+      }
+    } catch (error) {
+      AppLogger.w(
+          'Emergency notification check deferred for ${region.id}: ${error.runtimeType}',
+          tag: 'Background');
+    }
+  }
+
   for (final region in orderedRegions) {
     try {
-      final regional = await WorkerScheduleService(region: region).fetch();
+      final regional = await (fetchWorker != null
+          ? fetchWorker(region)
+          : WorkerScheduleService(region: region).fetch());
       for (final entry in regional.entries) {
         merged[qualifyGroup(region, entry.key)] = entry.value;
       }
@@ -53,44 +87,68 @@ Future<Map<String, FullSchedule>> _fetchBackgroundSchedules() async {
         'source': 'worker_schedule_service',
         'region': region.id,
       });
+      continue;
     } catch (error) {
       AppLogger.w(
-          'Worker unavailable for ${region.id}; using direct schedule parser',
+          'Worker unavailable for ${region.id}; trying lightweight outage-data-ua JSON',
           tag: 'Background',
           error: error.runtimeType);
       AndroidFetchDiagnostics.current?.event('worker_source_fallback', {
         'reason': error.runtimeType.toString(),
         'region': region.id,
+        'nextTier': 'outage_data_ua',
       });
-      try {
-        final regional =
-            await ParserService.backgroundForRegion(region).fetchAllSchedules();
-        for (final entry in regional.entries) {
-          merged[qualifyGroup(region, entry.key)] = entry.value;
-        }
-      } catch (parserError) {
-        AppLogger.w(
-            'Direct parser unavailable for ${region.id}: ${parserError.runtimeType}',
-            tag: 'Background');
-      } finally {
-        // A status-only page still deserves delivery after the parser has
-        // accepted its result and released its transport deadline/resources.
-        try {
-          final status = await EmergencyStatusService().read(region: region);
-          if (status.active != null &&
-              status.isFreshAt(DateTime.now().millisecondsSinceEpoch)) {
-            await EmergencyNotificationService().notifyStatus(status);
-          }
-        } catch (error) {
-          AppLogger.w(
-              'Emergency notification check deferred for ${region.id}: ${error.runtimeType}',
-              tag: 'Background');
-        }
+    }
+
+    try {
+      final regional = await (fetchOutageDataUa != null
+          ? fetchOutageDataUa(region)
+          : OutageDataUaService(region: region).fetch());
+      for (final entry in regional.entries) {
+        merged[qualifyGroup(region, entry.key)] = entry.value;
       }
+      AndroidFetchDiagnostics.current?.event('worker_source', {
+        'source': 'outage_data_ua',
+        'region': region.id,
+      });
+      if (regional.isEmpty) {
+        await checkEmergency(region);
+      }
+      continue;
+    } catch (mirrorError) {
+      AppLogger.w(
+          'outage-data-ua unavailable for ${region.id}; falling back to direct schedule parser',
+          tag: 'Background',
+          error: mirrorError.runtimeType);
+      AndroidFetchDiagnostics.current?.event('worker_source_fallback', {
+        'reason': mirrorError.runtimeType.toString(),
+        'region': region.id,
+        'nextTier': 'direct_parser',
+      });
+    }
+
+    try {
+      final regional = await (fetchDirect != null
+          ? fetchDirect(region)
+          : ParserService.backgroundForRegion(region).fetchAllSchedules());
+      for (final entry in regional.entries) {
+        merged[qualifyGroup(region, entry.key)] = entry.value;
+      }
+    } catch (parserError) {
+      AppLogger.w(
+          'Direct parser unavailable for ${region.id}: ${parserError.runtimeType}',
+          tag: 'Background');
+    } finally {
+      // A status-only page still deserves delivery after the parser has
+      // accepted its result and released its transport deadline/resources.
+      await checkEmergency(region);
     }
   }
   return merged;
 }
+
+Future<Map<String, FullSchedule>> _fetchBackgroundSchedules() =>
+    fetchBackgroundSchedules();
 
 /// A successful source refresh completes the network job. Failed local effects
 /// leave persisted work intact for the next periodic poll or push; they

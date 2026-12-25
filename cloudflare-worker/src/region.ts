@@ -9,6 +9,8 @@ export interface RegionConfig {
   readonly dtekUrl: string;
   readonly dtekHomeUrl: string;
   readonly yasnoPlannedUrl?: string;
+  readonly outageDataUaRegionId?: string;
+  readonly outageDataUaUrls?: readonly string[];
   readonly snapshotTopic: string;
   readonly snapshotCollapseKey: string;
   readonly emergencyTopic: string;
@@ -30,6 +32,11 @@ export const REGION_CONFIGS: Readonly<Record<RegionId, RegionConfig>> = {
     shortBadge: 'Обл.',
     dtekUrl: 'https://www.dtek-krem.com.ua/ua/shutdowns',
     dtekHomeUrl: 'https://www.dtek-krem.com.ua/ua',
+    outageDataUaRegionId: 'kyiv-region',
+    outageDataUaUrls: [
+      'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json',
+      'https://raw.githubusercontent.com/osinniy/outage-data-ua-clean/main/data/kyiv-region.json',
+    ],
     snapshotTopic: 'lumen_schedules_v1',
     snapshotCollapseKey: 'schedule_snapshot',
     emergencyTopic: 'emergency_alerts',
@@ -50,6 +57,11 @@ export const REGION_CONFIGS: Readonly<Record<RegionId, RegionConfig>> = {
     dtekUrl: 'https://www.dtek-kem.com.ua/ua/shutdowns',
     dtekHomeUrl: 'https://www.dtek-kem.com.ua/ua',
     yasnoPlannedUrl: 'https://app.yasno.ua/api/blackout-service/public/shutdowns/regions/25/dsos/902/planned-outages',
+    outageDataUaRegionId: 'kyiv',
+    outageDataUaUrls: [
+      'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv.json',
+      'https://raw.githubusercontent.com/osinniy/outage-data-ua-clean/main/data/kyiv.json',
+    ],
     snapshotTopic: 'kem_lumen_schedules_v1',
     snapshotCollapseKey: 'schedule_snapshot_kem',
     emergencyTopic: 'kem_emergency_alerts',

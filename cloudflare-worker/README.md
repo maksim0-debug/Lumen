@@ -10,8 +10,8 @@ Worker запускається за cron `*/5 * * * *` (кожні 5 хвили
 
 | Регіон | `region` | Durable Object | Джерело cron | Схема snapshot | Топік snapshot | Топік екстрених |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Київська область (ДТЕК КРЕМ) | `krem` *(default)* | `dtek-krem` | Прямий fetch `dtek-krem.com.ua` (+ `/check-html` bridge) | `v: 1` (12 груп `GPV1.1`–`GPV6.2`) | `lumen_schedules_v1` | `emergency_alerts` |
-| м. Київ (ДТЕК КЕМ) | `kem` | `dtek-kem` | Yasno API v2 (`src/yasno.ts`) (+ `/check-html?region=kem` bridge) | `v: 2` (динамічні `GPV1.1`–`GPV60.1`, до 500 груп) | `kem_lumen_schedules_v1` | `kem_emergency_alerts` |
+| Київська область (ДТЕК КРЕМ) | `krem` *(default)* | `dtek-krem` | [`outage-data-ua`](https://github.com/uapowerguardkit/outage-data-ua) JSON + дзеркало (`src/outage_data_ua.ts`), fallback на прямий `dtek-krem.com.ua` (+ `/check-html` bridge) | `v: 1` (12 груп `GPV1.1`–`GPV6.2`) | `lumen_schedules_v1` | `emergency_alerts` |
+| м. Київ (ДТЕК КЕМ) | `kem` | `dtek-kem` | Yasno API v2 (`src/yasno.ts`), fallback на [`outage-data-ua`](https://github.com/uapowerguardkit/outage-data-ua) `kyiv.json` (+ `/check-html?region=kem` bridge) | `v: 2` (динамічні `GPV1.1`–`GPV60.1`, до 500 груп) | `kem_lumen_schedules_v1` | `kem_emergency_alerts` |
 
 - Помилка одного регіону в `scheduled()` ніколи не блокує виконання іншого.
 - Для `krem` зберігається повна зворотна сумісність: inline-знімок у `lumen_schedules_v1`, high-priority data-only топіки `group_gpvX_Y_v2[_tomorrow]`, а також legacy-топіки `group_gpvX_Y[_tomorrow]`.

@@ -45,7 +45,22 @@ class DtekSnapshot {
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Expected schedule object');
     }
-    final fact = decoded;
+    return DtekSnapshot.fromMap(
+      decoded,
+      groups,
+      now: now,
+      region: region,
+    );
+  }
+
+  /// Validates and parses an already-decoded `DisconSchedule.fact` map without
+  /// an extra `jsonEncode`/`jsonDecode` round-trip.
+  factory DtekSnapshot.fromMap(
+    Map<String, dynamic> fact,
+    List<String>? groups, {
+    DateTime? now,
+    DtekRegion region = DtekRegion.krem,
+  }) {
     final current = tz.TZDateTime.from(now ?? DateTime.now(), _kyiv);
     final timestamp = int.tryParse('${fact['today']}');
     if (timestamp == null || timestamp <= 0 || timestamp > 8640000000000) {

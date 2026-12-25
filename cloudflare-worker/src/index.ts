@@ -4,6 +4,7 @@ import { getRegionConfig, isValidGroupId, parseRegionParam, REGION_CONFIGS, type
 import { ALL_GROUPS, DTEK_URL, MAX_HTML_BYTES, parseSnapshotForRegion, PayloadError, readLimitedBody } from './schedule';
 import type { MonitorProcessInput, MonitoringReport } from './monitor';
 import { compactSnapshot, compactSnapshotV2 } from './snapshot';
+import { fetchOutageDataUa } from './outage_data_ua';
 import { fetchYasnoPlannedOutages } from './yasno';
 export { ALL_GROUPS } from './schedule';
 export { ScheduleMonitor } from './monitor';
@@ -65,6 +66,7 @@ export async function processScheduleHtml(
 function errorResponse(error: unknown): Response {
   const status = error instanceof PayloadError ? (error.status === 'payload_too_large' ? 413
     : error.status === 'request_timeout' ? 408
+    : error.status === 'upstream_not_ok' ? 503
     : error.status === 'invalid_region' ? 400 : 400) : 503;
   return Response.json({ error: error instanceof Error ? error.message : 'Request failed' }, { status });
 }
@@ -95,7 +97,7 @@ async function fetchHomeEmergencyObservation(homeUrl: string): Promise<Emergency
   }
 }
 
-async function runMonitoringCheck(env: Env): Promise<MonitoringReport> {
+async function runDirectKremMonitoringCheck(env: Env, fallbackWarning?: string): Promise<MonitoringReport> {
   const startedAt = Date.now();
   const response = await fetch(DTEK_URL, { signal: AbortSignal.timeout(20_000),
     headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'uk-UA,uk;q=0.9', 'Cache-Control': 'no-cache, no-store' } });
@@ -112,16 +114,71 @@ async function runMonitoringCheck(env: Env): Promise<MonitoringReport> {
     const homeEmergency = await fetchHomeEmergencyObservation(REGION_CONFIGS.krem.dtekHomeUrl);
     emergency = mergeEmergencyObservations(primaryEmergency, homeEmergency);
   }
-  return processMonitorInput({ html, emergency, source: 'cron_fetch', dryRun: false, observedAt, region: 'krem' }, env);
+  return processMonitorInput({
+    html,
+    emergency,
+    ...(fallbackWarning ? { warnings: [fallbackWarning] } : {}),
+    source: 'cron_fetch',
+    dryRun: false,
+    observedAt,
+    region: 'krem',
+  }, env);
+}
+
+async function runMonitoringCheck(env: Env): Promise<MonitoringReport> {
+  let parsed: Awaited<ReturnType<typeof fetchOutageDataUa>> | undefined;
+  let outageDataReason: string | undefined;
+  try {
+    parsed = await fetchOutageDataUa('krem');
+  } catch (outageDataError) {
+    outageDataReason = outageDataError instanceof Error ? outageDataError.message : String(outageDataError);
+  }
+  if (parsed) {
+    return processMonitorInput({
+      snapshot: parsed.snapshot,
+      emergency: parsed.emergency,
+      warnings: parsed.warnings,
+      source: 'outage_data_ua',
+      dryRun: false,
+      region: 'krem',
+    }, env);
+  }
+  return runDirectKremMonitoringCheck(
+    env,
+    `outage-data-ua unavailable (${outageDataReason}); fell back to direct DTEK fetch`,
+  );
 }
 
 async function runKemMonitoringCheck(env: Env): Promise<MonitoringReport> {
-  const parsed = await fetchYasnoPlannedOutages();
+  let yasnoParsed: Awaited<ReturnType<typeof fetchYasnoPlannedOutages>> | undefined;
+  let yasnoReason: string | undefined;
+  try {
+    yasnoParsed = await fetchYasnoPlannedOutages();
+  } catch (yasnoError) {
+    yasnoReason = yasnoError instanceof Error ? yasnoError.message : String(yasnoError);
+  }
+  if (yasnoParsed) {
+    return processMonitorInput({
+      snapshot: yasnoParsed.snapshot,
+      emergency: yasnoParsed.emergency,
+      warnings: yasnoParsed.warnings,
+      source: 'yasno_api',
+      dryRun: false,
+      region: 'kem',
+    }, env);
+  }
+  let fallback: Awaited<ReturnType<typeof fetchOutageDataUa>>;
+  try {
+    fallback = await fetchOutageDataUa('kem');
+  } catch (fallbackError) {
+    const fbReason = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
+    throw new Error(`KEM monitoring failed — Yasno: ${yasnoReason}; fallback: ${fbReason}`);
+  }
   return processMonitorInput({
-    snapshot: parsed.snapshot,
-    emergency: parsed.emergency,
-    warnings: parsed.warnings,
-    source: 'yasno_api',
+    snapshot: fallback.snapshot,
+    emergency: fallback.emergency,
+    warnings: [...fallback.warnings, `Yasno API unavailable (${yasnoReason}); used outage-data-ua fallback`],
+    source: 'outage_data_ua_fallback',
     dryRun: false,
     region: 'kem',
   }, env);

@@ -100,7 +100,7 @@ class WorkerScheduleService {
       throw const FormatException('No usable Worker schedules');
     }
     try {
-      await syncHistory();
+      await syncHistory(latestSnapshot: snapshot);
     } catch (error) {
       AppLogger.w('Schedule history recovery deferred',
           tag: 'ScheduleSync', error: error.runtimeType);
@@ -143,7 +143,7 @@ class WorkerScheduleService {
     }
   }
 
-  Future<void> syncHistory() async {
+  Future<void> syncHistory({ScheduleSnapshot? latestSnapshot}) async {
     final deadline = DateTime.now().add(const Duration(seconds: 20));
     final db = await ingestion.history.database;
     await ScheduleIngestionService.createCursorSchema(db);
@@ -152,6 +152,14 @@ class WorkerScheduleService {
         whereArgs: [endpoint.toString(), region.id]);
     var after = rows.isEmpty ? 0 : rows.single['sequence'] as int;
     String? journal = rows.isEmpty ? null : rows.single['journal_id'] as String;
+    // Skip redundant /api/v1/publications network round-trip when our committed
+    // cursor already matches the latest snapshot sequence for the same journal.
+    if (latestSnapshot != null &&
+        rows.isNotEmpty &&
+        journal == latestSnapshot.journalId &&
+        after == latestSnapshot.sequence) {
+      return;
+    }
     // Bound each invocation; subsequent periodic runs continue from committed pages.
     for (var page = 0; page < 4; page++) {
       if (DateTime.now().isAfter(deadline)) return;
