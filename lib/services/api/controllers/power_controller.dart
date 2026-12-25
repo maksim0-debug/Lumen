@@ -44,6 +44,10 @@ class PowerController {
         'last_event_time': lastEventIso,
         'last_transition_at': lastEventIso,
         'sensor': {
+          'source': _monitorService.source.id,
+          if (_monitorService.source == PowerMonitorSource.telegramChannel &&
+              _monitorService.telegramChannel != null)
+            'channel': _monitorService.telegramChannel,
           'is_enabled': snapshot.reason != PowerStateReason.disabled &&
               snapshot.reason != PowerStateReason.notConfigured,
           'reason': snapshot.reason.name,

@@ -146,6 +146,18 @@ class _FakePowerMonitor extends Fake implements PowerMonitorService {
   void Function(String status)? onStatusChanged;
 
   @override
+  void addEventsSyncedListener(VoidCallback listener) {}
+
+  @override
+  void removeEventsSyncedListener(VoidCallback listener) {}
+
+  @override
+  void handleAppLifecycleState(
+    AppLifecycleState state, {
+    bool? foregroundOnlyOverride,
+  }) {}
+
+  @override
   bool get isOffline => false;
 
   @override

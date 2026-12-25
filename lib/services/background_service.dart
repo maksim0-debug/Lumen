@@ -9,6 +9,7 @@ import 'parser_service.dart';
 import 'widget_service.dart';
 import 'notification_service.dart';
 import 'history_service.dart';
+import 'power_monitor_service.dart';
 import 'preferences_helper.dart';
 import 'schedule_change_notification_service.dart';
 import 'schedule_ingestion_service.dart';
@@ -158,6 +159,7 @@ Future<bool> refreshBackgroundSchedules({
   Future<Map<String, FullSchedule>> Function()? fetchSchedules,
   Future<void> Function(Map<String, FullSchedule>)? applySchedules,
   Future<void> Function()? checkAddresses,
+  Future<void> Function()? syncPowerMonitor,
 }) async {
   var pendingComplete = false;
   try {
@@ -180,6 +182,19 @@ Future<bool> refreshBackgroundSchedules({
     await EmergencyNotificationService().notifyLatest();
   } catch (error) {
     AppLogger.w('Background house outage check deferred: ${error.runtimeType}',
+        tag: 'Background');
+  }
+  // Piggyback a single lightweight 220V power-monitor sync onto the existing
+  // WorkManager wake cycle (zero extra wakeups) so history stays complete and
+  // deleted Telegram posts are reconciled even while the app is closed.
+  try {
+    await (syncPowerMonitor ??
+            () async {
+              await PowerMonitorService().syncOnceInBackground();
+            })()
+        .timeout(const Duration(seconds: 20));
+  } catch (error) {
+    AppLogger.w('Background power monitor sync deferred: ${error.runtimeType}',
         tag: 'Background');
   }
   if (schedules.isEmpty) {

@@ -1,5 +1,34 @@
 import 'package:flutter/foundation.dart';
 
+/// Data source type for real 220V power monitoring.
+enum PowerMonitorSource {
+  firebase,
+  telegramChannel;
+
+  String get id {
+    switch (this) {
+      case PowerMonitorSource.firebase:
+        return 'firebase';
+      case PowerMonitorSource.telegramChannel:
+        return 'telegram_channel';
+    }
+  }
+
+  /// Event-only sources emit state transitions without periodic heartbeat pings.
+  bool get isEventOnly => this == PowerMonitorSource.telegramChannel;
+
+  static PowerMonitorSource fromString(String? value) {
+    switch (value?.trim().toLowerCase()) {
+      case 'telegram_channel':
+      case 'telegram':
+        return PowerMonitorSource.telegramChannel;
+      case 'firebase':
+      default:
+        return PowerMonitorSource.firebase;
+    }
+  }
+}
+
 /// Тристановий стан реального електропостачання.
 enum RealPowerState {
   online,
@@ -52,9 +81,10 @@ enum PowerStateReason {
   fresh, // Дані свіжі
   staleLastSeen, // last_seen старіший за допустимий TTL
   staleEvent, // Подія старіша за загальний TTL при відсутності last_seen
-  networkError, // Помилка синхронізації з Firebase (>= 3 помилок або немає зв'язку)
-  notConfigured, // URL не налаштовано або моніторинг вимкнено
+  networkError, // Помилка синхронізації з джерелом (>= 3 помилок або немає зв'язку)
+  notConfigured, // Джерело не налаштовано або моніторинг вимкнено
   noData, // База даних порожня, немає жодних подій
+  channelPaused, // Канал СвітлоБота зупинено / деактивовано / на технічній перерві
   disabled; // Моніторинг вимкнено користувачем
 
   /// Людиночитне коротке пояснення для UI/підказок
@@ -67,11 +97,13 @@ enum PowerStateReason {
       case PowerStateReason.staleEvent:
         return 'Останнє оновлення занадто старе (немає свіжих подій).';
       case PowerStateReason.networkError:
-        return 'Помилка синхронізації з Firebase (перевірте інтернет або доступ).';
+        return 'Помилка синхронізації з джерелом (перевірте інтернет або доступ).';
       case PowerStateReason.notConfigured:
-        return 'Моніторинг не налаштовано (вкажіть коректний URL у налаштуваннях).';
+        return 'Моніторинг не налаштовано (вкажіть джерело у налаштуваннях).';
       case PowerStateReason.noData:
         return 'Немає записів у базі даних моніторингу.';
+      case PowerStateReason.channelPaused:
+        return 'Моніторинг у вибраному Telegram-каналі зупинено або деактивовано.';
       case PowerStateReason.disabled:
         return 'Моніторинг вимкнено користувачем.';
     }

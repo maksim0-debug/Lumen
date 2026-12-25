@@ -164,6 +164,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _ticker.lifecycleChanged(state);
+    ref
+        .read(homeNotifierProvider.notifier)
+        .powerMonitor
+        .handleAppLifecycleState(state);
     if (state == AppLifecycleState.resumed && mounted) {
       unawaited(
           ref.read(homeNotifierProvider.notifier).handleDayRolloverIfNeeded());

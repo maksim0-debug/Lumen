@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -9,18 +11,28 @@ import 'app_logger.dart';
 import 'android_fetch_diagnostics.dart';
 import 'history_service.dart';
 import 'preferences_helper.dart';
+import 'telegram_power_monitor_source.dart';
 
-/// Сервіс моніторингу електроенергії через Firebase Realtime Database (REST API).
+/// Сервіс моніторингу електроенергії через Firebase RTDB або публічний Telegram-канал (СвітлоБот).
 class PowerMonitorService {
   static final PowerMonitorService _instance = PowerMonitorService._internal();
   factory PowerMonitorService() => _instance;
   PowerMonitorService._internal();
 
   static const Duration defaultPollingInterval = Duration(seconds: 30);
+  static const Duration defaultTelegramPollingInterval = Duration(minutes: 2);
   static const Duration maxPollingInterval = Duration(minutes: 5);
+  static const Duration maxTelegramPollingInterval = Duration(minutes: 10);
   static const Duration authErrorPollingInterval = Duration(minutes: 10);
   static const Duration defaultHeartbeatTtl = Duration(minutes: 25);
   static const Duration defaultEventTtl = Duration(hours: 24);
+  static const Duration telegramEventMaxAge = Duration(days: 14);
+  static const Duration resumeSyncDebounce = Duration(seconds: 30);
+
+  static const String sourcePrefKey = 'power_monitor_source';
+  static const String telegramChannelPrefKey = 'power_monitor_telegram_channel';
+  static const String telegramTitlePrefKey = 'power_monitor_telegram_title';
+  static const String telegramPausedPrefKey = 'power_monitor_telegram_paused';
 
   /// Allowed heartbeat / staleness TTL durations in minutes (0 = disabled).
   static const List<int> allowedTtlMinutes = [
@@ -34,7 +46,13 @@ class PowerMonitorService {
     1440,
   ];
 
+  PowerMonitorSource _source = PowerMonitorSource.firebase;
   String? _customUrl;
+  String? _telegramChannel;
+  String? _telegramChannelTitle;
+  bool _isTelegramChannelPaused = false;
+  bool _isAppInForeground = true;
+  TelegramPowerMonitorSource _telegramSource = TelegramPowerMonitorSource();
 
   Timer? _pollTimer;
   Timer? _stalenessTimer;
@@ -54,8 +72,16 @@ class PowerMonitorService {
   bool _hadPreviousError = false;
   bool _wasAuthError = false;
   bool _isSyncing = false;
+  int _syncGeneration = 0;
+  bool _pendingSync = false;
+  bool _pendingFullSync = false;
+  bool _forceNotifyUiOnNextSync = false;
   Duration _currentPollDelay = defaultPollingInterval;
 
+  PowerMonitorSource get source => _source;
+  String? get telegramChannel => _telegramChannel;
+  String? get telegramChannelTitle => _telegramChannelTitle;
+  bool get isTelegramChannelPaused => _isTelegramChannelPaused;
   String? get lastSyncError => _lastSyncError;
   int get consecutiveErrors => _consecutiveErrors;
   Duration get currentPollDelay => _currentPollDelay;
@@ -64,6 +90,29 @@ class PowerMonitorService {
   Duration get heartbeatTtl => _heartbeatTtl;
   PowerMonitorSnapshot get snapshot => _snapshot;
   RealPowerState get effectiveState => _snapshot.status;
+  bool get isAppInForeground => _isAppInForeground;
+  bool get isPollingActive => _pollTimer != null;
+  bool get isStalenessTimerActive => _stalenessTimer != null;
+
+  /// Clears in-memory source HTTP caches (e.g. ETag after restoring a DB backup).
+  void clearSourceCache() {
+    _telegramSource.clearConditionalCache();
+  }
+
+  Duration get _basePollingInterval =>
+      _source == PowerMonitorSource.telegramChannel
+          ? defaultTelegramPollingInterval
+          : defaultPollingInterval;
+
+  Duration get _maxPollingIntervalForSource =>
+      _source == PowerMonitorSource.telegramChannel
+          ? maxTelegramPollingInterval
+          : maxPollingInterval;
+
+  @visibleForTesting
+  void setTelegramSourceForTesting(TelegramPowerMonitorSource source) {
+    _telegramSource = source;
+  }
 
   /// Парсинг різноманітних форматів last_seen (рядок, unix timestamp, Map)
   static DateTime? parseLastSeen(dynamic raw) {
@@ -101,6 +150,9 @@ class PowerMonitorService {
   static PowerMonitorSnapshot evaluatePowerState({
     required bool isEnabled,
     required String? customUrl,
+    PowerMonitorSource source = PowerMonitorSource.firebase,
+    String? telegramChannel,
+    bool isChannelPaused = false,
     int consecutiveErrors = 0,
     DateTime? lastSeen,
     DateTime? lastEventTime,
@@ -126,9 +178,11 @@ class PowerMonitorService {
       );
     }
 
-    final hasValidUrl = customUrl != null && customUrl.trim().isNotEmpty;
+    final hasValidRemoteSource = source == PowerMonitorSource.telegramChannel
+        ? (telegramChannel != null && telegramChannel.trim().isNotEmpty)
+        : (customUrl != null && customUrl.trim().isNotEmpty);
     final hasValidSource =
-        hasValidUrl || (isLastEventManual && isLocalApiAvailable);
+        hasValidRemoteSource || (isLastEventManual && isLocalApiAvailable);
     if (!hasValidSource) {
       return PowerMonitorSnapshot.unknown(
         reason: PowerStateReason.notConfigured,
@@ -152,6 +206,53 @@ class PowerMonitorService {
     }
 
     final normStatus = RealPowerState.fromString(rawStatus);
+
+    // Event-only Telegram channel evaluation (no periodic heartbeat pings).
+    if (source == PowerMonitorSource.telegramChannel) {
+      if (isChannelPaused && !isLastEventManual) {
+        return PowerMonitorSnapshot.unknown(
+          reason: PowerStateReason.channelPaused,
+          lastSeen: null,
+          lastEventTime: lastEventTime,
+          lastSyncTime: lastSyncTime,
+          errorMessage: errorMessage,
+          ttl: Duration.zero,
+        );
+      }
+
+      if (normStatus == RealPowerState.unknown || lastEventTime == null) {
+        return PowerMonitorSnapshot.unknown(
+          reason: PowerStateReason.noData,
+          lastSeen: null,
+          lastEventTime: lastEventTime,
+          lastSyncTime: lastSyncTime,
+          errorMessage: errorMessage,
+          ttl: Duration.zero,
+        );
+      }
+
+      final age = currentTime.difference(lastEventTime);
+      if (age > telegramEventMaxAge) {
+        return PowerMonitorSnapshot.unknown(
+          reason: PowerStateReason.staleEvent,
+          lastSeen: null,
+          lastEventTime: lastEventTime,
+          lastSyncTime: lastSyncTime,
+          errorMessage: errorMessage,
+          ttl: Duration.zero,
+        );
+      }
+
+      return PowerMonitorSnapshot(
+        status: normStatus,
+        reason: PowerStateReason.fresh,
+        lastSeen: null,
+        lastEventTime: lastEventTime,
+        lastSyncTime: lastSyncTime,
+        errorMessage: errorMessage,
+        ttl: Duration.zero,
+      );
+    }
 
     // 1. Стан OFFLINE (триває відключення світла)
     // Коли 220В відсутнє, сенсор/роутер знеструмлений і фізично не може надсилати пінги.
@@ -305,6 +406,7 @@ class PowerMonitorService {
   }
 
   final List<void Function(String status)> _statusListeners = [];
+  final List<VoidCallback> _eventsSyncedListeners = [];
 
   void addStatusListener(void Function(String status) listener) {
     if (!_statusListeners.contains(listener)) {
@@ -314,6 +416,27 @@ class PowerMonitorService {
 
   void removeStatusListener(void Function(String status) listener) {
     _statusListeners.remove(listener);
+  }
+
+  void addEventsSyncedListener(VoidCallback listener) {
+    if (!_eventsSyncedListeners.contains(listener)) {
+      _eventsSyncedListeners.add(listener);
+    }
+  }
+
+  void removeEventsSyncedListener(VoidCallback listener) {
+    _eventsSyncedListeners.remove(listener);
+  }
+
+  void _notifyEventsSynced() {
+    for (final listener in List.of(_eventsSyncedListeners)) {
+      try {
+        listener();
+      } catch (e) {
+        AppLogger.e('Error in events synced listener',
+            tag: 'PowerMonitor', error: e);
+      }
+    }
   }
 
   void Function(String status)? _onStatusChangedLegacy;
@@ -348,10 +471,16 @@ class PowerMonitorService {
   bool _isLocalApiAvailable = false;
   bool get isLocalApiAvailable => _isLocalApiAvailable;
 
-  /// Whether a data source is configured (either remote database URL or local API).
+  bool get _hasConfiguredRemoteSource {
+    if (_source == PowerMonitorSource.telegramChannel) {
+      return _telegramChannel != null && _telegramChannel!.trim().isNotEmpty;
+    }
+    return _customUrl != null && _customUrl!.trim().isNotEmpty;
+  }
+
+  /// Whether a data source is configured (either remote source or local API).
   bool get isSourceConfigured {
-    final hasUrl = _customUrl != null && _customUrl!.trim().isNotEmpty;
-    return hasUrl || _isLocalApiAvailable;
+    return _hasConfiguredRemoteSource || _isLocalApiAvailable;
   }
 
   void setLocalApiAvailable(bool available) {
@@ -372,7 +501,12 @@ class PowerMonitorService {
           tag: 'PowerMonitor');
     }
     _isEnabled = prefs?.getBool('power_monitor_enabled') ?? false;
+    _source = PowerMonitorSource.fromString(prefs?.getString(sourcePrefKey));
     _customUrl = prefs?.getString('custom_power_monitor_url');
+    _telegramChannel = prefs?.getString(telegramChannelPrefKey);
+    _telegramChannelTitle = prefs?.getString(telegramTitlePrefKey);
+    _isTelegramChannelPaused = prefs?.getBool(telegramPausedPrefKey) ?? false;
+    _currentPollDelay = _basePollingInterval;
 
     final rawTtlMinutes = prefs?.getInt('power_monitor_ttl_minutes') ?? 25;
     final ttlMinutes = allowedTtlMinutes.contains(rawTtlMinutes)
@@ -391,24 +525,64 @@ class PowerMonitorService {
       await cleanupPhantomEvents();
 
       // Load local state immediately to avoid "unknown" status
-      getLocalEvents().then((events) {
-        if (events.isNotEmpty) {
-          _updateCurrentStatus(events);
+      await _refreshStatusFromLatestLocalEvent();
+      if (_hasConfiguredRemoteSource) {
+        await _fetchAndSync(isFullSync: _source == PowerMonitorSource.firebase);
+        if (_isAppInForeground) {
+          startPolling();
         }
-      });
-      await _fetchAndSync(isFullSync: true);
-      startPolling();
+      }
+    }
+  }
+
+  /// Перемикання типу джерела моніторингу (Firebase або Telegram-канал).
+  Future<void> setSource(PowerMonitorSource newSource) async {
+    if (_source == newSource) return;
+    _syncGeneration++;
+    _pendingSync = false;
+    _pendingFullSync = false;
+    _source = newSource;
+    _rawLastStatus = 'unknown';
+    _lastEventTime = null;
+    _lastSeen = null;
+    _isLastEventManual = false;
+    _consecutiveErrors = 0;
+    _hadPreviousError = false;
+    _wasAuthError = false;
+    _lastSyncError = null;
+    _currentPollDelay = _basePollingInterval;
+    _telegramSource.clearConditionalCache();
+
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setString(sourcePrefKey, newSource.id);
+    } catch (e) {
+      AppLogger.e('Error saving power_monitor_source',
+          tag: 'PowerMonitor', error: e);
+    }
+
+    stopPolling();
+    _applySnapshotUpdate();
+
+    if (_isEnabled && _hasConfiguredRemoteSource) {
+      await _fetchAndSync(isFullSync: false);
+      if (_isAppInForeground) {
+        startPolling();
+      }
     }
   }
 
   /// Увімкнути/вимкнути моніторинг.
   Future<void> setEnabled(bool enabled) async {
+    _syncGeneration++;
+    _pendingSync = false;
+    _pendingFullSync = false;
     _isEnabled = enabled;
     _consecutiveErrors = 0;
     _hadPreviousError = false;
     _wasAuthError = false;
     _lastSyncError = null;
-    _currentPollDelay = defaultPollingInterval;
+    _currentPollDelay = _basePollingInterval;
     try {
       final prefs = await PreferencesHelper.getSafeInstance();
       await prefs.setBool('power_monitor_enabled', enabled);
@@ -418,8 +592,14 @@ class PowerMonitorService {
     }
 
     if (enabled) {
-      await _fetchAndSync(isFullSync: true);
-      startPolling();
+      if (_hasConfiguredRemoteSource) {
+        await _fetchAndSync(isFullSync: _source == PowerMonitorSource.firebase);
+        if (_isAppInForeground) {
+          startPolling();
+        }
+      } else {
+        _applySnapshotUpdate();
+      }
     } else {
       stopPolling();
       _rawLastStatus = 'unknown';
@@ -435,9 +615,58 @@ class PowerMonitorService {
     }
   }
 
+  /// Battery-first lifecycle handler: pauses foreground polling timers on Android
+  /// when the app leaves the foreground; WorkManager handles piggyback background sync.
+  void handleAppLifecycleState(
+    AppLifecycleState state, {
+    bool? foregroundOnlyOverride,
+  }) {
+    final foregroundOnly = foregroundOnlyOverride ??
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
+    if (!foregroundOnly) return;
+
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _isAppInForeground = false;
+      stopPolling();
+      return;
+    }
+
+    if (state == AppLifecycleState.resumed) {
+      final wasBackgrounded = !_isAppInForeground;
+      _isAppInForeground = true;
+      if (!_isEnabled || !_hasConfiguredRemoteSource) return;
+
+      // Always restore the staleness check timer upon returning to foreground.
+      _startStalenessTimer();
+
+      if (wasBackgrounded) {
+        // Reload local SQLite state so any events synced by WorkManager in the
+        // background isolate immediately appear in charts and status badges.
+        unawaited(_refreshStatusFromLatestLocalEvent().then((_) {
+          _notifyEventsSynced();
+        }));
+
+        final sinceLastSync = _lastSuccessfulSync == null
+            ? null
+            : DateTime.now().difference(_lastSuccessfulSync!);
+        if (sinceLastSync == null || sinceLastSync >= resumeSyncDebounce) {
+          _forceNotifyUiOnNextSync = true;
+          unawaited(_fetchAndSync(isFullSync: false));
+        } else {
+          _scheduleNextPoll(_currentPollDelay);
+        }
+      } else if (_pollTimer == null) {
+        _scheduleNextPoll(_currentPollDelay);
+      }
+    }
+  }
+
   /// Запуск polling з підтримкою динамічного інтервалу та таймера застарівання.
   void startPolling({Duration? initialDelay}) {
     stopPolling();
+    if (!_isEnabled || !_hasConfiguredRemoteSource) return;
     _startStalenessTimer();
     _scheduleNextPoll(initialDelay ?? _currentPollDelay);
   }
@@ -451,7 +680,15 @@ class PowerMonitorService {
 
   void _scheduleNextPoll(Duration delay) {
     _pollTimer?.cancel();
-    if (!_isEnabled || _customUrl == null || _customUrl!.isEmpty) return;
+    if (!_isEnabled || !_hasConfiguredRemoteSource) return;
+    if (!_isAppInForeground &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android) {
+      return;
+    }
+    if (_stalenessTimer == null) {
+      _startStalenessTimer();
+    }
     _pollTimer = Timer(delay, () async {
       await _fetchAndSync();
     });
@@ -464,56 +701,199 @@ class PowerMonitorService {
     _stalenessTimer = null;
   }
 
-  /// Головна функція: завантажити події з Firebase → зберегти локально → оновити статус.
+  /// Single lightweight background sync executed inside Android WorkManager's
+  /// existing schedule refresh job (zero extra wakeups, no timers started).
+  Future<bool> syncOnceInBackground() async {
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.reload();
+      final enabled = prefs.getBool('power_monitor_enabled') ?? false;
+      if (!enabled) return false;
+
+      final source =
+          PowerMonitorSource.fromString(prefs.getString(sourcePrefKey));
+      if (source == PowerMonitorSource.telegramChannel) {
+        final channel = prefs.getString(telegramChannelPrefKey)?.trim();
+        if (channel == null || channel.isEmpty) return false;
+
+        final knownLatestPostId = await _getLatestStoredTelegramPostId(channel);
+        final result = await _telegramSource.fetchChannelEvents(
+          channel,
+          fullBackfill: false,
+          knownLatestPostId: knownLatestPostId,
+          maxPagesOverride: 2,
+          requestTimeoutOverride: const Duration(seconds: 6),
+        );
+
+        if (!result.notModified) {
+          await _reconcileTelegramEvents(result);
+          await _persistTelegramMetadata(prefs, result);
+        }
+        return true;
+      }
+
+      final url = prefs.getString('custom_power_monitor_url')?.trim();
+      if (url == null || url.isEmpty) return false;
+
+      final prevUrl = _customUrl;
+      _customUrl = url;
+      try {
+        final events = await _fetchFromFirebase(
+          timeout: const Duration(seconds: 8),
+        );
+        if (events.isNotEmpty) {
+          await _saveToLocalDb(events);
+        }
+        return true;
+      } finally {
+        _customUrl = prevUrl;
+      }
+    } catch (e) {
+      AppLogger.w('Background power monitor sync deferred: $e',
+          tag: 'PowerMonitor');
+      return false;
+    }
+  }
+
+  Future<void> _persistTelegramMetadata(
+    SharedPreferences prefs,
+    TelegramChannelFetchResult result,
+  ) async {
+    try {
+      if (result.channelTitle != null &&
+          result.channelTitle != _telegramChannelTitle) {
+        _telegramChannelTitle = result.channelTitle;
+        await prefs.setString(telegramTitlePrefKey, result.channelTitle!);
+      }
+      // If the channel was already paused and the latest page had zero power
+      // events (e.g. admin notices pushed the stop message off page 1), keep it
+      // paused until an actual new power transition resumes the channel.
+      final effectivePaused = result.isChannelPaused ||
+          (_isTelegramChannelPaused && result.events.isEmpty);
+      if (_isTelegramChannelPaused != effectivePaused) {
+        _isTelegramChannelPaused = effectivePaused;
+        await prefs.setBool(telegramPausedPrefKey, effectivePaused);
+      }
+    } catch (e) {
+      AppLogger.w('Failed to persist Telegram channel metadata: $e',
+          tag: 'PowerMonitor');
+    }
+  }
+
+  /// Головна функція: завантажити події з активного джерела → зберегти локально → оновити статус.
   Future<void> _fetchAndSync({bool isFullSync = false}) async {
-    if (!_isEnabled) return;
+    if (!_isEnabled || !_hasConfiguredRemoteSource) return;
     if (_isSyncing) {
+      if (isFullSync) {
+        _pendingSync = true;
+        _pendingFullSync = true;
+      }
       AppLogger.d(
-          "PowerMonitor: Синхронізація вже триває, пропускаємо виклик...",
+          "PowerMonitor: Синхронізація вже триває, відкладаємо виклик...",
           tag: 'PowerMonitor');
       return;
     }
     _isSyncing = true;
+    final gen = _syncGeneration;
+    final activeSource = _source;
+    final activeTelegramChannel = _telegramChannel?.trim();
 
     try {
-      final events = await _fetchFromFirebase();
-      if (!_isEnabled) return;
-      if (events.isNotEmpty) {
-        if (isFullSync) {
-          await _performFullSync(events);
-        } else {
-          await _saveToLocalDb(events);
+      var dbMutated = false;
+      var notModified = false;
+
+      if (activeSource == PowerMonitorSource.telegramChannel) {
+        final channel = activeTelegramChannel!;
+        final knownLatestPostId =
+            isFullSync ? null : await _getLatestStoredTelegramPostId(channel);
+        if (gen != _syncGeneration || !_isEnabled) return;
+
+        final result = await _telegramSource.fetchChannelEvents(
+          channel,
+          fullBackfill: isFullSync,
+          knownLatestPostId: knownLatestPostId,
+        );
+        if (gen != _syncGeneration || !_isEnabled) return;
+
+        notModified = result.notModified;
+        if (!notModified) {
+          dbMutated = await _reconcileTelegramEvents(result);
+          if (gen != _syncGeneration || !_isEnabled) return;
+          final prefs = await PreferencesHelper.getSafeInstance();
+          if (gen != _syncGeneration || !_isEnabled) return;
+          await _persistTelegramMetadata(prefs, result);
+        }
+      } else {
+        final events = await _fetchFromFirebase();
+        if (gen != _syncGeneration || !_isEnabled) return;
+        if (events.isNotEmpty) {
+          if (isFullSync) {
+            await _performFullSync(events);
+            dbMutated = true;
+          } else {
+            dbMutated = await _saveToLocalDb(events);
+          }
         }
       }
+
+      if (gen != _syncGeneration || !_isEnabled) return;
+
       _lastSuccessfulSync = DateTime.now();
-      _updateCurrentStatus(events);
+      final statusBefore = _currentStatus;
+      if (notModified) {
+        _applySnapshotUpdate();
+      } else {
+        await _refreshStatusFromLatestLocalEvent();
+      }
+      final statusChanged = _currentStatus != statusBefore;
+      final shouldNotifyUi = dbMutated || _forceNotifyUiOnNextSync;
+      _forceNotifyUiOnNextSync = false;
+      if (shouldNotifyUi && !statusChanged) {
+        _notifyEventsSynced();
+      }
 
       // Успішне відновлення зв'язку
       if (_hadPreviousError) {
-        _diagnoseConnection('power_monitor_recovered', {});
-        AppLogger.i("PowerMonitor: З'єднання з Firebase успішно відновлено.",
-            tag: 'PowerMonitor', persistToHistory: true);
+        _diagnoseConnection('power_monitor_recovered', {
+          'source': activeSource.id,
+        });
+        AppLogger.i(
+            "PowerMonitor: З'єднання з джерелом (${activeSource.id}) успішно відновлено.",
+            tag: 'PowerMonitor',
+            persistToHistory: true);
       }
       _consecutiveErrors = 0;
       _hadPreviousError = false;
       _wasAuthError = false;
       _lastSyncError = null;
-      _currentPollDelay = defaultPollingInterval;
+      _currentPollDelay = _basePollingInterval;
       _scheduleNextPoll(_currentPollDelay);
     } catch (e) {
+      if (gen != _syncGeneration || !_isEnabled) return;
+
       _consecutiveErrors++;
-      final isAuth = isAuthorizationError(e);
+      final isAuth = activeSource == PowerMonitorSource.firebase &&
+          isAuthorizationError(e);
+      final isRateLimited = e is TelegramChannelException &&
+          e.code == TelegramChannelErrorCode.rateLimited;
       _lastSyncError = e.toString();
       _currentPollDelay = calculateNextPollDelay(
         consecutiveErrors: _consecutiveErrors,
-        isAuthError: isAuth,
+        isAuthError: isAuth || isRateLimited,
+        baseInterval: _basePollingInterval,
+        maxInterval: _maxPollingIntervalForSource,
+        authErrorInterval: isRateLimited
+            ? const Duration(minutes: 5)
+            : authErrorPollingInterval,
       );
 
-      // Записуємо в історію БД лише першу помилку або зміну типу помилки, щоб не засмічувати логи кожні 30 секунд
+      // Записуємо в історію БД лише першу помилку або зміну типу помилки, щоб не засмічувати логи
       final shouldPersist = !_hadPreviousError || (isAuth && !_wasAuthError);
       if (shouldPersist) {
         _diagnoseConnection('power_monitor_error', {
+          'source': activeSource.id,
           'authorizationError': isAuth,
+          'rateLimited': isRateLimited,
           'consecutiveErrors': _consecutiveErrors,
           'nextPollMs': _currentPollDelay.inMilliseconds,
           ...AndroidFetchDiagnostics.errorFields(e),
@@ -538,24 +918,19 @@ class PowerMonitorService {
         }
       } else {
         if (shouldPersist) {
-          AppLogger.e('Sync error',
+          AppLogger.e('Sync error (${activeSource.id})',
               tag: 'PowerMonitor', error: e, persistToHistory: true);
         } else {
           AppLogger.d(
-            'PowerMonitor: Помилка синхронізації ($e). Backoff ${_currentPollDelay.inSeconds}с (помилка #$_consecutiveErrors).',
+            'PowerMonitor: Помилка синхронізації (${activeSource.id}: $e). Backoff ${_currentPollDelay.inSeconds}с (помилка #$_consecutiveErrors).',
             tag: 'PowerMonitor',
           );
         }
       }
 
-      // Fallback: спробувати прочитати з локальної БД
+      // Fallback: спробувати прочитати останню подію з локальної БД
       try {
-        final localEvents = await getLocalEvents();
-        if (localEvents.isNotEmpty) {
-          _updateCurrentStatus(localEvents);
-        } else {
-          _applySnapshotUpdate();
-        }
+        await _refreshStatusFromLatestLocalEvent();
       } catch (_) {
         _applySnapshotUpdate();
       }
@@ -563,6 +938,12 @@ class PowerMonitorService {
       _scheduleNextPoll(_currentPollDelay);
     } finally {
       _isSyncing = false;
+      if (_pendingSync && _isEnabled && _hasConfiguredRemoteSource) {
+        final nextFull = _pendingFullSync;
+        _pendingSync = false;
+        _pendingFullSync = false;
+        unawaited(_fetchAndSync(isFullSync: nextFull));
+      }
     }
   }
 
@@ -608,7 +989,9 @@ class PowerMonitorService {
   }
 
   // 1. ИСПРАВЛЕННЫЙ МЕТОД ЗАГРУЗКИ (Сортировка по времени, а не ключу + Heartbeat last_seen)
-  Future<List<PowerEvent>> _fetchFromFirebase() async {
+  Future<List<PowerEvent>> _fetchFromFirebase({
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
     if (_customUrl == null || _customUrl!.trim().isEmpty) return [];
 
     var baseUrl = _customUrl!.trim();
@@ -618,12 +1001,14 @@ class PowerMonitorService {
 
     final url = '$baseUrl/events.json?orderBy="\$key"&limitToLast=200';
     final lastSeenUrl = '$baseUrl/last_seen.json';
+    final lastSeenTimeout =
+        timeout < const Duration(seconds: 10) ? timeout : const Duration(seconds: 10);
 
     final responses = await Future.wait([
-      http.get(Uri.parse(url)).timeout(const Duration(seconds: 15)),
+      http.get(Uri.parse(url)).timeout(timeout),
       http
           .get(Uri.parse(lastSeenUrl))
-          .timeout(const Duration(seconds: 10))
+          .timeout(lastSeenTimeout)
           .catchError((e) {
         AppLogger.w('PowerMonitor: Не вдалося завантажити last_seen: $e',
             tag: 'PowerMonitor');
@@ -739,20 +1124,30 @@ class PowerMonitorService {
       }
 
       final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setString(sourcePrefKey, PowerMonitorSource.firebase.id);
       await prefs.setString('custom_power_monitor_url', baseUrl);
       await prefs.remove('power_monitor_last_seen');
+      _syncGeneration++;
+      _pendingSync = false;
+      _pendingFullSync = false;
+      stopPolling();
+      _source = PowerMonitorSource.firebase;
       _customUrl = baseUrl;
       _lastSeen = null;
       _rawLastStatus = 'unknown';
+      _lastEventTime = null;
+      _isLastEventManual = false;
       _consecutiveErrors = 0;
       _hadPreviousError = false;
       _wasAuthError = false;
       _lastSyncError = null;
-      _currentPollDelay = defaultPollingInterval;
+      _currentPollDelay = _basePollingInterval;
 
       if (_isEnabled) {
         await _fetchAndSync(isFullSync: true);
-        startPolling();
+        if (_isAppInForeground) {
+          startPolling();
+        }
       }
 
       return true;
@@ -762,31 +1157,289 @@ class PowerMonitorService {
     }
   }
 
-  // 2. ИСПРАВЛЕННЫЙ МЕТОД СОХРАНЕНИЯ (Без модификации времени!)
-  Future<void> _saveToLocalDb(List<PowerEvent> events) async {
+  /// Validates a public Telegram SvitloBot channel, saves it as the active
+  /// source, and immediately applies the fetched backfill events without
+  /// issuing duplicate HTTP requests.
+  Future<TelegramChannelTestResult> testAndSetTelegramChannel(
+      String rawChannel) async {
+    final testResult = await _telegramSource.testChannel(rawChannel);
+    if (!testResult.success || testResult.normalizedUsername == null) {
+      return testResult;
+    }
+
+    final username = testResult.normalizedUsername!;
+    final prefs = await PreferencesHelper.getSafeInstance();
+    await prefs.setString(sourcePrefKey, PowerMonitorSource.telegramChannel.id);
+    await prefs.setString(telegramChannelPrefKey, username);
+    if (testResult.channelTitle != null) {
+      await prefs.setString(telegramTitlePrefKey, testResult.channelTitle!);
+    } else {
+      await prefs.remove(telegramTitlePrefKey);
+    }
+    await prefs.setBool(telegramPausedPrefKey, testResult.isChannelPaused);
+
+    _syncGeneration++;
+    _pendingSync = false;
+    _pendingFullSync = false;
+    stopPolling();
+
+    _source = PowerMonitorSource.telegramChannel;
+    _telegramChannel = username;
+    _telegramChannelTitle = testResult.channelTitle;
+    _isTelegramChannelPaused = testResult.isChannelPaused;
+    _lastSeen = null;
+    _rawLastStatus = 'unknown';
+    _lastEventTime = null;
+    _isLastEventManual = false;
+    _consecutiveErrors = 0;
+    _hadPreviousError = false;
+    _wasAuthError = false;
+    _lastSyncError = null;
+    _currentPollDelay = _basePollingInterval;
+
+    final fetched = testResult.fetchResult;
+    if (fetched != null) {
+      await _reconcileTelegramEvents(fetched);
+      _lastSuccessfulSync = DateTime.now();
+    }
+
+    await _refreshStatusFromLatestLocalEvent();
+    _notifyEventsSynced();
+
+    if (_isEnabled && _isAppInForeground) {
+      startPolling();
+    }
+
+    return testResult;
+  }
+
+  /// Clears all non-manual events from previous sources (preserving user manual
+  /// overrides `is_manual = 1`) and replays [fetchResult] directly into SQLite
+  /// with zero extra network calls.
+  Future<void> clearNonManualEventsAndApplyTelegram(
+    TelegramChannelFetchResult fetchResult,
+  ) async {
     final db = await HistoryService().database;
-    final batch = db.batch();
+    await db.delete('power_events', where: 'is_manual = 0');
+    await _reconcileTelegramEvents(fetchResult);
+    _lastSuccessfulSync = DateTime.now();
+    await _refreshStatusFromLatestLocalEvent();
+    _notifyEventsSynced();
+  }
 
-    for (final event in events) {
-      // Сохраняем "как есть". Коррекцию роутера (6 мин) делаем ТОЛЬКО при отображении.
-      // Это позволяет менять логику (например, изменить 6 мин на 5) без очистки БД.
-      final timeStr =
-          event.timestamp.toIso8601String(); // Используем ISO8601 для точности
+  /// Exact half-open ASCII range `[start, end)` for `tg:<lower>:` keys.
+  /// Uses the UNIQUE index on `firebase_key` and avoids SQLite `LIKE` `_` wildcards.
+  static ({String start, String end}) _telegramKeyRange(String username) {
+    final lower = username.toLowerCase();
+    return (
+      start: '${TelegramPowerMonitorSource.keyPrefix}$lower:',
+      end: '${TelegramPowerMonitorSource.keyPrefix}$lower;',
+    );
+  }
 
-      batch.rawInsert(
-        'INSERT OR REPLACE INTO power_events (firebase_key, status, timestamp, device, synced_at, is_manual) '
-        'VALUES (?, ?, ?, ?, ?, COALESCE((SELECT is_manual FROM power_events WHERE firebase_key = ?), 0))',
-        [
-          event.firebaseKey,
-          event.status,
-          timeStr, // Чистое время из Firebase
-          event.device,
-          DateTime.now().toIso8601String(),
-          event.firebaseKey // Для проверки is_manual
-        ],
+  Future<int?> _getLatestStoredTelegramPostId(String username) async {
+    final db = await HistoryService().database;
+    final range = _telegramKeyRange(username);
+    final rows = await db.query(
+      'power_events',
+      columns: ['firebase_key'],
+      where: 'is_manual = 0 AND firebase_key >= ? AND firebase_key < ?',
+      whereArgs: [range.start, range.end],
+    );
+    int? maxId;
+    for (final row in rows) {
+      final key = row['firebase_key'] as String?;
+      if (key == null) continue;
+      final postId =
+          TelegramPowerMonitorSource.extractPostIdFromKey(key, username);
+      if (postId != null && (maxId == null || postId > maxId)) {
+        maxId = postId;
+      }
+    }
+    return maxId;
+  }
+
+  /// Reconciles freshly fetched Telegram channel events into SQLite:
+  /// - Deletes any non-manual rows inside the fetched `[windowMinPostId, +inf)`
+  ///   window (or the entire channel if [result.reachedChannelStart] is true)
+  ///   that are no longer present in Telegram (e.g. false positives deleted or
+  ///   channel cleaned by the owner).
+  /// - Upserts all fetched events while preserving manual user edits (`is_manual = 1`).
+  /// - Preserves older archived events outside the fetched window.
+  @visibleForTesting
+  Future<bool> reconcileTelegramEventsForTesting(
+          TelegramChannelFetchResult result) =>
+      _reconcileTelegramEvents(result);
+
+  Future<bool> _reconcileTelegramEvents(
+      TelegramChannelFetchResult result) async {
+    if (result.notModified) return false;
+
+    final db = await HistoryService().database;
+    final username = result.username;
+    final range = _telegramKeyRange(username);
+    final fetchedByKey = <String, PowerEvent>{
+      for (final e in result.events) e.firebaseKey: e,
+    };
+
+    var mutated = false;
+
+    await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'power_events',
+        columns: ['id', 'firebase_key', 'status', 'timestamp', 'is_manual'],
+        where: 'firebase_key >= ? AND firebase_key < ?',
+        whereArgs: [range.start, range.end],
+      );
+
+      final existingByKey = <String, Map<String, Object?>>{};
+      for (final row in existingRows) {
+        final key = row['firebase_key'] as String?;
+        if (key != null) {
+          existingByKey[key] = row;
+        }
+      }
+
+      // 1. Delete non-manual events removed from the channel inside the scanned window.
+      final canPruneWindow =
+          result.reachedChannelStart || result.windowMinPostId != null;
+      if (canPruneWindow) {
+        for (final row in existingRows) {
+          final isManual = (row['is_manual'] as int?) == 1;
+          if (isManual) continue;
+          final key = row['firebase_key'] as String?;
+          if (key == null) continue;
+          if (fetchedByKey.containsKey(key)) continue;
+
+          final postId =
+              TelegramPowerMonitorSource.extractPostIdFromKey(key, username);
+          if (postId == null) continue;
+
+          final inPruneWindow = result.reachedChannelStart ||
+              (result.windowMinPostId != null &&
+                  postId >= result.windowMinPostId!);
+          if (inPruneWindow) {
+            await txn.delete(
+              'power_events',
+              where: 'firebase_key = ? AND is_manual = 0',
+              whereArgs: [key],
+            );
+            mutated = true;
+          }
+        }
+      }
+
+      // 2. Upsert fetched events in deterministic order, protecting manual overrides.
+      final syncedAt = DateTime.now().toIso8601String();
+      for (final event in result.events) {
+        final existing = existingByKey[event.firebaseKey];
+        if (existing != null && (existing['is_manual'] as int?) == 1) {
+          continue;
+        }
+        final timeStr = event.timestamp.toIso8601String();
+        if (existing != null &&
+            existing['status'] == event.status &&
+            existing['timestamp'] == timeStr) {
+          continue;
+        }
+        await txn.rawInsert(
+          'INSERT OR REPLACE INTO power_events (firebase_key, status, timestamp, device, synced_at, is_manual) '
+          'VALUES (?, ?, ?, ?, ?, COALESCE((SELECT is_manual FROM power_events WHERE firebase_key = ?), 0))',
+          [
+            event.firebaseKey,
+            event.status,
+            timeStr,
+            event.device,
+            syncedAt,
+            event.firebaseKey,
+          ],
+        );
+        mutated = true;
+      }
+    });
+
+    if (mutated) {
+      AppLogger.d(
+        'Telegram reconcile for @${result.username}: ${result.events.length} events in window '
+        '(minPostId=${result.windowMinPostId}, reachedStart=${result.reachedChannelStart})',
+        tag: 'PowerMonitor',
       );
     }
-    await batch.commit(noResult: true);
+
+    return mutated;
+  }
+
+  // 2. ИСПРАВЛЕННЫЙ МЕТОД СОХРАНЕНИЯ (Без модификации времени, возвращает true только при реальных изменениях!)
+  Future<bool> _saveToLocalDb(List<PowerEvent> events) async {
+    if (events.isEmpty) return false;
+    final db = await HistoryService().database;
+    var mutated = false;
+
+    await db.transaction((txn) async {
+      final keys = events.map((e) => e.firebaseKey).toSet().toList();
+      final existingByKey = <String, Map<String, Object?>>{};
+      // Chunk IN queries to stay comfortably under SQLite's 999 variable limit.
+      for (var i = 0; i < keys.length; i += 200) {
+        final chunk = keys.sublist(i, (i + 200).clamp(0, keys.length));
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        final rows = await txn.query(
+          'power_events',
+          columns: ['firebase_key', 'status', 'timestamp', 'is_manual'],
+          where: 'firebase_key IN ($placeholders)',
+          whereArgs: chunk,
+        );
+        for (final row in rows) {
+          final k = row['firebase_key'] as String?;
+          if (k != null) existingByKey[k] = row;
+        }
+      }
+
+      final syncedAt = DateTime.now().toIso8601String();
+      for (final event in events) {
+        final existing = existingByKey[event.firebaseKey];
+        if (existing != null && (existing['is_manual'] as int?) == 1) {
+          continue;
+        }
+        final timeStr = event.timestamp.toIso8601String();
+        if (existing != null &&
+            existing['status'] == event.status &&
+            existing['timestamp'] == timeStr) {
+          continue;
+        }
+        await txn.rawInsert(
+          'INSERT OR REPLACE INTO power_events (firebase_key, status, timestamp, device, synced_at, is_manual) '
+          'VALUES (?, ?, ?, ?, ?, COALESCE((SELECT is_manual FROM power_events WHERE firebase_key = ?), 0))',
+          [
+            event.firebaseKey,
+            event.status,
+            timeStr,
+            event.device,
+            syncedAt,
+            event.firebaseKey,
+          ],
+        );
+        mutated = true;
+      }
+    });
+
+    return mutated;
+  }
+
+  /// Indexed O(log N) lookup for the single latest power event (`LIMIT 1`).
+  Future<PowerEvent?> getLatestLocalEvent() async {
+    final db = await HistoryService().database;
+    final rows = await db.query(
+      'power_events',
+      orderBy: 'timestamp DESC, id DESC',
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return PowerEvent.fromMap(rows.first);
+  }
+
+  Future<void> _refreshStatusFromLatestLocalEvent() async {
+    final latest = await getLatestLocalEvent();
+    _updateCurrentStatus(latest != null ? [latest] : const []);
   }
 
   void _updateCurrentStatus(List<PowerEvent> events) {
@@ -812,6 +1465,9 @@ class PowerMonitorService {
     _snapshot = evaluatePowerState(
       isEnabled: _isEnabled,
       customUrl: _customUrl,
+      source: _source,
+      telegramChannel: _telegramChannel,
+      isChannelPaused: _isTelegramChannelPaused,
       consecutiveErrors: _consecutiveErrors,
       lastSeen: _lastSeen,
       lastEventTime: _lastEventTime,
@@ -832,9 +1488,11 @@ class PowerMonitorService {
           tag: 'PowerMonitor');
     }
 
-    // Сповіщаємо слухачів (HomeNotifier / Riverpod) ВИКЛЮЧНО коли статус змінився!
+    // Сповіщаємо слухачів (HomeNotifier / Riverpod) при зміні статусу або причини стану.
     if (_currentStatus != oldStatus) {
       _notifyStatusChanged(_currentStatus);
+    } else if (_snapshot.reason != oldSnapshot.reason) {
+      _notifyEventsSynced();
     }
   }
 
@@ -859,12 +1517,12 @@ class PowerMonitorService {
     _checkStaleness();
   }
 
-  /// Отримати всі події з локальної БД (відсортовані за timestamp).
+  /// Отримати всі події з локальної БД (відсортовані детерміновано за timestamp, id).
   Future<List<PowerEvent>> getLocalEvents() async {
     final db = await HistoryService().database;
     final maps = await db.query(
       'power_events',
-      orderBy: "timestamp ASC",
+      orderBy: "timestamp ASC, id ASC",
     );
     return maps.map((m) => PowerEvent.fromMap(m)).toList();
   }
@@ -882,7 +1540,7 @@ class PowerMonitorService {
       'power_events',
       where: "timestamp >= ? AND timestamp < ?",
       whereArgs: ['${dateStr}T00:00:00', '${nextDayStr}T00:00:00'],
-      orderBy: "timestamp ASC",
+      orderBy: "timestamp ASC, id ASC",
     );
     return maps.map((m) => PowerEvent.fromMap(m)).toList();
   }
@@ -1024,9 +1682,15 @@ class PowerMonitorService {
       final hasEventAfter = allEvents.any((e) => !e.timestamp.isBefore(dayEnd));
       if (hasEventAfter) return true;
 
-      final isRecent = now.difference(dayStart).inDays <= 30;
-      final isCurrentlyActive = isSourceConfigured &&
-          (isOnline || _lastSeen != null || _lastSuccessfulSync != null);
+      final isRecent = _source == PowerMonitorSource.telegramChannel
+          ? now.difference(dayStart) <= telegramEventMaxAge
+          : now.difference(dayStart).inDays <= 30;
+      final isCurrentlyActive = _source == PowerMonitorSource.telegramChannel
+          ? (isSourceConfigured &&
+              !_isTelegramChannelPaused &&
+              _snapshot.reason == PowerStateReason.fresh)
+          : (isSourceConfigured &&
+              (isOnline || _lastSeen != null || _lastSuccessfulSync != null));
 
       if (isRecent && isCurrentlyActive) {
         final lastEventBefore =

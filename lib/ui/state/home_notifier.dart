@@ -286,6 +286,7 @@ class HomeNotifier extends Notifier<HomeState> {
 
     ref.onDispose(() {
       _powerMonitor.onStatusChanged = null;
+      _powerMonitor.removeEventsSyncedListener(_onPowerEventsSynced);
       _fcmSubscription?.cancel();
       _scheduleSubscription?.cancel();
       _emergencySubscription?.cancel();
@@ -2057,6 +2058,16 @@ class HomeNotifier extends Notifier<HomeState> {
     }
   }
 
+  void _onPowerEventsSynced() {
+    if (!ref.mounted || !state.powerMonitorEnabled) return;
+    loadRealOutageData(state.displayDate).then((_) {
+      if (!ref.mounted) return;
+      state = state.copyWith(powerStatus: _powerMonitor.currentStatus);
+      recalculateDisplayData();
+      DarknessThemeService().refresh();
+    });
+  }
+
   // --- INIT POWER MONITOR ---
   Future<void> initPowerMonitor() async {
     SharedPreferences? prefs;
@@ -2078,6 +2089,9 @@ class HomeNotifier extends Notifier<HomeState> {
         DarknessThemeService().refresh();
       });
     };
+
+    _powerMonitor.removeEventsSyncedListener(_onPowerEventsSynced);
+    _powerMonitor.addEventsSyncedListener(_onPowerEventsSynced);
 
     if (enabled) {
       await _powerMonitor.init();

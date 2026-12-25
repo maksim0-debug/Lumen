@@ -63,7 +63,7 @@ void main() {
     expect(find.text('Оформлення та інтерфейс'), findsOneWidget);
     expect(find.text('Сповіщення'), findsOneWidget);
     expect(find.text('Моніторинг 220 В'), findsOneWidget);
-    expect(find.text('Підключення реального моніторингу електромережі'),
+    expect(find.text('Telegram-канал СвітлоБота або власний сенсор'),
         findsOneWidget);
     expect(find.text('Резервне копіювання (Beta)'), findsOneWidget);
     expect(find.text('Журнал та діагностика'), findsOneWidget);
@@ -104,8 +104,7 @@ void main() {
 
     expect(find.text('Реальний моніторинг'), findsOneWidget);
     // Guide MUST be visible even when power monitoring is disabled!
-    expect(
-        find.text('Як налаштувати свій сенсор? (Інструкція)'), findsOneWidget);
+    expect(find.text('Як налаштувати моніторинг? (Інструкція)'), findsOneWidget);
 
     // Toggle "Реальний моніторинг" on to verify configuration fields appear
     await tester.tap(find.text('Реальний моніторинг'));
@@ -113,8 +112,15 @@ void main() {
 
     expect(find.text('URL бази даних Firebase'), findsOneWidget);
     expect(find.text('Зберегти'), findsOneWidget);
-    expect(
-        find.text('Як налаштувати свій сенсор? (Інструкція)'), findsOneWidget);
+    expect(find.text('Telegram (СвітлоБот)'), findsOneWidget);
+    expect(find.text('Як налаштувати моніторинг? (Інструкція)'), findsOneWidget);
+
+    // Switch to Telegram (СвітлоБот) and verify its input and SvitloBot attribution
+    await tester.tap(find.text('Telegram (СвітлоБот)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Публічний Telegram-канал'), findsOneWidget);
+    expect(find.text('Знайти канал на мапі СвітлоБота'), findsOneWidget);
+    expect(find.text('svitlobot.in.ua'), findsOneWidget);
 
     // Toggle "Реальний моніторинг" off to cancel timers
     await tester.tap(find.text('Реальний моніторинг'));

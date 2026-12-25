@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'dialogs/shortcut_help_dialog.dart';
 import 'shortcuts/app_intents.dart';
@@ -29,12 +30,14 @@ class PowerMonitorGuideScreen extends StatelessWidget {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('Як налаштувати сенсор?'),
+          title: const Text('Як налаштувати моніторинг 220 В?'),
         ),
         body: ListView(
           padding: const EdgeInsets.all(16.0),
           children: [
             _buildIntroCard(context),
+            const SizedBox(height: 16),
+            _buildTelegramSvitlobotCard(context),
             const SizedBox(height: 16),
             _buildFirebaseCard(context),
             const SizedBox(height: 16),
@@ -43,6 +46,117 @@ class PowerMonitorGuideScreen extends StatelessWidget {
             _buildMethod2Card(context),
             const SizedBox(height: 16),
             _buildMethod3Card(context),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openUrl(BuildContext context, String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      final launched =
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!launched && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Не вдалося відкрити $url')),
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Не вдалося відкрити $url')),
+        );
+      }
+    }
+  }
+
+  Widget _buildTelegramSvitlobotCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+
+    return Card(
+      elevation: 2,
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.send_rounded, color: colorScheme.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Найпростіший спосіб: Telegram-канал (СвітлоБот)',
+                    style: theme.textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Не потрібно налаштовувати власний датчик, старий смартфон чи Firebase. Достатньо підключити публічний Telegram-канал волонтерського проєкту «СвітлоБот» для вашого будинку або сусіднього будинку з тією самою чергою відключень.',
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'Як підключити:\n'
+              '1. Відкрийте мапу СвітлоБота (svitlobot.in.ua/map) та знайдіть активний публічний канал поблизу (посилання вигляду t.me/svitlobot_...).\n'
+              '2. У налаштуваннях «Моніторинг 220 В» оберіть джерело «Telegram (СвітлоБот)».\n'
+              '3. Вставте @username або посилання на канал і натисніть «Зберегти».\n'
+              '4. Lumen автоматично завантажить історію відключень із відкритої стрічки каналу для аналітики та звірки «План vs Факт».',
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerHighest
+                    .withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Що важливо врахувати:',
+                      style:
+                          TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                  SizedBox(height: 4),
+                  Text(
+                    '• Канал обов\'язково має бути публічним (приватні інвайт-посилання t.me/+... не підтримуються).',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  Text(
+                    '• Точність залежить від чужого датчика: затримка детекції становить 1–5 хв, а у разі видалення хибного поста власником каналу Lumen автоматично синхронізує зміни.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  Text(
+                    '• Задля збереження батареї Android-застосунок опитує канал лише коли відкритий (та попутно під час фонового оновлення графіка). Для миттєвих пушів просто увімкніть сповіщення каналу у самому Telegram.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.map_outlined, size: 18),
+                  label: const Text('Мапа СвітлоБота'),
+                  onPressed: () =>
+                      _openUrl(context, 'https://svitlobot.in.ua/map'),
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.public, size: 18),
+                  label: const Text('Сайт svitlobot.in.ua'),
+                  onPressed: () =>
+                      _openUrl(context, 'https://svitlobot.in.ua/'),
+                ),
+              ],
+            ),
           ],
         ),
       ),

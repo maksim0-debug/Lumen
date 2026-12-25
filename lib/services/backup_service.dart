@@ -158,6 +158,7 @@ class BackupService {
 
       // 9. Refresh memory cache and power monitor snapshot from newly imported local DB
       try {
+        PowerMonitorService().clearSourceCache();
         await PowerMonitorService().reloadStatusFromLocal();
       } catch (e) {
         AppLogger.w(

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../models/power_monitor_status.dart';
 import '../../../services/power_monitor_service.dart';
 
 /// Віджет індикатора реального часу (220В статус).
@@ -20,6 +21,12 @@ class PowerStatusBadge extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isOnline = powerStatus == 'online';
     final isOffline = powerStatus == 'offline';
+    final monitor = PowerMonitorService();
+    final isTelegram = monitor.source == PowerMonitorSource.telegramChannel;
+    final tgChannel = monitor.telegramChannel;
+    final sourceSuffix = isTelegram && tgChannel != null && tgChannel.isNotEmpty
+        ? ' Джерело: Telegram (@$tgChannel).'
+        : '';
 
     final Color bgColor;
     final Color textColor;
@@ -35,14 +42,18 @@ class PowerStatusBadge extends StatelessWidget {
       snackBarIconColor = Colors.greenAccent.shade200;
       label = "ON";
       icon = Icons.power;
-      tooltipMessage = "Електроенергія є (ON). Дані актуальні.";
+      tooltipMessage = isTelegram
+          ? "Електроенергія є (ON).$sourceSuffix"
+          : "Електроенергія є (ON). Дані актуальні.";
     } else if (isOffline) {
       bgColor = Colors.red.withValues(alpha: 0.15);
       textColor = isDark ? Colors.redAccent.shade100 : Colors.red.shade700;
       snackBarIconColor = Colors.redAccent.shade100;
       label = "OFF";
       icon = Icons.power_off;
-      tooltipMessage = "Електроенергії немає (OFF). Зафіксовано сенсором.";
+      tooltipMessage = isTelegram
+          ? "Електроенергії немає (OFF).$sourceSuffix"
+          : "Електроенергії немає (OFF). Зафіксовано сенсором.";
     } else {
       bgColor = isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.06);
       textColor = isDark ? Colors.grey.shade300 : Colors.grey.shade700;
@@ -50,7 +61,7 @@ class PowerStatusBadge extends StatelessWidget {
       label = "N/A";
       icon = Icons.help_outline;
 
-      final snapshot = PowerMonitorService().snapshot;
+      final snapshot = monitor.snapshot;
       final reasonMsg = snapshot.reason.userMessage;
       tooltipMessage = "Стан невідомий: $reasonMsg";
     }

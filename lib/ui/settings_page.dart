@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/dtek_region.dart';
+import '../models/power_monitor_status.dart';
 import '../services/address_storage_service.dart';
 import '../services/android_diagnostic_settings.dart';
 import '../services/android_outage_notifications.dart';
@@ -85,7 +87,12 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _enableLogging = true;
   bool _verboseAndroidDiagnostics = false;
   bool _powerMonitorEnabled = false;
+  PowerMonitorSource _powerMonitorSource = PowerMonitorSource.firebase;
   int _powerMonitorTtlMinutes = 25;
+  bool _isTestingTelegramChannel = false;
+  String? _savedTelegramChannel;
+  String? _savedTelegramTitle;
+  bool _savedTelegramPaused = false;
   double _uiScale = 1.0;
   List<String> _notificationGroups = [];
   List<String> _knownKemGroups = [];
@@ -101,6 +108,8 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _cardUpdateExpanded = true;
 
   final TextEditingController _customUrlController = TextEditingController();
+  final TextEditingController _telegramChannelController =
+      TextEditingController();
   final TextEditingController _portController = TextEditingController();
   bool _localApiEnabled = true;
   int _localApiPort = 18080;
@@ -188,6 +197,17 @@ class _SettingsPageState extends State<SettingsPage> {
 
           final customUrl = prefs.getString('custom_power_monitor_url') ?? '';
           _customUrlController.text = customUrl;
+          _powerMonitorSource = PowerMonitorSource.fromString(
+              prefs.getString(PowerMonitorService.sourcePrefKey));
+          final tgChannel =
+              prefs.getString(PowerMonitorService.telegramChannelPrefKey) ?? '';
+          _telegramChannelController.text =
+              tgChannel.isNotEmpty ? '@$tgChannel' : '';
+          _savedTelegramChannel = tgChannel.isNotEmpty ? tgChannel : null;
+          _savedTelegramTitle =
+              prefs.getString(PowerMonitorService.telegramTitlePrefKey);
+          _savedTelegramPaused =
+              prefs.getBool(PowerMonitorService.telegramPausedPrefKey) ?? false;
           final rawTtl = prefs.getInt('power_monitor_ttl_minutes') ?? 25;
           _powerMonitorTtlMinutes =
               PowerMonitorService.allowedTtlMinutes.contains(rawTtl)
@@ -228,6 +248,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     _customUrlController.dispose();
+    _telegramChannelController.dispose();
     _portController.dispose();
     super.dispose();
   }
@@ -359,6 +380,141 @@ class _SettingsPageState extends State<SettingsPage> {
       }
     } finally {
       if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _testAndSaveTelegramChannel() async {
+    final raw = _telegramChannelController.text.trim();
+    if (raw.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text(
+                'Введіть @username або посилання на публічний Telegram-канал')),
+      );
+      return;
+    }
+
+    setState(() => _isTestingTelegramChannel = true);
+
+    try {
+      final previousChannel = _savedTelegramChannel?.toLowerCase();
+      final result =
+          await PowerMonitorService().testAndSetTelegramChannel(raw);
+      if (!mounted) return;
+
+      if (result.success && result.normalizedUsername != null) {
+        final normalized = result.normalizedUsername!;
+        final changedChannel = previousChannel != null &&
+            previousChannel != normalized.toLowerCase();
+
+        setState(() {
+          _powerMonitorSource = PowerMonitorSource.telegramChannel;
+          _savedTelegramChannel = normalized;
+          _savedTelegramTitle = result.channelTitle;
+          _savedTelegramPaused = result.isChannelPaused;
+          _telegramChannelController.text = '@$normalized';
+        });
+
+        final existingEvents = await PowerMonitorService().getLocalEvents();
+        if (!mounted) return;
+
+        final hasForeignEvents = existingEvents.any((e) =>
+            !e.isManual &&
+            !e.firebaseKey
+                .toLowerCase()
+                .startsWith('tg:${normalized.toLowerCase()}:'));
+
+        if (changedChannel || hasForeignEvents) {
+          final clearHistory = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text("Джерело змінено"),
+              content: Text(
+                "Канал «${result.channelTitle ?? '@$normalized'}» підключено "
+                "(знайдено ${result.eventsFound} подій).\n\n"
+                "Бажаєте очистити локальну історію відключень від попереднього джерела?",
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text("Ні, залишити"),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text("Так, очистити",
+                      style: TextStyle(color: Colors.red)),
+                ),
+              ],
+            ),
+          );
+
+          if (clearHistory == true) {
+            if (result.fetchResult != null) {
+              await PowerMonitorService()
+                  .clearNonManualEventsAndApplyTelegram(result.fetchResult!);
+            } else {
+              await HistoryService().clearPowerEvents();
+              await PowerMonitorService().forceRefresh();
+            }
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                      'Історію очищено та синхронізовано з @$normalized'),
+                ),
+              );
+            }
+            return;
+          }
+        }
+
+        if (mounted) {
+          final statusHint = result.isChannelPaused
+              ? 'Увага: моніторинг у цьому каналі зараз зупинено.'
+              : 'Знайдено подій: ${result.eventsFound}.';
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                  'Підключено «${result.channelTitle ?? '@$normalized'}». $statusHint'),
+            ),
+          );
+        }
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(result.errorMessage ??
+                'Не вдалося прочитати публічний Telegram-канал.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Помилка: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isTestingTelegramChannel = false);
+    }
+  }
+
+  Future<void> _openExternalUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      final launched =
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!launched && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Не вдалося відкрити посилання: $url')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Не вдалося відкрити посилання: $url')),
+        );
+      }
     }
   }
 
@@ -880,18 +1036,22 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget _buildPowerMonitorCard() {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final isTelegram =
+        _powerMonitorSource == PowerMonitorSource.telegramChannel;
 
     return SettingsCard(
       key: const ValueKey('card_power_monitor'),
       title: "Моніторинг 220 В",
-      subtitle: "Підключення реального моніторингу електромережі",
+      subtitle: "Telegram-канал СвітлоБота або власний сенсор",
       icon: Icons.monitor_heart_outlined,
       persistenceKey: 'settings_card_power_monitor_expanded',
       initiallyExpanded: _cardPowerMonitorExpanded,
       children: [
         _buildSwitchTile(
           "Реальний моніторинг",
-          "Статус електроенергії через сенсор (Firebase)",
+          isTelegram
+              ? "Фактичний статус через публічний Telegram-канал"
+              : "Фактичний статус через власний сенсор (Firebase)",
           _powerMonitorEnabled,
           (val) async {
             setState(() => _powerMonitorEnabled = val);
@@ -901,105 +1061,335 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         if (_powerMonitorEnabled) ...[
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Row(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  child: TextField(
-                    controller: _customUrlController,
-                    decoration: InputDecoration(
-                      labelText: 'URL бази даних Firebase',
-                      hintText: 'https://xxx.firebasedatabase.app',
-                      border: OutlineInputBorder(
+                Text(
+                  'Джерело даних',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<PowerMonitorSource>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment<PowerMonitorSource>(
+                        value: PowerMonitorSource.telegramChannel,
+                        label: Text(
+                          'Telegram (СвітлоБот)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        icon: Icon(Icons.send_rounded, size: 16),
+                      ),
+                      ButtonSegment<PowerMonitorSource>(
+                        value: PowerMonitorSource.firebase,
+                        label: Text(
+                          'Firebase',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        icon: Icon(Icons.storage_rounded, size: 16),
+                      ),
+                    ],
+                    selected: {_powerMonitorSource},
+                    onSelectionChanged: _isTestingTelegramChannel
+                        ? null
+                        : (selection) async {
+                            final next = selection.first;
+                            if (next == _powerMonitorSource) return;
+                            setState(() => _powerMonitorSource = next);
+                            await PowerMonitorService().setSource(next);
+                            if (mounted) {
+                              setState(() {
+                                _savedTelegramChannel =
+                                    PowerMonitorService().telegramChannel;
+                                _savedTelegramTitle =
+                                    PowerMonitorService().telegramChannelTitle;
+                                _savedTelegramPaused =
+                                    PowerMonitorService().isTelegramChannelPaused;
+                              });
+                            }
+                          },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (isTelegram) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _telegramChannelController,
+                      enabled: !_isTestingTelegramChannel,
+                      decoration: InputDecoration(
+                        labelText: 'Публічний Telegram-канал',
+                        hintText:
+                            '@svitlobot_... або https://t.me/svitlobot_...',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        isDense: true,
+                      ),
+                      onSubmitted: (_) => _testAndSaveTelegramChannel(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      isDense: true,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
                     ),
+                    onPressed: _isTestingTelegramChannel
+                        ? null
+                        : _testAndSaveTelegramChannel,
+                    child: _isTestingTelegramChannel
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Зберегти'),
                   ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 12),
-                  ),
-                  onPressed: _testAndSaveUrl,
-                  child: const Text('Зберегти'),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: DropdownButtonFormField<int>(
-              initialValue: _powerMonitorTtlMinutes,
-              decoration: InputDecoration(
-                labelText: 'Час до застарівання даних (TTL)',
-                helperText:
-                    'Якщо сенсор мовчить понад цей час, статус стає UNKNOWN. Для сенсорів без регулярного пінгу оберіть «Вимкнено».',
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                isDense: true,
+                ],
               ),
-              items: const [
-                DropdownMenuItem(value: 5, child: Text('5 хвилин')),
-                DropdownMenuItem(value: 15, child: Text('15 хвилин')),
-                DropdownMenuItem(
-                    value: 25, child: Text('25 хвилин (Рекомендовано)')),
-                DropdownMenuItem(value: 45, child: Text('45 хвилин')),
-                DropdownMenuItem(
-                    value: 60, child: Text('60 хвилин (1 година)')),
-                DropdownMenuItem(
-                    value: 720, child: Text('12 годин (Рідкісний пінг)')),
-                DropdownMenuItem(
-                    value: 1440, child: Text('24 години (1 доба)')),
-                DropdownMenuItem(
-                    value: 0, child: Text('Вимкнено (без таймауту)')),
-              ],
-              onChanged: (val) async {
-                if (val != null) {
-                  setState(() => _powerMonitorTtlMinutes = val);
-                  await PowerMonitorService().setTtlMinutes(val);
-                }
-              },
             ),
-          ),
-          if (PowerMonitorService.isAuthorizationError(
-              PowerMonitorService().lastSyncError)) ...[
+            if (_savedTelegramChannel != null) ...[
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: (_savedTelegramPaused
+                            ? Colors.orange
+                            : colorScheme.primary)
+                        .withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: (_savedTelegramPaused
+                              ? Colors.orange
+                              : colorScheme.primary)
+                          .withValues(alpha: 0.3),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _savedTelegramPaused
+                            ? Icons.pause_circle_outline
+                            : Icons.check_circle_outline,
+                        color: _savedTelegramPaused
+                            ? Colors.orange
+                            : colorScheme.primary,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _savedTelegramTitle ?? '@$_savedTelegramChannel',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            Text(
+                              _savedTelegramPaused
+                                  ? '@$_savedTelegramChannel · Моніторинг у каналі зупинено'
+                                  : '@$_savedTelegramChannel · Активний публічний канал',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Відкрити канал у Telegram',
+                        icon: const Icon(Icons.open_in_new, size: 18),
+                        onPressed: () => _openExternalUrl(
+                            'https://t.me/$_savedTelegramChannel'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
               child: Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: Colors.red.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                      color: Colors.redAccent.withValues(alpha: 0.4)),
+                  color: colorScheme.surfaceContainerHighest
+                      .withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.warning_amber_rounded,
-                        color: Colors.redAccent, size: 20),
-                    SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        "Помилка доступу до Firebase (HTTP 401/403). Перевірте правила бази даних (.read: true). Опитування тимчасово призупинено для збереження батареї.",
-                        style: TextStyle(fontSize: 12, color: Colors.redAccent),
+                    Text(
+                      'Не потребує власного датчика чи Firebase — читає відкриту стрічку каналу СвітлоБота та відновлює історію відключень для звірки з графіком ДТЕК.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Оптимізація батареї: опитування працює лише коли застосунок відкритий (раз на 2 хв) та попутно під час планового оновлення графіка. Для миттєвих пушів увімкніть сповіщення безпосередньо в Telegram.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 6),
+                          ),
+                          icon: const Icon(Icons.map_outlined, size: 16),
+                          label: const Text('Знайти канал на мапі СвітлоБота'),
+                          onPressed: () =>
+                              _openExternalUrl('https://svitlobot.in.ua/map'),
+                        ),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 6),
+                          ),
+                          icon: const Icon(Icons.public, size: 16),
+                          label: const Text('svitlobot.in.ua'),
+                          onPressed: () =>
+                              _openExternalUrl('https://svitlobot.in.ua/'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
             ),
+          ] else ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _customUrlController,
+                      decoration: InputDecoration(
+                        labelText: 'URL бази даних Firebase',
+                        hintText: 'https://xxx.firebasedatabase.app',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 12),
+                    ),
+                    onPressed: _testAndSaveUrl,
+                    child: const Text('Зберегти'),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: DropdownButtonFormField<int>(
+                initialValue: _powerMonitorTtlMinutes,
+                decoration: InputDecoration(
+                  labelText: 'Час до застарівання даних (TTL)',
+                  helperText:
+                      'Якщо сенсор мовчить понад цей час, статус стає UNKNOWN. Для сенсорів без регулярного пінгу оберіть «Вимкнено».',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  isDense: true,
+                ),
+                items: const [
+                  DropdownMenuItem(value: 5, child: Text('5 хвилин')),
+                  DropdownMenuItem(value: 15, child: Text('15 хвилин')),
+                  DropdownMenuItem(
+                      value: 25, child: Text('25 хвилин (Рекомендовано)')),
+                  DropdownMenuItem(value: 45, child: Text('45 хвилин')),
+                  DropdownMenuItem(
+                      value: 60, child: Text('60 хвилин (1 година)')),
+                  DropdownMenuItem(
+                      value: 720, child: Text('12 годин (Рідкісний пінг)')),
+                  DropdownMenuItem(
+                      value: 1440, child: Text('24 години (1 доба)')),
+                  DropdownMenuItem(
+                      value: 0, child: Text('Вимкнено (без таймауту)')),
+                ],
+                onChanged: (val) async {
+                  if (val != null) {
+                    setState(() => _powerMonitorTtlMinutes = val);
+                    await PowerMonitorService().setTtlMinutes(val);
+                  }
+                },
+              ),
+            ),
+            if (PowerMonitorService.isAuthorizationError(
+                PowerMonitorService().lastSyncError)) ...[
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                        color: Colors.redAccent.withValues(alpha: 0.4)),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded,
+                          color: Colors.redAccent, size: 20),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          "Помилка доступу до Firebase (HTTP 401/403). Перевірте правила бази даних (.read: true). Опитування тимчасово призупинено для збереження батареї.",
+                          style:
+                              TextStyle(fontSize: 12, color: Colors.redAccent),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ],
         ],
         ListTile(
           leading: Icon(Icons.help_outline, color: colorScheme.primary),
-          title: const Text("Як налаштувати свій сенсор? (Інструкція)"),
+          title: const Text("Як налаштувати моніторинг? (Інструкція)"),
           trailing: const Icon(Icons.arrow_forward_ios, size: 14),
           onTap: () {
             Navigator.push(
