@@ -4,29 +4,94 @@ import 'package:flutter/scheduler.dart';
 
 import '../../../services/darkness_theme_service.dart';
 
+/// Visual preset for transient celebratory bursts emitted via [NewYearSnowBurstHub].
+enum SnowBurstStyle {
+  /// Compact radial sparkle burst (garland tap, festive wish shuffle).
+  sparkle,
+
+  /// Wide downward fresh-snow flurry (pull-to-refresh shake).
+  snowShake,
+
+  /// Celebratory gold & emerald radial firework pop (January 1 greeting).
+  firework,
+}
+
+/// Payload dispatched through [NewYearSnowBurstHub].
+class SnowBurstEvent {
+  final Offset? normalizedOrigin;
+  final SnowBurstStyle style;
+  final bool isFireworkCascade;
+
+  const SnowBurstEvent({
+    this.normalizedOrigin,
+    this.style = SnowBurstStyle.sparkle,
+    this.isFireworkCascade = false,
+  });
+}
+
 /// Coordinates transient celebratory sparkle bursts (e.g. when tapping the
-/// garland or rolling a festive wish) without adding any timers or controllers.
+/// garland, pulling to refresh, or celebrating midnight on Jan 1) without
+/// adding any background timers or controllers.
 class NewYearSnowBurstHub {
   NewYearSnowBurstHub._();
 
-  static final List<void Function(Offset? normalizedOrigin)> _listeners = [];
+  static final List<bool Function(SnowBurstEvent event)> _listeners = [];
 
-  static void addListener(void Function(Offset? normalizedOrigin) listener) {
+  static void addListener(bool Function(SnowBurstEvent event) listener) {
     if (!_listeners.contains(listener)) {
       _listeners.add(listener);
     }
   }
 
-  static void removeListener(void Function(Offset? normalizedOrigin) listener) {
+  static void removeListener(bool Function(SnowBurstEvent event) listener) {
     _listeners.remove(listener);
   }
 
-  /// Triggers a short burst of golden sparkles and snow crystals.
+  /// Triggers a short burst of sparkles or freshly shaken snow crystals.
   /// [normalizedOrigin] is in `[0..1, 0..1]` viewport coordinates.
-  static void triggerBurst({Offset? normalizedOrigin}) {
+  /// Returns `true` if at least one active overlay accepted the burst.
+  static bool triggerBurst({
+    Offset? normalizedOrigin,
+    SnowBurstStyle style = SnowBurstStyle.sparkle,
+  }) {
+    final event = SnowBurstEvent(
+      normalizedOrigin: normalizedOrigin,
+      style: style,
+    );
+    var handled = false;
     for (final listener in List.of(_listeners)) {
-      listener(normalizedOrigin);
+      if (listener(event)) {
+        handled = true;
+      }
     }
+    return handled;
+  }
+
+  /// Triggers a 2-second celebratory cascade of 4 gold & emerald firework pops
+  /// driven strictly by [NewYearSnowOverlay]'s foreground [Ticker] (0 timers).
+  /// Returns `true` only if an active, visible overlay accepted the cascade.
+  static bool triggerFireworkCascade() {
+    const event = SnowBurstEvent(
+      style: SnowBurstStyle.firework,
+      isFireworkCascade: true,
+    );
+    var handled = false;
+    for (final listener in List.of(_listeners)) {
+      if (listener(event)) {
+        handled = true;
+      }
+    }
+    return handled;
+  }
+
+  /// Atomically triggers the January 1 celebratory firework cascade if due and
+  /// persists the season flag ONLY when a visible overlay actually accepted it.
+  static Future<bool> triggerFireworkIfDue(
+    DarknessThemeService service,
+  ) async {
+    if (!service.shouldTriggerNewYearFirework) return false;
+    if (!triggerFireworkCascade()) return false;
+    return service.consumeNewYearFirework();
   }
 }
 
@@ -64,6 +129,7 @@ class NewYearSnowOverlayState extends State<NewYearSnowOverlay>
 
   final List<_Snowflake> _flakes = [];
   final List<_SparkParticle> _sparks = [];
+  final List<_ScheduledFireworkBurst> _pendingFireworkBursts = [];
 
   static const Duration _minFrameInterval = Duration(milliseconds: 33);
 
@@ -78,6 +144,12 @@ class NewYearSnowOverlayState extends State<NewYearSnowOverlay>
 
   @visibleForTesting
   int get activeFlakeCount => _flakes.length;
+
+  @visibleForTesting
+  int get activeSparkCount => _sparks.length;
+
+  @visibleForTesting
+  int get pendingFireworkBurstCount => _pendingFireworkBursts.length;
 
   bool get _shouldAnimate =>
       widget.animationsEnabled &&
@@ -194,26 +266,122 @@ class NewYearSnowOverlayState extends State<NewYearSnowOverlay>
     }
   }
 
-  void _handleBurst(Offset? normalizedOrigin) {
-    if (!mounted || !_shouldAnimate) return;
-    final origin = normalizedOrigin ?? const Offset(0.5, 0.12);
-    // Keep spark pool strictly bounded for smooth performance.
-    if (_sparks.length > 48) {
-      _sparks.removeRange(0, _sparks.length - 30);
+  static const List<({double delaySeconds, Offset origin})>
+      _fireworkCascadePlan = [
+    (delaySeconds: 0.0, origin: Offset(0.28, 0.22)),
+    (delaySeconds: 0.55, origin: Offset(0.72, 0.20)),
+    (delaySeconds: 1.15, origin: Offset(0.48, 0.16)),
+    (delaySeconds: 1.75, origin: Offset(0.62, 0.28)),
+  ];
+
+  bool _handleBurst(SnowBurstEvent event) {
+    if (!mounted || !_shouldAnimate) return false;
+    if (event.isFireworkCascade) {
+      return _enqueueFireworkCascade();
     }
-    for (int i = 0; i < 16; i++) {
-      final angle = _rng.nextDouble() * pi * 2;
-      final speed = 0.08 + _rng.nextDouble() * 0.18;
-      _sparks.add(_SparkParticle(
-        x: origin.dx,
-        y: origin.dy,
-        vx: cos(angle) * speed,
-        vy: sin(angle) * speed - 0.05,
-        radius: 1.6 + _rng.nextDouble() * 2.2,
-        life: 1.0,
-        decay: 0.75 + _rng.nextDouble() * 0.55,
-        isGold: i % 3 != 0,
-      ));
+    _spawnBurst(
+      origin: event.normalizedOrigin ?? const Offset(0.5, 0.12),
+      style: event.style,
+    );
+    return true;
+  }
+
+  bool _enqueueFireworkCascade() {
+    // Avoid stacking duplicate cascades if triggered twice in quick succession.
+    if (_pendingFireworkBursts.isNotEmpty) return false;
+    for (final step in _fireworkCascadePlan) {
+      if (step.delaySeconds == 0.0) {
+        _spawnBurst(origin: step.origin, style: SnowBurstStyle.firework);
+      } else {
+        _pendingFireworkBursts.add(
+          _ScheduledFireworkBurst(
+            triggerAtSeconds: _elapsedSeconds + step.delaySeconds,
+            origin: step.origin,
+          ),
+        );
+      }
+    }
+    _frameNotifier.value++;
+    return true;
+  }
+
+  void _spawnBurst({
+    required Offset origin,
+    required SnowBurstStyle style,
+  }) {
+    // Keep spark pool strictly bounded for smooth performance.
+    const maxSparks = 96;
+    if (_sparks.length > maxSparks - 24) {
+      _sparks.removeRange(0, _sparks.length - (maxSparks - 24));
+    }
+
+    switch (style) {
+      case SnowBurstStyle.sparkle:
+        for (int i = 0; i < 16; i++) {
+          final angle = _rng.nextDouble() * pi * 2;
+          final speed = 0.08 + _rng.nextDouble() * 0.18;
+          _sparks.add(_SparkParticle(
+            x: origin.dx,
+            y: origin.dy,
+            vx: cos(angle) * speed,
+            vy: sin(angle) * speed - 0.05,
+            radius: 1.6 + _rng.nextDouble() * 2.2,
+            life: 1.0,
+            decay: 0.75 + _rng.nextDouble() * 0.55,
+            color: i % 3 != 0
+                ? const Color(0xFFFFD54F)
+                : const Color(0xFFB3E5FC),
+          ));
+        }
+        break;
+      case SnowBurstStyle.snowShake:
+        // Wide downward sprinkle along the top edge like fresh snow shaken loose.
+        for (int i = 0; i < 22; i++) {
+          final spreadX = (origin.dx + (_rng.nextDouble() - 0.5) * 0.68)
+              .clamp(0.06, 0.94);
+          final startY =
+              (origin.dy + (_rng.nextDouble() - 0.5) * 0.05).clamp(0.03, 0.25);
+          _sparks.add(_SparkParticle(
+            x: spreadX,
+            y: startY,
+            vx: (_rng.nextDouble() - 0.5) * 0.14,
+            vy: 0.05 + _rng.nextDouble() * 0.16,
+            radius: 1.5 + _rng.nextDouble() * 2.3,
+            life: 1.0,
+            decay: 0.65 + _rng.nextDouble() * 0.45,
+            color: i % 5 == 0
+                ? const Color(0xFFFFE082)
+                : (i.isEven
+                    ? const Color(0xFFFFFFFF)
+                    : const Color(0xFFB3E5FC)),
+          ));
+        }
+        break;
+      case SnowBurstStyle.firework:
+        // Festive gold & emerald firework pop with lively radial scatter.
+        const fireworkPalette = [
+          Color(0xFFFFD54F), // Warm Gold
+          Color(0xFF34D058), // Festive Emerald
+          Color(0xFFFFE082), // Champagne Gold
+          Color(0xFF23B26D), // Pine Emerald
+          Color(0xFFFFF8E1), // Starlight Ivory
+        ];
+        for (int i = 0; i < 22; i++) {
+          final angle =
+              (i / 22.0) * pi * 2 + (_rng.nextDouble() - 0.5) * 0.22;
+          final speed = 0.10 + _rng.nextDouble() * 0.22;
+          _sparks.add(_SparkParticle(
+            x: origin.dx,
+            y: origin.dy,
+            vx: cos(angle) * speed,
+            vy: sin(angle) * speed - 0.06,
+            radius: 1.8 + _rng.nextDouble() * 2.4,
+            life: 1.0,
+            decay: 0.62 + _rng.nextDouble() * 0.42,
+            color: fireworkPalette[i % fireworkPalette.length],
+          ));
+        }
+        break;
     }
   }
 
@@ -236,6 +404,16 @@ class NewYearSnowOverlayState extends State<NewYearSnowOverlay>
     // Clamp delta to prevent jumps after minor frame hiccups.
     final dt = (deltaDuration.inMicroseconds / 1000000.0).clamp(0.001, 0.08);
     _elapsedSeconds += dt;
+
+    if (_pendingFireworkBursts.isNotEmpty) {
+      for (int i = _pendingFireworkBursts.length - 1; i >= 0; i--) {
+        final burst = _pendingFireworkBursts[i];
+        if (_elapsedSeconds >= burst.triggerAtSeconds) {
+          _pendingFireworkBursts.removeAt(i);
+          _spawnBurst(origin: burst.origin, style: SnowBurstStyle.firework);
+        }
+      }
+    }
 
     for (int i = 0; i < _flakes.length; i++) {
       final f = _flakes[i];
@@ -276,6 +454,7 @@ class NewYearSnowOverlayState extends State<NewYearSnowOverlay>
   void dispose() {
     NewYearSnowBurstHub.removeListener(_handleBurst);
     WidgetsBinding.instance.removeObserver(this);
+    _pendingFireworkBursts.clear();
     _ticker.dispose();
     _frameNotifier.dispose();
     super.dispose();
@@ -361,6 +540,16 @@ class _Snowflake {
   });
 }
 
+class _ScheduledFireworkBurst {
+  final double triggerAtSeconds;
+  final Offset origin;
+
+  const _ScheduledFireworkBurst({
+    required this.triggerAtSeconds,
+    required this.origin,
+  });
+}
+
 class _SparkParticle {
   double x;
   double y;
@@ -369,7 +558,7 @@ class _SparkParticle {
   final double radius;
   double life;
   final double decay;
-  final bool isGold;
+  final Color color;
 
   _SparkParticle({
     required this.x,
@@ -379,7 +568,7 @@ class _SparkParticle {
     required this.radius,
     required this.life,
     required this.decay,
-    required this.isGold,
+    required this.color,
   });
 }
 
@@ -425,10 +614,7 @@ class _SnowfallPainter extends CustomPainter {
     for (int i = 0; i < sparks.length; i++) {
       final s = sparks[i];
       final alpha = s.life.clamp(0.0, 1.0);
-      final color = s.isGold
-          ? const Color(0xFFFFD54F).withValues(alpha: alpha * 0.9)
-          : const Color(0xFFB3E5FC).withValues(alpha: alpha * 0.85);
-      _dotPaint.color = color;
+      _dotPaint.color = s.color.withValues(alpha: alpha * 0.9);
       canvas.drawCircle(
         Offset(s.x * size.width, s.y * size.height),
         s.radius * (0.4 + 0.6 * alpha),

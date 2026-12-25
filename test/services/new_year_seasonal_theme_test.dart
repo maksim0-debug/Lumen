@@ -83,6 +83,62 @@ void main() {
       );
     });
 
+    test('identifies January 1 strictly as New Year Day', () {
+      expect(
+        SeasonalThemeSchedule.isNewYearDay(DateTime(2026, 12, 31, 23, 59)),
+        isFalse,
+      );
+      expect(
+        SeasonalThemeSchedule.isNewYearDay(DateTime(2027, 1, 1, 0, 0)),
+        isTrue,
+      );
+      expect(
+        SeasonalThemeSchedule.isNewYearDay(DateTime(2027, 1, 1, 23, 59)),
+        isTrue,
+      );
+      expect(
+        SeasonalThemeSchedule.isNewYearDay(DateTime(2027, 1, 2, 0, 0)),
+        isFalse,
+      );
+    });
+
+    test('splits wishes into Christmas (Dec 25-27) and New Year (Dec 28-Jan 2) pools',
+        () {
+      for (final day in [25, 26, 27]) {
+        final date = DateTime(2026, 12, day, 12, 0);
+        expect(SeasonalThemeSchedule.isChristmasWishPeriod(date), isTrue);
+        expect(
+          SeasonalThemeSchedule.wishesForDate(date),
+          same(SeasonalThemeSchedule.christmasWishes),
+        );
+        for (int offset = 0; offset < SeasonalThemeSchedule.christmasWishes.length; offset++) {
+          expect(
+            SeasonalThemeSchedule.christmasWishes,
+            contains(SeasonalThemeSchedule.dailyFestiveWish(date, offset: offset)),
+          );
+        }
+      }
+
+      for (final date in [
+        DateTime(2026, 12, 28, 0, 0),
+        DateTime(2026, 12, 31, 23, 59),
+        DateTime(2027, 1, 1, 0, 0),
+        DateTime(2027, 1, 2, 23, 59),
+      ]) {
+        expect(SeasonalThemeSchedule.isChristmasWishPeriod(date), isFalse);
+        expect(
+          SeasonalThemeSchedule.wishesForDate(date),
+          same(SeasonalThemeSchedule.newYearWishes),
+        );
+        for (int offset = 0; offset < SeasonalThemeSchedule.newYearWishes.length; offset++) {
+          expect(
+            SeasonalThemeSchedule.newYearWishes,
+            contains(SeasonalThemeSchedule.dailyFestiveWish(date, offset: offset)),
+          );
+        }
+      }
+    });
+
     test('cycles through deterministic festive wishes', () {
       final now = DateTime(2026, 12, 25);
       final w0 = SeasonalThemeSchedule.dailyFestiveWish(now, offset: 0);
@@ -277,6 +333,57 @@ void main() {
       await service.init();
       expect(service.mode, 'off');
       expect(service.isEnabled, isFalse);
+    });
+
+    test('triggers Jan 1 midnight firework once per season and persists flag',
+        () async {
+      DateTime fakeNow = DateTime(2026, 12, 31, 23, 59);
+      service.setNowProviderForTesting(() => fakeNow);
+      await service.init();
+
+      // Not Jan 1 yet
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+      expect(await service.consumeNewYearFirework(), isFalse);
+
+      // Midnight rollover 31.12 -> 01.01
+      fakeNow = DateTime(2027, 1, 1, 0, 0);
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+      expect(await service.consumeNewYearFirework(), isTrue);
+
+      // Same season: does not repeat immediately or after reload
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+      expect(await service.consumeNewYearFirework(), isFalse);
+
+      service.resetForTesting();
+      service.setNowProviderForTesting(() => DateTime(2027, 1, 1, 12, 0));
+      await service.init();
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+
+      // Next New Year season (2027-2028) triggers fresh!
+      service.resetForTesting();
+      service.setNowProviderForTesting(() => DateTime(2028, 1, 1, 0, 1));
+      await service.init();
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+      expect(await service.consumeNewYearFirework(), isTrue);
+    });
+
+    test('skips Jan 1 firework when animations or snowfall are disabled or theme dismissed',
+        () async {
+      service.setNowProviderForTesting(() => DateTime(2027, 1, 1, 9, 0));
+      await service.init();
+
+      await service.setAnimationsEnabled(false);
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+      await service.setAnimationsEnabled(true);
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+
+      await service.setSnowfallIntensity(SnowfallIntensity.off);
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+      await service.setSnowfallIntensity(SnowfallIntensity.gentle);
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+
+      await service.dismissNewYearEvent();
+      expect(service.shouldTriggerNewYearFirework, isFalse);
     });
 
     test('New Year stage has symmetric arrows and complete visual style',

@@ -10,21 +10,45 @@ class SeasonalThemeSchedule {
   static const int endMonth = DateTime.january;
   static const int endDay = 2;
 
-  /// Curated Ukrainian festive wishes tailored to Lumen's theme of light.
-  static const List<String> festiveWishes = [
-    'Нехай у новому році графіки будуть лише зеленими, а павербанки — тільки для подорожей!',
+  /// Curated Ukrainian Christmas wishes (Dec 25 – Dec 27): starlight, coziness,
+  /// warmth, and home light.
+  static const List<String> christmasWishes = [
     'Бажаємо 24/7 світла, затишку в оселі та найтепліших святкових вечорів.',
     'Нехай гірлянда на вікні світить від розетки, а серце зігріває радість поруч із близькими.',
     'Світлого Різдва та переможного Нового року! Нехай темрява завжди відступає перед світлом.',
+    'Навіть у найдовшу зимову ніч світло перемагає. Нехай воно завжди буде поруч із тобою!',
+    'Нехай різдвяна зірка освітить твій дім теплом, спокоєм і щирою радістю поруч із найріднішими.',
+    'Затишного Різдва! Нехай в оселі пахне хвоєю й кутею, а світло в домі й на душі не згасає ні на мить.',
+    'Нехай цього Різдва єдиними іскрами будуть вогники гірлянди, а в домі панують тепло, мир і світло.',
+  ];
+
+  /// Curated Ukrainian New Year wishes (Dec 28 – Jan 2): green schedules,
+  /// stable voltage, and a bright year ahead.
+  static const List<String> newYearWishes = [
+    'Нехай у новому році графіки будуть лише зеленими, а павербанки — тільки для подорожей!',
     'Нехай кожна година у твоєму графіку буде світлою, теплою й спокійною.',
     'Затишних свят! Нехай новий рік принесе стабільну напругу, мир і здійснення мрій.',
-    'Навіть у найдовшу зимову ніч світло перемагає. Нехай воно завжди буде поруч із тобою!',
+    'Бажаємо, щоб у новому році застосунок нагадував про себе лише добрими новинами й суцільно зеленим графіком!',
+    'Нехай у новому році 230 В тримаються як скеля, акумулятори відпочивають на поличці, а кожен вечір буде світлим!',
+    'Нехай із першою хвилиною нового року всі відключення залишаться в минулому, а попереду буде лише світло, тепло й перемога.',
+    'Бажаємо у новому році яскравих ідей, стабільної напруги та безперебійного щастя 24 години на добу!',
+  ];
+
+  /// Combined pool of all seasonal festive wishes.
+  static const List<String> festiveWishes = [
+    ...christmasWishes,
+    ...newYearWishes,
   ];
 
   /// Returns true when [now] falls within December 25 .. January 2 (inclusive).
   static bool isNewYearEventActive(DateTime now) {
     return (now.month == startMonth && now.day >= startDay) ||
         (now.month == endMonth && now.day <= endDay);
+  }
+
+  /// Returns true when [now] falls on January 1 (New Year's Day).
+  static bool isNewYearDay(DateTime now) {
+    return now.month == DateTime.january && now.day == 1;
   }
 
   /// Returns a stable season identifier (e.g. `"2026-2027"`) during the active
@@ -94,11 +118,24 @@ class SeasonalThemeSchedule {
     return 'Святкова зимова тема';
   }
 
-  /// Deterministically picks a daily wish for [now], optionally shifted by [offset].
+  /// Returns true during the Christmas wish window (December 25 – 27 inclusive).
+  static bool isChristmasWishPeriod(DateTime now) {
+    return now.month == DateTime.december && now.day >= 25 && now.day <= 27;
+  }
+
+  /// Returns the themed wish pool for [now]: Christmas wishes on Dec 25–27
+  /// and New Year wishes on Dec 28–Jan 2.
+  static List<String> wishesForDate(DateTime now) {
+    return isChristmasWishPeriod(now) ? christmasWishes : newYearWishes;
+  }
+
+  /// Deterministically picks a daily wish for [now] from the date-appropriate
+  /// pool, optionally shifted by [offset].
   static String dailyFestiveWish(DateTime now, {int offset = 0}) {
+    final pool = wishesForDate(now);
     final daySeed = now.year * 372 + now.month * 31 + now.day;
-    final index = (daySeed + offset) % festiveWishes.length;
-    return festiveWishes[index < 0 ? index + festiveWishes.length : index];
+    final index = (daySeed + offset) % pool.length;
+    return pool[index < 0 ? index + pool.length : index];
   }
 
   @visibleForTesting

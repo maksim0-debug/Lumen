@@ -3,12 +3,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:lumen/models/schedule_status.dart';
 import 'package:lumen/services/app_info_service.dart';
 import 'package:lumen/services/darkness_theme_service.dart';
 import 'package:lumen/services/power_monitor_service.dart';
 import 'package:lumen/ui/settings_page.dart';
+import 'package:lumen/ui/widgets/festive/festive_decorations.dart';
 import 'package:lumen/ui/widgets/festive/festive_garland_bar.dart';
 import 'package:lumen/ui/widgets/festive/new_year_snow_overlay.dart';
+import 'package:lumen/ui/widgets/home/countdown_card.dart';
 import 'package:lumen/ui/widgets/home/darkness_stage_banner.dart';
 
 void main() {
@@ -198,6 +201,164 @@ void main() {
       expect(homeDisposes, 0);
       expect(find.text('Child Route Open'), findsOneWidget);
     });
+
+    testWidgets(
+        'pull-to-refresh snowShake burst and Jan 1 4-burst firework cascade run strictly on Ticker',
+        (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: NewYearSnowOverlay(
+              animationsEnabled: true,
+              intensity: SnowfallIntensity.gentle,
+            ),
+          ),
+        ),
+      );
+
+      final state = tester.state<NewYearSnowOverlayState>(
+        find.byType(NewYearSnowOverlay),
+      );
+      expect(state.activeSparkCount, 0);
+
+      // Pull-to-refresh snow shake emits top flurry particles immediately
+      NewYearSnowBurstHub.triggerBurst(
+        normalizedOrigin: const Offset(0.5, 0.12),
+        style: SnowBurstStyle.snowShake,
+      );
+      expect(state.activeSparkCount, greaterThan(0));
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(tester.takeException(), isNull);
+
+      // Jan 1 firework cascade pops burst 1 immediately and schedules 3 more over ~1.75s
+      NewYearSnowBurstHub.triggerFireworkCascade();
+      expect(state.pendingFireworkBurstCount, 3);
+      expect(state.activeSparkCount, greaterThan(15));
+
+      // Duplicate call while cascade is in progress is ignored
+      NewYearSnowBurstHub.triggerFireworkCascade();
+      expect(state.pendingFireworkBurstCount, 3);
+
+      // Step through ~2 seconds of frames in 50ms increments so Ticker fires all 3 queued pops
+      for (int i = 0; i < 42; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(state.pendingFireworkBurstCount, 0);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+        'Jan 1 firework flag is NOT consumed while hidden in tray or under Reduce Motion, and fires once resumed',
+        (tester) async {
+      final service = DarknessThemeService();
+      service.setNowProviderForTesting(() => DateTime(2027, 1, 1, 0, 0));
+      await service.init();
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+
+      // No overlay mounted yet -> must NOT consume the season flag
+      expect(await NewYearSnowBurstHub.triggerFireworkIfDue(service), isFalse);
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: NewYearSnowOverlay(
+              animationsEnabled: true,
+              intensity: SnowfallIntensity.gentle,
+            ),
+          ),
+        ),
+      );
+
+      // App hidden in Windows tray / background -> must NOT burn the flag
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      expect(await NewYearSnowBurstHub.triggerFireworkIfDue(service), isFalse);
+      expect(service.shouldTriggerNewYearFirework, isTrue);
+
+      // User restores window -> cascade plays and consumes season flag once
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(await NewYearSnowBurstHub.triggerFireworkIfDue(service), isTrue);
+      expect(service.shouldTriggerNewYearFirework, isFalse);
+
+      final state = tester.state<NewYearSnowOverlayState>(
+        find.byType(NewYearSnowOverlay),
+      );
+      expect(state.pendingFireworkBurstCount, 3);
+      expect(state.activeSparkCount, greaterThan(0));
+    });
+  });
+
+  group('Festive frost corners & starry AppBar background', () {
+    testWidgets('CountdownCard shows frost corners only during New Year theme',
+        (tester) async {
+      final schedule = FullSchedule(
+        today: DailySchedule(
+          List.generate(24, (h) => h.isEven ? LightStatus.on : LightStatus.off),
+        ),
+        tomorrow: DailySchedule(List.filled(24, LightStatus.on)),
+        lastUpdatedSource: '25.12.2026 09:00',
+      );
+
+      final service = DarknessThemeService();
+      service.setNowProviderForTesting(() => DateTime(2026, 12, 25, 10, 0));
+      await service.init();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: service.getThemeForStage(DarknessStage.newYear),
+          home: Scaffold(
+            body: CountdownCard(fullSchedule: schedule),
+          ),
+        ),
+      );
+      expect(find.byKey(const ValueKey('countdown_frost_corners')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Disable New Year theme -> frost corners disappear
+      await service.dismissNewYearEvent();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CountdownCard(fullSchedule: schedule),
+          ),
+        ),
+      );
+      expect(find.byKey(const ValueKey('countdown_frost_corners')), findsNothing);
+    });
+
+    testWidgets('FestiveAppBarStarryBackground renders cleanly across phone and desktop sizes',
+        (tester) async {
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      for (final size in [
+        const Size(320, 640),
+        const Size(375, 812),
+        const Size(1280, 720),
+      ]) {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              appBar: AppBar(
+                title: const Text('Черга 2.1'),
+                flexibleSpace: const FestiveAppBarStarryBackground(),
+              ),
+              body: const SizedBox.shrink(),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byKey(const ValueKey('festive_appbar_starry_bg')), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'No overflow on $size');
+      }
+    });
   });
 
   group('FestiveGarlandBar & DarknessStageBanner interaction', () {
@@ -317,8 +478,16 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('new_year_stage_banner')));
       await tester.pumpAndSettle();
 
-      // Sheet opens with festive wish and controls
+      // Sheet opens with festive wish, frost corners, and controls
       expect(find.text('Святкове побажання світла'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('new_year_sheet_frost_corners')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('new_year_wish_frost_corners')),
+        findsOneWidget,
+      );
       final initialWish = tester
           .widget<Text>(find.byKey(const ValueKey('festive_wish_text')))
           .data;

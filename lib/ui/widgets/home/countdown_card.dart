@@ -6,6 +6,7 @@ import '../../../models/schedule_status.dart';
 import '../../../services/countdown_service.dart';
 import '../../../services/darkness_theme_service.dart';
 import '../../../theme/darkness_stage_style.dart';
+import '../festive/festive_decorations.dart';
 
 class CountdownCard extends StatefulWidget {
   final FullSchedule? fullSchedule;
@@ -93,24 +94,43 @@ class _CountdownCardState extends State<CountdownCard> {
         ? baseTextStyle.merge(style.extraStyle)
         : baseTextStyle;
 
+    final isNewYear = stage == DarknessStage.newYear;
+    final cardContent = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.timer_outlined, color: style.iconColor, size: 24),
+          const SizedBox(width: 8),
+          Text(msg, style: finalTextStyle),
+        ],
+      ),
+    );
+
     return Center(
       child: Container(
         margin: const EdgeInsets.symmetric(vertical: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        clipBehavior: isNewYear ? Clip.antiAlias : Clip.none,
         decoration: BoxDecoration(
           color: style.containerColor,
           borderRadius: BorderRadius.circular(style.borderRadius),
           border: style.border,
           boxShadow: style.shadows,
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.timer_outlined, color: style.iconColor, size: 24),
-            const SizedBox(width: 8),
-            Text(msg, style: finalTextStyle),
-          ],
-        ),
+        child: isNewYear
+            ? Stack(
+                children: [
+                  const Positioned.fill(
+                    child: FestiveFrostCornersOverlay(
+                      key: ValueKey('countdown_frost_corners'),
+                      layout: FrostCornerLayout.diagonal,
+                      cornerExtent: 24.0,
+                    ),
+                  ),
+                  cardContent,
+                ],
+              )
+            : cardContent,
       ),
     );
   }

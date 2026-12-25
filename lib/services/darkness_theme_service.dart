@@ -53,6 +53,8 @@ class DarknessThemeService {
       'new_year_snowfall_intensity';
   static const String _prefKeyGarlandMode = 'new_year_garland_mode';
   static const String _prefKeyHideNewYearBanner = 'hide_new_year_banner';
+  static const String _prefKeyNewYearFireworkSeason =
+      'new_year_firework_shown_season';
 
   /// Режими роботи (збережене користувачем налаштування):
   /// "off" - вимкнено (стандартна тема)
@@ -63,6 +65,7 @@ class DarknessThemeService {
   bool _initialized = false;
   bool _animationsEnabled = true;
   String? _dismissedNewYearSeason;
+  String? _fireworkShownSeason;
   bool _lastSeasonalAutoActive = false;
   SnowfallIntensity _snowfallIntensity = SnowfallIntensity.gentle;
   FestiveGarlandMode _garlandMode = FestiveGarlandMode.wave;
@@ -86,6 +89,7 @@ class DarknessThemeService {
     _initialized = false;
     _animationsEnabled = true;
     _dismissedNewYearSeason = null;
+    _fireworkShownSeason = null;
     _lastSeasonalAutoActive = false;
     _snowfallIntensity = SnowfallIntensity.gentle;
     _garlandMode = FestiveGarlandMode.wave;
@@ -148,6 +152,21 @@ class DarknessThemeService {
   bool get isNewYearThemeActive =>
       isEnabled && currentStage == DarknessStage.newYear;
 
+  /// True on January 1 when the New Year theme & snow animations are active
+  /// and the celebratory midnight firework cascade has not been shown yet for
+  /// this holiday season.
+  bool get shouldTriggerNewYearFirework {
+    if (!_initialized) return false;
+    if (!isNewYearThemeActive) return false;
+    if (!_animationsEnabled || _snowfallIntensity == SnowfallIntensity.off) {
+      return false;
+    }
+    if (!SeasonalThemeSchedule.isNewYearDay(_nowProvider())) return false;
+    final seasonId = activeNewYearSeasonId;
+    if (seasonId == null) return false;
+    return _fireworkShownSeason != seasonId;
+  }
+
   bool get isEnabled => mode != 'off';
   bool get isAuto => mode == 'auto';
 
@@ -209,6 +228,7 @@ class DarknessThemeService {
         prefs.getString(_prefKeyGarlandMode),
       );
       _hideNewYearBanner = prefs.getBool(_prefKeyHideNewYearBanner) ?? false;
+      _fireworkShownSeason = prefs.getString(_prefKeyNewYearFireworkSeason);
     } catch (e) {
       AppLogger.e('Error loading prefs', tag: 'DarknessTheme', error: e);
     }
@@ -411,6 +431,26 @@ class DarknessThemeService {
           tag: 'DarknessTheme', error: e);
     }
     _notifyStageChanged(currentStage);
+  }
+
+  /// Marks the January 1 midnight mini-firework as shown for the current
+  /// season so it triggers at most once per year. Returns `true` if the
+  /// firework should play right now.
+  Future<bool> consumeNewYearFirework() async {
+    if (!shouldTriggerNewYearFirework) return false;
+    final seasonId = activeNewYearSeasonId;
+    if (seasonId == null) return false;
+
+    // Mark synchronously before awaiting storage to prevent concurrent double triggers.
+    _fireworkShownSeason = seasonId;
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setString(_prefKeyNewYearFireworkSeason, seasonId);
+    } catch (e) {
+      AppLogger.e('Error saving newYearFireworkSeason pref',
+          tag: 'DarknessTheme', error: e);
+    }
+    return true;
   }
 
   /// Встановити чи дозволені анімації

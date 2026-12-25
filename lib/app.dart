@@ -43,7 +43,18 @@ class _LumenAppState extends State<LumenApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _darknessThemeService.checkSeasonalEvent();
+      _scheduleNewYearFireworkIfDue();
     }
+  }
+
+  void _scheduleNewYearFireworkIfDue() {
+    if (!_darknessThemeService.shouldTriggerNewYearFirework) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        NewYearSnowBurstHub.triggerFireworkIfDue(_darknessThemeService),
+      );
+    });
   }
 
   void _handleDarknessStageChanged(DarknessStage stage) {
@@ -63,6 +74,7 @@ class _LumenAppState extends State<LumenApp> with WidgetsBindingObserver {
         _autoDarknessTheme = _darknessThemeService.isEnabled;
         _currentDarknessStage = _darknessThemeService.currentStage;
       });
+      _scheduleNewYearFireworkIfDue();
     }
   }
 

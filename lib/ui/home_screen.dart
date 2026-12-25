@@ -40,7 +40,9 @@ import 'shortcuts/keyboard_shortcut_wrapper.dart';
 import 'shortcuts/shortcut_registry.dart';
 import 'state/home_notifier.dart';
 import 'state/schedule_version_preferences.dart';
+import 'widgets/festive/festive_decorations.dart';
 import 'widgets/festive/festive_garland_bar.dart';
+import 'widgets/festive/new_year_snow_overlay.dart';
 import 'widgets/home/countdown_card.dart';
 import 'widgets/home/manual_refresh_indicator.dart';
 import 'widgets/home/darkness_stage_banner.dart';
@@ -124,7 +126,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   void _onMinute(DateTime current) {
     if (!mounted) return;
-    DarknessThemeService().checkSeasonalEvent();
+    final darknessTheme = DarknessThemeService();
+    darknessTheme.checkSeasonalEvent();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (darknessTheme.shouldTriggerNewYearFirework &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(NewYearSnowBurstHub.triggerFireworkIfDue(darknessTheme));
+      });
+    }
     final notifier = ref.read(homeNotifierProvider.notifier);
     unawaited(notifier.handleDayRolloverIfNeeded());
     if (!DesktopSyncService().isInitialized &&
@@ -1084,6 +1095,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           appBar: AppBar(
             title: _buildAppBarTitle(context, state, notifier, isDark),
             centerTitle: true,
+            flexibleSpace: DarknessThemeService().isNewYearThemeActive
+                ? const FestiveAppBarStarryBackground()
+                : null,
             actions: [
               IconButton(
                 icon: Icon(Icons.refresh,
@@ -1347,6 +1361,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                       operation:
                           state.isRefreshing ? notifier.refreshOperation : null,
                       onRefresh: () async {
+                        if (DarknessThemeService().isNewYearThemeActive) {
+                          NewYearSnowBurstHub.triggerBurst(
+                            normalizedOrigin: const Offset(0.5, 0.12),
+                            style: SnowBurstStyle.snowShake,
+                          );
+                        }
                         await notifier.refresh(silent: true);
                       },
                       child: state.isLoading && !state.isRefreshing
