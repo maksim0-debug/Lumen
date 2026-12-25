@@ -163,6 +163,14 @@ class RealModeGridCell extends StatelessWidget {
           // Let's keep global effects minimal on Future to not conflict.
 
           // "Now" vertical line
+          if (stage == DarknessStage.newYear)
+            const Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: SnowCapPainter(warmGlow: true),
+                ),
+              ),
+            ),
           if (showNowLine)
             Positioned(
               left: nowFraction * totalWidth - 1,
@@ -172,7 +180,8 @@ class RealModeGridCell extends StatelessWidget {
                 width: stage == DarknessStage.stalker ? 1.5 : 2,
                 decoration: BoxDecoration(
                   color: nowLineColor,
-                  boxShadow: stage == DarknessStage.cyberpunk
+                  boxShadow: (stage == DarknessStage.cyberpunk ||
+                          stage == DarknessStage.newYear)
                       ? [
                           BoxShadow(
                             color: nowLineColor.withValues(alpha: 0.6),

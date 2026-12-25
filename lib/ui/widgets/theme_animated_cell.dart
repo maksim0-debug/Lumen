@@ -59,7 +59,7 @@ class _ThemeAnimatedCellState extends State<ThemeAnimatedCell>
   void didUpdateWidget(covariant ThemeAnimatedCell old) {
     super.didUpdateWidget(old);
     final isEnabled = DarknessThemeService().areAnimationsEnabled;
-    
+
     if (old.stage != widget.stage || _animationsWasEnabled != isEnabled) {
       _disposeAnimations();
       _animationsWasEnabled = isEnabled;
@@ -92,6 +92,10 @@ class _ThemeAnimatedCellState extends State<ThemeAnimatedCell>
         break;
       case DarknessStage.stalker:
         _initNoise();
+        break;
+      case DarknessStage.newYear:
+        // Intentionally static per-cell: avoids 24 simultaneous BoxShadow blur
+        // animations while global snowfall and garland provide festive motion.
         break;
       default:
         break;
@@ -255,6 +259,8 @@ class _ThemeAnimatedCellState extends State<ThemeAnimatedCell>
         return _buildCyberpunk();
       case DarknessStage.stalker:
         return _buildStalker();
+      case DarknessStage.newYear:
+        return widget.child;
     }
   }
 

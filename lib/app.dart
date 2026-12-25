@@ -8,6 +8,7 @@ import 'services/darkness_theme_service.dart';
 import 'services/preferences_helper.dart';
 import 'theme/app_theme.dart';
 import 'ui/home_screen.dart';
+import 'ui/widgets/festive/new_year_snow_overlay.dart';
 
 class LumenApp extends StatefulWidget {
   const LumenApp({super.key});
@@ -16,7 +17,7 @@ class LumenApp extends StatefulWidget {
   State<LumenApp> createState() => _LumenAppState();
 }
 
-class _LumenAppState extends State<LumenApp> {
+class _LumenAppState extends State<LumenApp> with WidgetsBindingObserver {
   bool _isDarkMode = true;
   bool _autoDarknessTheme = false;
   double _uiScale = 1.0;
@@ -26,24 +27,36 @@ class _LumenAppState extends State<LumenApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadTheme();
     _initDarknessTheme();
   }
 
   @override
   void dispose() {
-    _darknessThemeService.onStageChanged = null;
+    WidgetsBinding.instance.removeObserver(this);
+    _darknessThemeService.removeStageListener(_handleDarknessStageChanged);
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _darknessThemeService.checkSeasonalEvent();
+    }
+  }
+
+  void _handleDarknessStageChanged(DarknessStage stage) {
+    if (mounted) {
+      setState(() {
+        _autoDarknessTheme = _darknessThemeService.isEnabled;
+        _currentDarknessStage = _darknessThemeService.currentStage;
+      });
+    }
+  }
+
   Future<void> _initDarknessTheme() async {
-    _darknessThemeService.onStageChanged = (stage) {
-      if (mounted) {
-        setState(() {
-          _currentDarknessStage = stage;
-        });
-      }
-    };
+    _darknessThemeService.addStageListener(_handleDarknessStageChanged);
     await _darknessThemeService.init();
     if (mounted) {
       setState(() {
@@ -117,11 +130,27 @@ class _LumenAppState extends State<LumenApp> {
           Locale('uk', 'UA'),
         ],
         builder: (context, child) {
+          final showSnow = _autoDarknessTheme &&
+              _currentDarknessStage == DarknessStage.newYear &&
+              _darknessThemeService.areAnimationsEnabled &&
+              _darknessThemeService.snowfallIntensity != SnowfallIntensity.off;
           return MediaQuery(
             data: MediaQuery.of(context).copyWith(
               textScaler: TextScaler.linear(_uiScale),
             ),
-            child: child!,
+            child: Stack(
+              children: [
+                child!,
+                if (showSnow)
+                  Positioned.fill(
+                    child: NewYearSnowOverlay(
+                      animationsEnabled:
+                          _darknessThemeService.areAnimationsEnabled,
+                      intensity: _darknessThemeService.snowfallIntensity,
+                    ),
+                  ),
+              ],
+            ),
           );
         },
         home: HomeScreen(

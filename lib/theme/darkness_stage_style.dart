@@ -87,6 +87,8 @@ abstract class DarknessStageStyle {
         return const _CyberpunkStyle();
       case DarknessStage.stalker:
         return const _StalkerStyle();
+      case DarknessStage.newYear:
+        return const _NewYearStyle();
       default:
         return const _DefaultStageStyle();
     }
@@ -949,4 +951,253 @@ class ScanlinePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant ScanlinePainter old) => old.color != color;
+}
+
+// -------------------------------------------------------------
+// NEW YEAR / CHRISTMAS THEME STYLE
+// -------------------------------------------------------------
+class _NewYearStyle implements DarknessStageStyle {
+  const _NewYearStyle();
+
+  @override
+  Color get onColor => const Color(0xFF1E824C);
+
+  @override
+  Color get offColor => const Color(0xFF9B1C31);
+
+  @override
+  Color get nowLineColor => const Color(0xFFFFE082);
+
+  @override
+  double get borderRadius => 12.0;
+
+  @override
+  TextStyle get cellTextStyle => const TextStyle(
+        fontWeight: FontWeight.w700,
+        fontSize: 13,
+        color: Color(0xFFFFFDF7),
+        letterSpacing: 0.2,
+        shadows: [
+          Shadow(blurRadius: 3, color: Color(0xAA08111B)),
+        ],
+      );
+
+  @override
+  BoxDecoration colorBoxDecoration(bool isOn, Color fallbackColor) {
+    final borderColor = isOn
+        ? const Color(0xFFF5C451).withValues(alpha: 0.55)
+        : const Color(0xFF80D8FF).withValues(alpha: 0.35);
+    return BoxDecoration(
+      borderRadius: BorderRadius.circular(borderRadius),
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: isOn
+            ? const [Color(0xFF23965A), Color(0xFF145E38)]
+            : const [Color(0xFFB3243C), Color(0xFF751224)],
+      ),
+      border: Border.all(color: borderColor, width: 1),
+      boxShadow: [
+        BoxShadow(
+          color: (isOn ? const Color(0xFFF5C451) : const Color(0xFFE53935))
+              .withValues(alpha: 0.16),
+          blurRadius: 6,
+          offset: const Offset(0, 2),
+        ),
+      ],
+    );
+  }
+
+  @override
+  BoxDecoration gradientBoxDecoration(
+      bool isSemiOn, List<Color> colors, Color onColor) {
+    return BoxDecoration(
+      borderRadius: BorderRadius.circular(borderRadius),
+      gradient: LinearGradient(colors: colors, stops: const [0.5, 0.5]),
+      border: Border.all(
+        color: const Color(0xFFF5C451).withValues(alpha: 0.45),
+        width: 1,
+      ),
+      boxShadow: [
+        BoxShadow(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.14),
+          blurRadius: 5,
+          offset: const Offset(0, 2),
+        ),
+      ],
+    );
+  }
+
+  @override
+  BoxDecoration maybeBoxDecoration() {
+    return BoxDecoration(
+      borderRadius: BorderRadius.circular(borderRadius),
+      color: const Color(0xFF1A3042),
+      border: Border.all(
+        color: const Color(0xFF80D8FF).withValues(alpha: 0.3),
+        width: 1,
+      ),
+    );
+  }
+
+  @override
+  BoxDecoration emptyBoxDecoration() {
+    return BoxDecoration(
+      borderRadius: BorderRadius.circular(borderRadius),
+      color: const Color(0xFF0E1D2A),
+      border: Border.all(
+        color: const Color(0xFFF5C451).withValues(alpha: 0.26),
+        width: 1,
+      ),
+    );
+  }
+
+  @override
+  CurrentHourWrapStyle currentHourStyle() {
+    return CurrentHourWrapStyle(
+      borderColor: const Color(0xFFFFD54F),
+      borderWidth: 2.2,
+      radius: borderRadius,
+      dotIcon: Icons.auto_awesome,
+      dotColor: const Color(0xFFFFE082),
+      dotSize: 12,
+      shadows: [
+        BoxShadow(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.42),
+          blurRadius: 10,
+          spreadRadius: 1,
+        ),
+      ],
+    );
+  }
+
+  @override
+  CountdownCardStyle countdownStyle(bool isDark) {
+    return CountdownCardStyle(
+      containerColor: const Color(0xFF112333),
+      textColor: const Color(0xFFFFF8E1),
+      iconColor: const Color(0xFFF5C451),
+      borderRadius: 14,
+      border: Border.all(
+        color: const Color(0xFFF5C451).withValues(alpha: 0.48),
+        width: 1.2,
+      ),
+      shadows: [
+        BoxShadow(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.18),
+          blurRadius: 12,
+          spreadRadius: 0.5,
+        ),
+      ],
+    );
+  }
+
+  @override
+  SegmentDecorationResult segmentDecoration({
+    required bool isFuture,
+    required bool isSegmentOn,
+    required Color themeColor,
+    required int seed,
+  }) {
+    if (isFuture) {
+      return SegmentDecorationResult(
+        decoration: BoxDecoration(
+          color: themeColor.withValues(alpha: 0.42),
+          border: Border.all(
+            color: const Color(0xFFB3E5FC).withValues(alpha: 0.28),
+            width: 0.6,
+          ),
+        ),
+        overlay: ClipRect(
+          child: CustomPaint(
+            painter: FrostCrystalPainter(
+              color: const Color(0xFFE1F5FE).withValues(alpha: 0.22),
+            ),
+          ),
+        ),
+      );
+    }
+    if (!isSegmentOn && themeColor != offColor) {
+      // Preserve neutral grey colors for maybe/unknown historical segments.
+      return SegmentDecorationResult(
+        decoration: BoxDecoration(color: themeColor),
+      );
+    }
+    return SegmentDecorationResult(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: isSegmentOn
+              ? const [Color(0xFF23965A), Color(0xFF145E38)]
+              : const [Color(0xFFB3243C), Color(0xFF751224)],
+        ),
+      ),
+    );
+  }
+}
+
+/// Draws delicate winter frost facets for future forecast segments.
+class FrostCrystalPainter extends CustomPainter {
+  final Color color;
+  const FrostCrystalPainter({required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 0.9
+      ..style = PaintingStyle.stroke;
+
+    const spacing = 10.0;
+    for (double x = -size.height; x < size.width + size.height; x += spacing) {
+      canvas.drawLine(
+        Offset(x, 0),
+        Offset(x + size.height * 0.6, size.height),
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant FrostCrystalPainter old) => old.color != color;
+}
+
+/// Paints a soft snow-drift cap along the top edge of a schedule cell.
+class SnowCapPainter extends CustomPainter {
+  final bool warmGlow;
+  const SnowCapPainter({this.warmGlow = true});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(size.width, 0)
+      ..lineTo(size.width, 3.2)
+      ..quadraticBezierTo(size.width * 0.78, 5.2, size.width * 0.56, 3.0)
+      ..quadraticBezierTo(size.width * 0.34, 1.4, size.width * 0.16, 4.4)
+      ..quadraticBezierTo(size.width * 0.06, 5.4, 0, 3.2)
+      ..close();
+
+    final snowPaint = Paint()
+      ..color = const Color(0xFFFFFFFF).withValues(alpha: warmGlow ? 0.34 : 0.24)
+      ..style = PaintingStyle.fill;
+    canvas.drawPath(path, snowPaint);
+
+    if (warmGlow) {
+      final shimmerPaint = Paint()
+        ..color = const Color(0xFFFFE082).withValues(alpha: 0.3)
+        ..strokeWidth = 1.0
+        ..style = PaintingStyle.stroke;
+      canvas.drawLine(
+        const Offset(4, 1),
+        Offset(size.width - 4, 1),
+        shimmerPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant SnowCapPainter old) => old.warmGlow != warmGlow;
 }

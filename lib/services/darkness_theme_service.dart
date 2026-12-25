@@ -3,19 +3,39 @@ import 'package:flutter/material.dart';
 import 'app_logger.dart';
 import 'power_monitor_service.dart';
 import 'preferences_helper.dart';
+import 'schedule_clock.dart';
+import 'seasonal_theme_schedule.dart';
 
 /// "4 стадії тьми" — автоматична зміна теми інтерфейсу
-/// залежно від реального часу без світла за сьогодні.
+/// залежно від реального часу без світла за сьогодні,
+/// а також святкова сезонна тема «Новий рік» (25 груд. – 2 січ.).
 ///
 /// 🌿 Solarpunk   — < 4 год без світла
 /// ⚙️ Dieselpunk  — 4–8 год без світла
 /// 🌃 Cyberpunk   — 8–12 год без світла
 /// ☢️ Stalker     — > 12 год без світла
+/// 🎄 New Year    — Святкова сезонна подія (25 груд. – 2 січ.)
 enum DarknessStage {
   solarpunk, // < 4h   – "Все добре. Життя прекрасне."
   dieselpunk, // 4-8h   – "Будь готовий, можливі перебої."
   cyberpunk, // 8-12h  – "Місто занурюється у темряву."
   stalker, // > 12h  – "Економ заряд. Виживай."
+  newYear, // Seasonal Christmas & New Year event (Dec 25 – Jan 2)
+}
+
+/// Snowfall particle density for the Christmas / New Year theme.
+enum SnowfallIntensity {
+  off,
+  gentle,
+  snowfall,
+}
+
+/// Lighting animation preset for the festive home garland.
+enum FestiveGarlandMode {
+  wave,
+  twinkle,
+  frost,
+  steady,
 }
 
 class DarknessThemeService {
@@ -27,17 +47,52 @@ class DarknessThemeService {
   static const String _prefKeyLegacy = 'auto_darkness_theme_enabled';
   static const String _prefKeyMode = 'darkness_theme_mode';
   static const String _prefKeyAnimations = 'animations_enabled';
+  static const String _prefKeyDismissedNewYearSeason =
+      'seasonal_new_year_dismissed_season';
+  static const String _prefKeySnowfallIntensity =
+      'new_year_snowfall_intensity';
+  static const String _prefKeyGarlandMode = 'new_year_garland_mode';
+  static const String _prefKeyHideNewYearBanner = 'hide_new_year_banner';
 
-  /// Режими роботи:
+  /// Режими роботи (збережене користувачем налаштування):
   /// "off" - вимкнено (стандартна тема)
   /// "auto" - автоматично від часу без світла
-  /// "solarpunk", "dieselpunk", "cyberpunk", "stalker" - ручний вибір
+  /// "solarpunk", "dieselpunk", "cyberpunk", "stalker", "newYear" - ручний вибір
   String _mode = 'off';
 
+  bool _initialized = false;
   bool _animationsEnabled = true;
+  String? _dismissedNewYearSeason;
+  bool _lastSeasonalAutoActive = false;
+  SnowfallIntensity _snowfallIntensity = SnowfallIntensity.gentle;
+  FestiveGarlandMode _garlandMode = FestiveGarlandMode.wave;
+  bool _hideNewYearBanner = false;
+  DateTime Function() _nowProvider = ScheduleClock.now;
 
   DarknessStage _currentStage = DarknessStage.solarpunk;
   Timer? _refreshTimer;
+
+  DateTime get now => _nowProvider();
+
+  @visibleForTesting
+  void setNowProviderForTesting(DateTime Function()? provider) {
+    _nowProvider = provider ?? ScheduleClock.now;
+  }
+
+  @visibleForTesting
+  void resetForTesting() {
+    _stopPeriodicRefresh();
+    _mode = 'off';
+    _initialized = false;
+    _animationsEnabled = true;
+    _dismissedNewYearSeason = null;
+    _lastSeasonalAutoActive = false;
+    _snowfallIntensity = SnowfallIntensity.gentle;
+    _garlandMode = FestiveGarlandMode.wave;
+    _hideNewYearBanner = false;
+    _currentStage = DarknessStage.solarpunk;
+    _nowProvider = ScheduleClock.now;
+  }
 
   final List<void Function(DarknessStage stage)> _stageListeners = [];
 
@@ -74,16 +129,46 @@ class DarknessThemeService {
     }
   }
 
-  bool get isEnabled => _mode != 'off';
-  bool get isAuto => _mode == 'auto';
-  String get mode => _mode;
+  bool get isInNewYearSeason =>
+      SeasonalThemeSchedule.isNewYearEventActive(_nowProvider());
+
+  String? get activeNewYearSeasonId =>
+      SeasonalThemeSchedule.activeNewYearSeasonId(_nowProvider());
+
+  /// True when the seasonal Christmas/New Year event is automatically active
+  /// (Dec 25 – Jan 2) and the user has not dismissed it for this season.
+  bool get isNewYearAutoActive {
+    if (!_initialized) return false;
+    final seasonId = activeNewYearSeasonId;
+    if (seasonId == null) return false;
+    return _dismissedNewYearSeason != seasonId;
+  }
+
+  /// True when the New Year theme is currently displayed (auto-event or manual).
+  bool get isNewYearThemeActive =>
+      isEnabled && currentStage == DarknessStage.newYear;
+
+  bool get isEnabled => mode != 'off';
+  bool get isAuto => mode == 'auto';
+
+  /// Effective active mode. During Dec 25 – Jan 2 (unless dismissed), returns
+  /// `'newYear'` while preserving the user's underlying [_mode] for Jan 3.
+  String get mode => isNewYearAutoActive ? 'newYear' : _mode;
+
+  /// User's saved non-seasonal preference.
+  String get savedBaseMode => _mode;
+
   bool get areAnimationsEnabled => _animationsEnabled;
+  SnowfallIntensity get snowfallIntensity => _snowfallIntensity;
+  FestiveGarlandMode get garlandMode => _garlandMode;
+  bool get hideNewYearBanner => _hideNewYearBanner;
 
   DarknessStage get currentStage {
-    if (_mode == 'auto') return _currentStage;
+    final effectiveMode = mode;
+    if (effectiveMode == 'auto') return _currentStage;
 
-    // Якщо вибрано ручний режим, повертаємо відповідну стадію
-    switch (_mode) {
+    // Якщо вибрано ручний або сезонний режим, повертаємо відповідну стадію
+    switch (effectiveMode) {
       case 'solarpunk':
         return DarknessStage.solarpunk;
       case 'dieselpunk':
@@ -92,6 +177,8 @@ class DarknessThemeService {
         return DarknessStage.cyberpunk;
       case 'stalker':
         return DarknessStage.stalker;
+      case 'newYear':
+        return DarknessStage.newYear;
     }
 
     return _currentStage; // Fallback
@@ -114,23 +201,111 @@ class DarknessThemeService {
       }
 
       _animationsEnabled = prefs.getBool(_prefKeyAnimations) ?? true;
+      _dismissedNewYearSeason = prefs.getString(_prefKeyDismissedNewYearSeason);
+      _snowfallIntensity = _parseSnowfallIntensity(
+        prefs.getString(_prefKeySnowfallIntensity),
+      );
+      _garlandMode = _parseGarlandMode(
+        prefs.getString(_prefKeyGarlandMode),
+      );
+      _hideNewYearBanner = prefs.getBool(_prefKeyHideNewYearBanner) ?? false;
     } catch (e) {
       AppLogger.e('Error loading prefs', tag: 'DarknessTheme', error: e);
     }
 
-    if (_mode == 'auto') {
+    _initialized = true;
+    _lastSeasonalAutoActive = isNewYearAutoActive;
+
+    // If a persisted 'newYear' mode somehow survived outside the holiday window
+    // (e.g., selected right at the Jan 2 -> Jan 3 midnight boundary), reset it.
+    if (!isInNewYearSeason && _mode == 'newYear') {
+      _mode = 'off';
+      try {
+        final prefs = await PreferencesHelper.getSafeInstance();
+        await prefs.setString(_prefKeyMode, _mode);
+      } catch (e) {
+        AppLogger.e('Error clearing stale seasonal mode',
+            tag: 'DarknessTheme', error: e);
+      }
+    }
+
+    if (isNewYearAutoActive) {
+      _stopPeriodicRefresh();
+      _currentStage = DarknessStage.newYear;
+    } else if (_mode == 'auto') {
       await refresh();
       _startPeriodicRefresh();
     } else {
-      // Для ручного режиму теж оновимо _currentStage щоб UI (Settings) показував правильний опис
-      // хоча getter currentStage і так поверне правильне, але про всяк випадок
       _updateManualStage();
     }
   }
 
-  void _updateManualStage() {
-    if (_mode == 'off' || _mode == 'auto') return;
+  SnowfallIntensity _parseSnowfallIntensity(String? raw) {
+    for (final value in SnowfallIntensity.values) {
+      if (value.name == raw) return value;
+    }
+    return SnowfallIntensity.gentle;
+  }
 
+  FestiveGarlandMode _parseGarlandMode(String? raw) {
+    for (final value in FestiveGarlandMode.values) {
+      if (value.name == raw) return value;
+    }
+    return FestiveGarlandMode.wave;
+  }
+
+  void _updateManualStage() {
+    final effectiveMode = mode;
+    if (effectiveMode == 'off' || effectiveMode == 'auto') return;
+
+    switch (effectiveMode) {
+      case 'solarpunk':
+        _currentStage = DarknessStage.solarpunk;
+        break;
+      case 'dieselpunk':
+        _currentStage = DarknessStage.dieselpunk;
+        break;
+      case 'cyberpunk':
+        _currentStage = DarknessStage.cyberpunk;
+        break;
+      case 'stalker':
+        _currentStage = DarknessStage.stalker;
+        break;
+      case 'newYear':
+        _currentStage = DarknessStage.newYear;
+        break;
+    }
+    // Сповістити про зміну, щоб UI оновився
+    _notifyStageChanged(_currentStage);
+  }
+
+  /// Checks whether the calendar date crossed into or out of the Dec 25 – Jan 2
+  /// seasonal event window (e.g. midnight rollover or app resume) and updates
+  /// listeners with zero background overhead.
+  bool checkSeasonalEvent() {
+    if (!_initialized) return false;
+    final nowActive = isNewYearAutoActive;
+    if (nowActive == _lastSeasonalAutoActive) return false;
+
+    _lastSeasonalAutoActive = nowActive;
+    if (nowActive) {
+      _stopPeriodicRefresh();
+      _currentStage = DarknessStage.newYear;
+    } else if (_mode == 'auto') {
+      // Reset immediately out of newYear so listeners never stay stuck on the
+      // seasonal theme while the async power-outage calculation runs.
+      _currentStage = DarknessStage.solarpunk;
+      unawaited(refresh());
+      _startPeriodicRefresh();
+    } else {
+      _stopPeriodicRefresh();
+      _syncStageFromSavedMode();
+    }
+    _notifyStageChanged(currentStage);
+    return true;
+  }
+
+  void _syncStageFromSavedMode() {
     switch (_mode) {
       case 'solarpunk':
         _currentStage = DarknessStage.solarpunk;
@@ -144,9 +319,98 @@ class DarknessThemeService {
       case 'stalker':
         _currentStage = DarknessStage.stalker;
         break;
+      case 'newYear':
+        _currentStage = DarknessStage.newYear;
+        break;
+      default:
+        _currentStage = DarknessStage.solarpunk;
+        break;
     }
-    // Сповістити про зміну, щоб UI оновився
-    _notifyStageChanged(_currentStage);
+  }
+
+  /// Dismisses the seasonal New Year event for the current holiday season and
+  /// restores the user's previous base theme.
+  Future<void> dismissNewYearEvent() async {
+    final seasonId = activeNewYearSeasonId;
+    if (seasonId != null) {
+      _dismissedNewYearSeason = seasonId;
+    }
+    if (_mode == 'newYear') {
+      _mode = 'off';
+    }
+    _lastSeasonalAutoActive = isNewYearAutoActive;
+
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      if (seasonId != null) {
+        await prefs.setString(_prefKeyDismissedNewYearSeason, seasonId);
+      }
+      await prefs.setString(_prefKeyMode, _mode);
+    } catch (e) {
+      AppLogger.e('Error dismissing seasonal theme',
+          tag: 'DarknessTheme', error: e);
+    }
+
+    if (_mode == 'auto') {
+      _currentStage = DarknessStage.solarpunk;
+      await refresh();
+      _startPeriodicRefresh();
+    } else {
+      _stopPeriodicRefresh();
+      _syncStageFromSavedMode();
+    }
+
+    _notifyStageChanged(currentStage);
+  }
+
+  /// Sets snowfall intensity for the New Year theme and persists it.
+  Future<void> setSnowfallIntensity(SnowfallIntensity intensity) async {
+    if (_snowfallIntensity == intensity) return;
+    _snowfallIntensity = intensity;
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setString(_prefKeySnowfallIntensity, intensity.name);
+    } catch (e) {
+      AppLogger.e('Error saving snowfall intensity',
+          tag: 'DarknessTheme', error: e);
+    }
+    _notifyStageChanged(currentStage);
+  }
+
+  /// Sets garland lighting mode for the New Year theme and persists it.
+  Future<void> setGarlandMode(FestiveGarlandMode mode) async {
+    if (_garlandMode == mode) return;
+    _garlandMode = mode;
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setString(_prefKeyGarlandMode, mode.name);
+    } catch (e) {
+      AppLogger.e('Error saving garland mode', tag: 'DarknessTheme', error: e);
+    }
+    _notifyStageChanged(currentStage);
+  }
+
+  /// Cycles through festive garland presets on tap.
+  Future<FestiveGarlandMode> cycleGarlandMode() async {
+    const values = FestiveGarlandMode.values;
+    final next = values[(_garlandMode.index + 1) % values.length];
+    await setGarlandMode(next);
+    return next;
+  }
+
+  /// Hides or shows the festive greeting/settings banner card on the home screen
+  /// without turning off the New Year theme itself.
+  Future<void> setHideNewYearBanner(bool hide) async {
+    if (_hideNewYearBanner == hide) return;
+    _hideNewYearBanner = hide;
+    try {
+      final prefs = await PreferencesHelper.getSafeInstance();
+      await prefs.setBool(_prefKeyHideNewYearBanner, hide);
+    } catch (e) {
+      AppLogger.e('Error saving hideNewYearBanner pref',
+          tag: 'DarknessTheme', error: e);
+    }
+    _notifyStageChanged(currentStage);
   }
 
   /// Встановити чи дозволені анімації
@@ -167,34 +431,71 @@ class DarknessThemeService {
 
   /// Встановити режим роботи.
   Future<void> setMode(String newMode) async {
-    if (_mode == newMode) return;
+    final seasonId = activeNewYearSeasonId;
 
-    _mode = newMode;
-    try {
-      final prefs = await PreferencesHelper.getSafeInstance();
-      await prefs.setString(_prefKeyMode, newMode);
-    } catch (e) {
-      AppLogger.e('Error saving pref', tag: 'DarknessTheme', error: e);
+    if (seasonId != null) {
+      if (newMode == 'newYear') {
+        final alreadyActive = mode == 'newYear';
+        _initialized = true;
+        _dismissedNewYearSeason = null;
+        _lastSeasonalAutoActive = isNewYearAutoActive;
+        _stopPeriodicRefresh();
+        _currentStage = DarknessStage.newYear;
+        try {
+          final prefs = await PreferencesHelper.getSafeInstance();
+          await prefs.remove(_prefKeyDismissedNewYearSeason);
+        } catch (e) {
+          AppLogger.e('Error clearing seasonal dismissal',
+              tag: 'DarknessTheme', error: e);
+        }
+        if (!alreadyActive) {
+          _notifyStageChanged(_currentStage);
+        }
+        return;
+      }
+
+      // User explicitly chose another theme during the holiday window:
+      // dismiss auto-activation for this season and save their selection.
+      if (mode == newMode && _dismissedNewYearSeason == seasonId) return;
+      _dismissedNewYearSeason = seasonId;
+      _mode = newMode;
+      _lastSeasonalAutoActive = isNewYearAutoActive;
+      try {
+        final prefs = await PreferencesHelper.getSafeInstance();
+        await prefs.setString(_prefKeyDismissedNewYearSeason, seasonId);
+        await prefs.setString(_prefKeyMode, newMode);
+      } catch (e) {
+        AppLogger.e('Error saving pref', tag: 'DarknessTheme', error: e);
+      }
+    } else {
+      if (_mode == newMode) return;
+      _mode = newMode;
+      _lastSeasonalAutoActive = false;
+      try {
+        final prefs = await PreferencesHelper.getSafeInstance();
+        await prefs.setString(_prefKeyMode, newMode);
+      } catch (e) {
+        AppLogger.e('Error saving pref', tag: 'DarknessTheme', error: e);
+      }
     }
 
-    if (_mode == 'auto') {
+    if (mode == 'auto') {
       await refresh();
       _startPeriodicRefresh();
-    } else if (_mode == 'off') {
+    } else if (mode == 'off') {
       _stopPeriodicRefresh();
-      // Повертаємо дефолтну, але вона не буде використовуватись, бо isEnabled = false
     } else {
       _stopPeriodicRefresh();
       _updateManualStage();
     }
 
     // Завжди викликаємо callback, щоб main.dart оновив тему
-    _notifyStageChanged(_currentStage);
+    _notifyStageChanged(currentStage);
   }
 
   /// Примусове оновлення стадії (тільки для Auto).
   Future<void> refresh() async {
-    if (_mode != 'auto') return;
+    if (mode != 'auto') return;
 
     final monitor = PowerMonitorService();
     if (!monitor.isEnabled) {
@@ -245,10 +546,10 @@ class DarknessThemeService {
   // МЕТАДАНІ СТАДІЙ
   // ========================================================
 
-  ThemeData getThemeForCurrentStage() => getThemeForStage(_currentStage);
+  ThemeData getThemeForCurrentStage() => getThemeForStage(currentStage);
 
   IconData getArrowIcon({bool forward = true}) {
-    switch (_currentStage) {
+    switch (currentStage) {
       case DarknessStage.solarpunk:
         return forward
             ? Icons.arrow_circle_right_outlined
@@ -261,6 +562,10 @@ class DarknessThemeService {
             : Icons.keyboard_double_arrow_left;
       case DarknessStage.stalker:
         return Icons.forward;
+      case DarknessStage.newYear:
+        return forward
+            ? Icons.chevron_right_rounded
+            : Icons.chevron_left_rounded;
     }
   }
 
@@ -278,7 +583,7 @@ class DarknessThemeService {
       size: size,
     );
 
-    if (_currentStage == DarknessStage.stalker && !forward) {
+    if (currentStage == DarknessStage.stalker && !forward) {
       return Transform.flip(
         flipX: true,
         child: icon,
@@ -297,6 +602,8 @@ class DarknessThemeService {
         return _cyberpunkTheme;
       case DarknessStage.stalker:
         return _stalkerTheme;
+      case DarknessStage.newYear:
+        return _newYearTheme;
     }
   }
 
@@ -310,6 +617,8 @@ class DarknessThemeService {
         return 'Cyberpunk';
       case DarknessStage.stalker:
         return 'S.T.A.L.K.E.R.';
+      case DarknessStage.newYear:
+        return 'Новий рік';
     }
   }
 
@@ -323,6 +632,8 @@ class DarknessThemeService {
         return 'Нічне місто';
       case DarknessStage.stalker:
         return 'РЕЖИМ БЛЕКАУТУ';
+      case DarknessStage.newYear:
+        return 'Різдвяне світло';
     }
   }
 
@@ -336,6 +647,8 @@ class DarknessThemeService {
         return '🌃';
       case DarknessStage.stalker:
         return '☢️';
+      case DarknessStage.newYear:
+        return '🎄';
     }
   }
 
@@ -349,6 +662,8 @@ class DarknessThemeService {
         return Icons.nights_stay;
       case DarknessStage.stalker:
         return Icons.warning_amber;
+      case DarknessStage.newYear:
+        return Icons.ac_unit_rounded;
     }
   }
 
@@ -362,6 +677,8 @@ class DarknessThemeService {
         return 'Неон мерехтить у темряві. Місто занурюється в нічь. Тримайся.';
       case DarknessStage.stalker:
         return '[ УВАГА: ТОТАЛЬНИЙ БЛЕКАУТ ]\nЕкономте заряд. Мінімум яскравості. Виживайте.';
+      case DarknessStage.newYear:
+        return 'Зимова ніч, теплі вогники гірлянди й легкий сніг. Святкова подія з 25 грудня по 2 січня.';
     }
   }
 
@@ -375,6 +692,8 @@ class DarknessThemeService {
         return '8 – 12 год без світла';
       case DarknessStage.stalker:
         return '> 12 год без світла';
+      case DarknessStage.newYear:
+        return '25 груд. – 2 січ.';
     }
   }
 
@@ -389,6 +708,8 @@ class DarknessThemeService {
         return const Color(0xFFFF0080);
       case DarknessStage.stalker:
         return const Color(0xFF39FF14);
+      case DarknessStage.newYear:
+        return const Color(0xFFF5C451);
     }
   }
 
@@ -403,6 +724,8 @@ class DarknessThemeService {
         return const Color(0xFF00FFFF);
       case DarknessStage.stalker:
         return const Color(0xFFFF1744);
+      case DarknessStage.newYear:
+        return const Color(0xFFFF5252);
     }
   }
 
@@ -417,6 +740,8 @@ class DarknessThemeService {
         return const Color(0xFF0A0E21);
       case DarknessStage.stalker:
         return Colors.black;
+      case DarknessStage.newYear:
+        return const Color(0xFF08111B);
     }
   }
 
@@ -903,6 +1228,170 @@ class DarknessThemeService {
       ),
       textStyle: const TextStyle(
           color: Color(0xFF39FF14), fontFamily: 'monospace', fontSize: 12),
+    ),
+    useMaterial3: true,
+  );
+
+  // ========================================================
+  // 🎄 NEW YEAR — Різдвяне світло (25 груд. – 2 січ.)
+  // Cozy midnight winter pine sky, warm golden fairy lights,
+  // frosted evergreen surfaces, and mulled cranberry accents.
+  // ========================================================
+  static final ThemeData _newYearTheme = ThemeData(
+    brightness: Brightness.dark,
+    scaffoldBackgroundColor: const Color(0xFF08111B),
+    colorScheme: const ColorScheme.dark(
+      primary: Color(0xFFF5C451), // Warm Festive Gold
+      secondary: Color(0xFFE53935), // Cranberry Ornament Red
+      tertiary: Color(0xFF80D8FF), // Frosted Winter Ice
+      surface: Color(0xFF101E2B), // Frosted Pine Slate
+      onPrimary: Color(0xFF1A1204),
+      onSecondary: Colors.white,
+      onSurface: Color(0xFFF5F2EB), // Warm Snow Ivory
+      onSurfaceVariant: Color(0xFFA9C0D1),
+      outline: Color(0xFF294459),
+      outlineVariant: Color(0xFF1D3344),
+      error: Color(0xFFFF6B6B),
+    ),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Color(0xFF0B1724),
+      foregroundColor: Color(0xFFF5C451),
+      elevation: 0,
+      centerTitle: true,
+      titleTextStyle: TextStyle(
+        color: Color(0xFFF5F2EB),
+        fontSize: 19,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.3,
+      ),
+    ),
+    cardTheme: CardThemeData(
+      color: const Color(0xFF101E2B),
+      elevation: 3,
+      shadowColor: const Color(0xFFF5C451).withValues(alpha: 0.14),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.24),
+          width: 1,
+        ),
+      ),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: const Color(0xFF132535),
+      selectedColor: const Color(0xFF1E6E46),
+      labelStyle: const TextStyle(
+        color: Color(0xFFF5F2EB),
+        fontWeight: FontWeight.w600,
+      ),
+      secondaryLabelStyle: const TextStyle(
+        color: Color(0xFFFFF8E1),
+        fontWeight: FontWeight.w700,
+      ),
+      side: BorderSide(
+        color: const Color(0xFFF5C451).withValues(alpha: 0.32),
+      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected)
+              ? const Color(0xFFF5C451)
+              : const Color(0xFF7B95A8)),
+      trackColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected)
+              ? const Color(0xFF1E6E46)
+              : const Color(0xFF182C3D)),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected)
+              ? const Color(0xFFF5C451).withValues(alpha: 0.45)
+              : const Color(0xFF294459)),
+    ),
+    floatingActionButtonTheme: const FloatingActionButtonThemeData(
+      backgroundColor: Color(0xFFE53935),
+      foregroundColor: Colors.white,
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(
+      color: Color(0xFFF5C451),
+    ),
+    dividerColor: const Color(0xFF1D3344),
+    iconTheme: const IconThemeData(color: Color(0xFFF5C451)),
+    listTileTheme: const ListTileThemeData(
+      iconColor: Color(0xFFF5C451),
+      textColor: Color(0xFFF5F2EB),
+    ),
+    textTheme: const TextTheme(
+      bodyLarge: TextStyle(color: Color(0xFFF5F2EB)),
+      bodyMedium: TextStyle(color: Color(0xFFD6E2EC)),
+      bodySmall: TextStyle(color: Color(0xFFA9C0D1)),
+      titleLarge: TextStyle(
+        color: Color(0xFFFFE082),
+        fontWeight: FontWeight.bold,
+      ),
+      titleMedium: TextStyle(
+        color: Color(0xFFF5F2EB),
+        fontWeight: FontWeight.w600,
+      ),
+      labelLarge: TextStyle(color: Color(0xFFF5C451)),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      backgroundColor: const Color(0xFF132535),
+      contentTextStyle: const TextStyle(color: Color(0xFFF5F2EB)),
+      actionTextColor: const Color(0xFFF5C451),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.4),
+          width: 1,
+        ),
+      ),
+    ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor: const Color(0xFF0D1A26),
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        side: BorderSide(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.25),
+        ),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: const Color(0xFF101E2B),
+      titleTextStyle: const TextStyle(
+        color: Color(0xFFFFE082),
+        fontWeight: FontWeight.bold,
+        fontSize: 18,
+      ),
+      contentTextStyle: const TextStyle(
+        color: Color(0xFFE3ECF2),
+        fontSize: 14,
+      ),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.35),
+          width: 1,
+        ),
+      ),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: const Color(0xFFF5C451),
+        foregroundColor: const Color(0xFF1A1204),
+      ),
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: const Color(0xFF132535),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: const Color(0xFFF5C451).withValues(alpha: 0.45),
+        ),
+      ),
+      textStyle: const TextStyle(
+        color: Color(0xFFF5F2EB),
+        fontSize: 12,
+      ),
     ),
     useMaterial3: true,
   );

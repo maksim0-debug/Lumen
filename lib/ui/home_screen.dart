@@ -40,6 +40,7 @@ import 'shortcuts/keyboard_shortcut_wrapper.dart';
 import 'shortcuts/shortcut_registry.dart';
 import 'state/home_notifier.dart';
 import 'state/schedule_version_preferences.dart';
+import 'widgets/festive/festive_garland_bar.dart';
 import 'widgets/home/countdown_card.dart';
 import 'widgets/home/manual_refresh_indicator.dart';
 import 'widgets/home/darkness_stage_banner.dart';
@@ -123,6 +124,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   void _onMinute(DateTime current) {
     if (!mounted) return;
+    DarknessThemeService().checkSeasonalEvent();
     final notifier = ref.read(homeNotifierProvider.notifier);
     unawaited(notifier.handleDayRolloverIfNeeded());
     if (!DesktopSyncService().isInitialized &&
@@ -317,7 +319,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
-  Widget _buildDarknessStageBar() => const DarknessStageBanner();
+  Widget _buildDarknessStageBar() => DarknessStageBanner(
+        onThemeChanged: widget.onThemeChanged,
+      );
 
   Widget _buildEmergencyAlertBanner(HomeState state, HomeNotifier notifier) =>
       DisplayedEmergencyAcknowledgment(
@@ -553,7 +557,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   Widget _buildAppBarTitle(
       BuildContext context, HomeState state, HomeNotifier notifier, bool isDark) {
-    final accent = isDark ? Colors.orange : Colors.deepPurple;
+    final accent = DarknessThemeService().isEnabled
+        ? Theme.of(context).colorScheme.primary
+        : (isDark ? Colors.orange : Colors.deepPurple);
     final activeAddress = state.activeAddress;
     if (activeAddress == null) {
       final label = state.currentGroup.isEmpty
@@ -1089,7 +1095,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               ),
               IconButton(
                 icon: Icon(Icons.analytics_outlined,
-                    color: isDark ? Colors.orange : Colors.deepPurple),
+                    color: DarknessThemeService().isEnabled
+                        ? Theme.of(context).colorScheme.primary
+                        : (isDark ? Colors.orange : Colors.deepPurple)),
                 tooltip: 'Аналітика (G / F2)',
                 onPressed: () => _openAnalytics(
                     state.qualifiedCurrentGroup.isNotEmpty
@@ -1150,8 +1158,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             children: [
               Column(
                 children: [
+                  if (DarknessThemeService().isNewYearThemeActive)
+                    const FestiveGarlandBar(),
                   Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12.0),
+                    padding: EdgeInsets.symmetric(
+                      vertical:
+                          DarknessThemeService().isNewYearThemeActive ? 6.0 : 12.0,
+                    ),
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(

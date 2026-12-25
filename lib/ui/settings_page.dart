@@ -33,6 +33,7 @@ import 'shortcuts/app_intents.dart';
 import 'shortcuts/keyboard_shortcut_wrapper.dart';
 import 'shortcuts/shortcut_registry.dart';
 import '../services/history_service.dart';
+import 'widgets/festive/new_year_event_sheet.dart';
 import 'widgets/schedule_version_filter_tile.dart';
 import 'widgets/settings_card.dart';
 import 'widgets/windows_startup_settings.dart';
@@ -2035,63 +2036,125 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _buildCompactThemeSelector() {
-    final currentMode = DarknessThemeService().mode;
+    final themeService = DarknessThemeService();
+    final currentMode = themeService.mode;
+    final showNewYearOption =
+        themeService.isInNewYearSeason || currentMode == 'newYear';
 
-    return ListTile(
-      title: const Text(
-        "Стиль оформлення",
-        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+    final items = <DropdownMenuItem<String>>[
+      const DropdownMenuItem(
+        value: 'off',
+        child: Text("Стандартний"),
       ),
-      subtitle: Text(
-        _getModeDescription(currentMode),
-        style: TextStyle(
-          fontSize: 12,
-          color: Theme.of(context).colorScheme.onSurfaceVariant,
+      const DropdownMenuItem(
+        value: 'auto',
+        child: Text("Автоматично"),
+      ),
+      if (showNewYearOption)
+        const DropdownMenuItem(
+          value: 'newYear',
+          child: Text("🎄 Новий рік"),
         ),
+      const DropdownMenuItem(
+        value: 'solarpunk',
+        child: Text("🌿 Solarpunk"),
       ),
-      trailing: DropdownButton<String>(
-        value: currentMode,
-        underline: Container(),
-        onChanged: (String? newValue) async {
-          if (newValue != null) {
-            await DarknessThemeService().setMode(newValue);
-            setState(() {});
-            if (widget.onThemeChanged != null) widget.onThemeChanged!();
-          }
-        },
-        items: const [
-          DropdownMenuItem(
-            value: 'off',
-            child: Text("Стандартний"),
-          ),
-          DropdownMenuItem(
-            value: 'auto',
-            child: Text("Автоматично"),
-          ),
-          DropdownMenuItem(
-            value: 'solarpunk',
-            child: Text("🌿 Solarpunk"),
-          ),
-          DropdownMenuItem(
-            value: 'dieselpunk',
-            child: Text("⚙️ Dieselpunk"),
-          ),
-          DropdownMenuItem(
-            value: 'cyberpunk',
-            child: Text("🌃 Cyberpunk"),
-          ),
-          DropdownMenuItem(
-            value: 'stalker',
-            child: Text("☢️ Stalker"),
-          ),
-        ],
+      const DropdownMenuItem(
+        value: 'dieselpunk',
+        child: Text("⚙️ Dieselpunk"),
       ),
+      const DropdownMenuItem(
+        value: 'cyberpunk',
+        child: Text("🌃 Cyberpunk"),
+      ),
+      const DropdownMenuItem(
+        value: 'stalker',
+        child: Text("☢️ Stalker"),
+      ),
+    ];
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListTile(
+          title: const Text(
+            "Стиль оформлення",
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          ),
+          subtitle: Text(
+            _getModeDescription(currentMode, themeService),
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+          trailing: DropdownButton<String>(
+            key: const ValueKey('settings_theme_mode_dropdown'),
+            value: currentMode,
+            underline: Container(),
+            onChanged: (String? newValue) async {
+              if (newValue == null) return;
+              if (newValue == 'newYear' && !themeService.isInNewYearSeason) {
+                if (mounted) {
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Святкова подія завершилась 2 січня'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
+                return;
+              }
+              await themeService.setMode(newValue);
+              if (!mounted) return;
+              setState(() {});
+              widget.onThemeChanged?.call();
+            },
+            items: items,
+          ),
+        ),
+        if (currentMode == 'newYear')
+          ListTile(
+            key: const ValueKey('settings_new_year_customize_tile'),
+            leading: Icon(
+              Icons.auto_awesome,
+              color: Theme.of(context).colorScheme.primary,
+              size: 20,
+            ),
+            title: const Text(
+              "Святкові ефекти (гірлянда та сніг)",
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+            ),
+            subtitle: const Text(
+              "Налаштувати снігопад, режим гірлянди або вимкнути подію",
+              style: TextStyle(fontSize: 12),
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () async {
+              await NewYearEventSheet.show(
+                context,
+                onThemeChanged: () {
+                  if (mounted) setState(() {});
+                  widget.onThemeChanged?.call();
+                },
+                darknessService: themeService,
+              );
+              if (mounted) setState(() {});
+            },
+          ),
+      ],
     );
   }
 
-  String _getModeDescription(String mode) {
+  String _getModeDescription(String mode, DarknessThemeService service) {
     if (mode == 'off') return "Стандартне світле або темне оформлення";
     if (mode == 'auto') return "Змінюється від часу без світла";
+    if (mode == 'newYear') {
+      return service.isNewYearAutoActive
+          ? "Святкова подія (25 груд. – 2 січ.) · автоувімкнено"
+          : "Святкова зимова подія (25 груд. – 2 січ.)";
+    }
     return "Фіксована тема";
   }
 }

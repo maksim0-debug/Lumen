@@ -136,6 +136,16 @@ Widget themedColorBox(bool isOn, String text, DarknessStage? stage) {
               ),
             ),
           ),
+        // New Year: subtle snow-drift rim on top of cell
+        if (stage == DarknessStage.newYear)
+          Positioned.fill(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(radius),
+              child: CustomPaint(
+                painter: SnowCapPainter(warmGlow: isOn),
+              ),
+            ),
+          ),
         // Main text
         Center(child: Text(text, style: displayStyle)),
       ],
@@ -208,6 +218,15 @@ Widget themedGradientBox(bool isSemiOn, String text, DarknessStage? stage) {
                 ),
                 Expanded(child: Container()), // Empty right half (ON)
               ],
+            ),
+          ),
+        if (stage == DarknessStage.newYear)
+          Positioned.fill(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(radius),
+              child: const CustomPaint(
+                painter: SnowCapPainter(warmGlow: true),
+              ),
             ),
           ),
 

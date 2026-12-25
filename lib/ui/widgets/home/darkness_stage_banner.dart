@@ -1,14 +1,18 @@
 import 'package:flutter/material.dart';
 
 import '../../../services/darkness_theme_service.dart';
+import '../../../services/seasonal_theme_schedule.dart';
+import '../festive/new_year_event_sheet.dart';
 
-/// Банер поточної стадії тьми (показується коли автотема ввімкнена).
+/// Банер поточної стадії тьми (показується коли автотема або сезонна тема ввімкнена).
 class DarknessStageBanner extends StatelessWidget {
   final DarknessThemeService? darknessService;
+  final VoidCallback? onThemeChanged;
 
   const DarknessStageBanner({
     super.key,
     this.darknessService,
+    this.onThemeChanged,
   });
 
   @override
@@ -17,6 +21,11 @@ class DarknessStageBanner extends StatelessWidget {
     if (!service.isEnabled) return const SizedBox.shrink();
 
     final stage = service.currentStage;
+    if (stage == DarknessStage.newYear) {
+      if (service.hideNewYearBanner) return const SizedBox.shrink();
+      return _buildNewYearBanner(context, service);
+    }
+
     final icon = DarknessThemeService.stageIcon(stage);
     final name = DarknessThemeService.stageName(stage);
     final subtitle = DarknessThemeService.stageSubtitle(stage);
@@ -102,6 +111,101 @@ class DarknessStageBanner extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildNewYearBanner(
+    BuildContext context,
+    DarknessThemeService service,
+  ) {
+    final now = service.now;
+    final greeting = SeasonalThemeSchedule.holidayGreeting(now);
+    final countdown = SeasonalThemeSchedule.holidayCountdownSubtitle(now);
+    const gold = Color(0xFFF5C451);
+    const ice = Color(0xFF80D8FF);
+
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          colors: [Color(0xFF102537), Color(0xFF152E28)],
+          begin: Alignment.centerLeft,
+          end: Alignment.centerRight,
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: gold.withValues(alpha: 0.48),
+          width: 1,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: gold.withValues(alpha: 0.16),
+            blurRadius: 10,
+            spreadRadius: 0,
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const ValueKey('new_year_stage_banner'),
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => NewYearEventSheet.show(
+            context,
+            onThemeChanged: onThemeChanged,
+            darknessService: service,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.auto_awesome,
+                  color: gold,
+                  size: 16,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '🎄 $greeting',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: gold,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                      Text(
+                        countdown,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: ice.withValues(alpha: 0.9),
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  Icons.tune_rounded,
+                  color: gold.withValues(alpha: 0.78),
+                  size: 14,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
