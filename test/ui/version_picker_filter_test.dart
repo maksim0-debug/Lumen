@@ -106,11 +106,13 @@ void main() {
     expect(find.text('Показано 2 із 3 публікацій'), findsOneWidget);
     expect(find.text('07.10 10:01'), findsNothing);
     expect(find.text('07.10 10:02'), findsOneWidget);
+    expect(find.text('12:00–16:00'), findsOneWidget);
     await tester.tap(switchInSheet());
     await tester.pumpAndSettle();
     expect(find.text('Показано 3 із 3 публікацій'), findsOneWidget);
     expect(find.text('07.10 10:01'), findsOneWidget);
     expect(find.textContaining('Без змін для цієї групи'), findsOneWidget);
+    expect(find.text('12:00–16:00'), findsNWidgets(2));
     expect(home.state.hideUnchangedScheduleVersions, isFalse);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getBool('hide_unchanged_schedule_versions'), isFalse);
@@ -124,6 +126,67 @@ void main() {
     await open(tester, [version(a, 1), version(b, 2), version(a, 3)]);
     expect(find.text('Показано 3 із 3 публікацій'), findsOneWidget);
     expect(find.text('(4г)'), findsNWidgets(3));
+    for (final id in [1, 2, 3]) {
+      final tile = find.widgetWithText(ListTile, '07.10 10:0$id');
+      expect(
+        find.descendant(
+          of: tile,
+          matching: find.text(id == 2 ? '16:00–20:00' : '12:00–16:00'),
+        ),
+        findsOneWidget,
+      );
+    }
+  });
+
+  testWidgets('one line shows only contiguous outages through midnight',
+      (tester) async {
+    const code = '490000000000111100100003';
+    const ranges = '12:00–16:00, 18:00–19:00, 23:30–24:00';
+    await open(tester, [version(a, 1), version(code, 2)]);
+    expect(find.text('(5г 30хв)'), findsOneWidget);
+    expect(find.text(ranges), findsOneWidget);
+    expect(tester.widget<Text>(find.text(ranges)).maxLines, 1);
+    expect(tester.getSize(find.widgetWithText(ListTile, ranges)).height,
+        tester.getSize(find.widgetWithText(ListTile, '12:00–16:00')).height);
+  });
+
+  testWidgets(
+      'narrow picker reveals all ranges on long press without selecting',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const ranges = '00:00–00:30, 06:00–07:00, 12:00–13:00, 18:00–19:00';
+    await open(tester, [version('200000100000100000100000', 1)]);
+    final text = find.text(ranges);
+    expect(tester.widget<Text>(text).overflow, TextOverflow.ellipsis);
+    await tester.longPress(text);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.textContaining(ranges, findRichText: true), findsNWidgets(2));
+    expect(getSheet(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'manual edits show ranges and damaged data never shows partial ranges',
+      (tester) async {
+    await open(tester, [
+      version('x${'1' * 23}', 1),
+      ScheduleVersion(
+        hash: '1' * 24,
+        savedAt: DateTime(2026, 10, 7, 11),
+        isManual: true,
+        outageMinutes: 1440,
+      ),
+    ]);
+    expect(find.text('(Пошкоджені дані графіка)'), findsOneWidget);
+    expect(find.textContaining('01:00–24:00'), findsNothing);
+    expect(find.text('Ручне редагування'), findsOneWidget);
+    expect(find.text('00:00–24:00'), findsOneWidget);
+    await tester.tap(find.text('00:00–24:00'));
+    await tester.pumpAndSettle();
+    expect(getSheet(), findsNothing);
   });
 
   testWidgets('mouse selection returns original publication after filtering',

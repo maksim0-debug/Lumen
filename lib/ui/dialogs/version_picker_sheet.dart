@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/schedule_status.dart';
+import '../../services/schedule_diff_formatter.dart';
 import '../../services/schedule_version_filter.dart';
 import '../shortcuts/app_key_activator.dart';
 import '../state/schedule_version_preferences.dart';
@@ -350,17 +351,10 @@ class _VersionPickerSheetState extends ConsumerState<VersionPickerSheet> {
                               color: isFocused
                                   ? accentColor.withValues(alpha: 0.12)
                                   : Colors.transparent,
-                              child: ListTile(
-                                leading: const Icon(Icons.history,
-                                    color: Colors.orange),
-                                title: Text(
-                                  version.timeString,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.bold),
-                                ),
-                                subtitle: Text('(${version.outageString})'
-                                    '${version.isManual ? ' · Ручне редагування' : ''}'
-                                    '${!preference.hideUnchanged && _projection.unchanged[versionIndex] ? ' · Без змін для цієї групи' : ''}'),
+                              child: _VersionTile(
+                                version: version,
+                                unchanged: !preference.hideUnchanged &&
+                                    _projection.unchanged[versionIndex],
                                 trailing: isSelected
                                     ? const Icon(Icons.check,
                                         color: Colors.green)
@@ -384,6 +378,68 @@ class _VersionPickerSheetState extends ConsumerState<VersionPickerSheet> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _VersionTile extends StatelessWidget {
+  const _VersionTile({
+    required this.version,
+    required this.unchanged,
+    required this.trailing,
+    required this.onTap,
+  });
+
+  final ScheduleVersion version;
+  final bool unchanged;
+  final Widget? trailing;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 400;
+    final detailStyle = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final summary = '(${version.outageString})';
+    final ranges = version.isCorrupt || version.isUnavailable
+        ? ''
+        : ScheduleDiffFormatter.extractIntervals(version.toSchedule())
+            .map((interval) => interval.format())
+            .join(', ');
+
+    return ListTile(
+      contentPadding:
+          compact ? const EdgeInsets.symmetric(horizontal: 12) : null,
+      leading: compact ? null : const Icon(Icons.history, color: Colors.orange),
+      title: Wrap(
+        spacing: 10,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(version.timeString,
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          if (ranges.isNotEmpty) Text(summary, style: detailStyle),
+          if (version.isManual) Text('Ручне редагування', style: detailStyle),
+          if (unchanged) Text('Без змін для цієї групи', style: detailStyle),
+        ],
+      ),
+      subtitle: ranges.isEmpty
+          ? Text(summary)
+          : Tooltip(
+              message: ranges,
+              waitDuration: const Duration(milliseconds: 800),
+              excludeFromSemantics: true,
+              child: Text(
+                ranges,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontFeatures: [FontFeature.tabularFigures()]),
+              ),
+            ),
+      trailing: trailing,
+      onTap: onTap,
     );
   }
 }
